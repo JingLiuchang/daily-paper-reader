@@ -48,17 +48,17 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-11-28</span>
+      <span class="dpr-home-dashboard-kicker">2026-11-29</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">共 7 篇</strong>
+    <strong class="dpr-home-dashboard-count">共 8 篇</strong>
   </div>
   <dl class="dpr-home-dashboard-stats">
     <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>1 次</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>2</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>5</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>0</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>8</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-11-28 01:53:57 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-11-29 00:15:24 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,9 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日精读2篇、速读5篇，聚焦AI智能体评测与代码编辑行为。最值得看的是FigmaEval如何衡量AI做专业UI设计，以及编码智能体为何会“过度编辑”。普通读者可先读这两篇精读，再按兴趣浏览速读中的评测基准。</p>
+<p>今日速读 8 篇、精读 0 篇，其中 3 篇并列 7.0 分，尚未进行精读。</p>
+<p>最值得关注的是多语言搜索智能体能否摆脱“语言信息茧房”（CocoonBench），以及把执行轨迹引入代码审查的实证发现；后者关注的问题是：相比轨迹本身，差异更便宜。</p>
+<p>普通读者可以先读这两篇的摘要与结论，再决定是否投入时间精读，因为它们的选题相对贴近应用，风险较低。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -78,12 +80,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">精读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">2 篇</strong>
+    <strong class="dpr-home-dashboard-count">0 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="FigmaEval: A Benchmark for Evaluating AI Agents in Professional UI Design">FigmaEval: A Benchmark for Evaluating AI Agents in Professional UI Design</span></li><li><span class="dpr-home-dashboard-paper-title" title="How Much Do Coding Agents Over-Edit, and Why? An Empirical Study of Unneeded Edits in Repository-Level Agent Patches">How Much Do Coding Agents Over-Edit, and Why? An Empirical Study of Unneeded Edits in Repository-Level Agent Patches</span></li></ul>
+<p class="dpr-home-dashboard-empty">今日暂无推荐。</p>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-bench <strong>1</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>1</strong></span></div>
+
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -91,12 +93,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">速读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">5 篇</strong>
+    <strong class="dpr-home-dashboard-count">8 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Automatic Occupational Coding through Retrieval-Augmented Generation">Automatic Occupational Coding through Retrieval-Augmented Generation</span></li><li><span class="dpr-home-dashboard-paper-title" title="mini-psych-agent: Evaluating Human-Like Behavior in LLM Agents through Interactive Psychological Environments">mini-psych-agent: Evaluating Human-Like Behavior in LLM Agents through Interactive Psychological Environments</span></li><li><span class="dpr-home-dashboard-paper-title" title="TACT-Bench: Testing Adaptive Conversational Threats against Tool-Use Agents">TACT-Bench: Testing Adaptive Conversational Threats against Tool-Use Agents</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="CocoonBench: Can Multilingual Search Agents Escape Language Information Cocoons?">CocoonBench: Can Multilingual Search Agents Escape Language Information Cocoons?</span></li><li><span class="dpr-home-dashboard-paper-title" title="Diffs Are Cheap, Show Me the Trajectory: An Empirical Study of Trajectory-Informed Code Review">Diffs Are Cheap, Show Me the Trajectory: An Empirical Study of Trajectory-Informed Code Review</span></li><li><span class="dpr-home-dashboard-paper-title" title="From Memory Access to Evidence Sufficiency: Diagnosing and Addressing Demand--Evidence Misalignment">From Memory Access to Evidence Sufficiency: Diagnosing and Addressing Demand--Evidence Misalignment</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-bench <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent <strong>2</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-bench <strong>4</strong></span><span class="dpr-home-dashboard-tag">agent <strong>2</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>2</strong></span></div>
 </section>
 </div>
 

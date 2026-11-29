@@ -1,0 +1,1194 @@
+Proceedings of Machine Learning Research 349:1–23, 2026 Conference on Applied Machine Learning for Information Security
+Evaluating LLM Security Review Agents with Operationally
+Sourced Ground Truth
+Mudita Khurana
+mudita.khurana@airbnb.com and Karim Liman-Tinguiri
+karim.limantinguiri@airbnb.com
+Airbnb, Inc.
+Editor: Edward Raff and Ethan M. Rudd
+Abstract
+The growing volume of AI-assisted code has placed new strain on security review, and
+although LLM-based review agents can increasingly reason about vulnerabilities that de-
+terministic tools miss, deploying them responsibly first requires knowing whether they
+actually work. Existing benchmarks answer this question only partially, because they con-
+struct ground truth synthetically or from public CVE databases and are therefore blind
+to the organisation-specific vulnerability patterns that dominate a given production code-
+base. We present an evaluation framework that addresses these limitations by grounding
+evaluation in an organisation’s own vulnerabilities, and we make three contributions: a
+dataset construction methodology rooted in operational security data, two comple-
+mentary evaluation strategies, and a trace-level behavioural characterisation of
+how frontier models reason about the vulnerabilities in our corpus. Our dataset con-
+struction methodology derives ground truth from operational security data, exploiting
+the temporal property that a confirmed vulnerability must exist immediately before its fix
+is merged and be absent immediately after, and it draws on bug bounty reports, penetration
+test findings, and internally reported vulnerabilities. The two complementary evalua-
+tion strategies pose different questions: one reviewing the pull request that introduced
+a vulnerability and one searching a repository where it already exists. Both strategies run
+through a two-agent pipeline, pairing a Security Engineer agent that reviews code with-
+out knowledge of the underlying vulnerability with a Judge agent that decides whether
+its findings would have mitigated the known issue. Across three frontier models (GPT-
+5.5, Sonnet 4.6 and Opus 4.7), GPT-5.5 shows higher discovery rates on the pull-request
+strategy (57%, 95% CI [42%, 72%]) after a round of OPRO-style improvements, and Son-
+net 4.6 on the repository strategy (69%, 95% CI [56%, 81%]). Going beyond these outcome
+scores, our trace-level behavioural characterisation shows that the models exhibit
+complementary strengths that explain these differences, and that outcome-only scoring
+can mischaracterise their production behaviour. The methodology relies only on artefacts
+that vulnerability management workflows commonly produce, which makes it adaptable
+by other organisations with a similar workflow, though all empirical results in this paper
+are drawn from a single organisation’s codebase and we have not yet tested how well they
+generalise.
+Keywords: LLM security review, evaluation methodology, agentic systems, vulnerability
+detection, ground truth construction, behavioural analysis
+1. Introduction
+The pace of software development has accelerated significantly with the adoption of AI-
+assisted coding tools, a trend widely observed across the industry in recent years (Daniotti
+© 2026 M. Khurana & K. Liman-Tinguiri.
+arXiv:2611.31606v1  [cs.CR]  23 Nov 2026
+
+
+Khurana Liman-Tinguiri
+et al., 2025). Empirical studies confirm that LLM-generated code contains security weak-
+nesses at measurable rates across real production repositories (Fu et al., 2025), and the
+volume of AI-assisted commits means the traditional model of manual security review, even
+when augmented by deterministic static analysis, is under increasing strain (Perry et al.,
+2023). Deterministic tools remain a critical gate in the CI/CD pipeline, but they are fun-
+damentally pattern-based and find only what they have been programmed to find. They
+miss vulnerability classes that require contextual reasoning, understanding of authorisation
+semantics, or knowledge of how components interact across service boundaries (Yu et al.,
+2024). LLM-based security agents address this gap directly: an agent that can browse a
+repository, trace data flows across files, and reason about whether a code change introduces
+an exploitable vulnerability brings a capability that no static analysis rule can replicate
+(Big Sleep Team, 2024). Deploying such agents responsibly, however, first requires knowing
+whether they actually work.
+Establishing this is harder than it appears: whether an organisation is evaluating a
+commercial security review tool or building one internally, the natural first step is to test
+against an existing benchmark. The problem is that today’s most widely used benchmarks,
+including CyberSecEval (Bhatt et al., 2023), SecRepoBench (Shen et al., 2025), and CWE-
+val (Peng et al., 2025), construct ground truth synthetically or from public CVE databases.
+They measure performance on generic vulnerability classes (SQL injection, unsafe deseriali-
+sation, standard authentication bypasses, etc.) and are blind to the patterns that dominate
+any specific organisation’s production codebase: authorisation gaps in proprietary frame-
+works, misuse of internal libraries, or data exposure bugs that only surface in the context
+of a specific service architecture. A system that performs well on generic benchmarks may
+consistently miss the most prevalent vulnerability class in your production environment
+(Shen et al., 2025). The most direct way to know whether your security review agent will
+work on your code is to evaluate it against your vulnerabilities, which means constructing
+your own ground truth dataset. Yet building one requires solving a problem the community
+has barely addressed: how do you establish, programmatically and at scale, that a specific
+vulnerability existed at a specific point in a codebase? Organisations that have tried have
+done so in isolation, unable to share their vulnerability data, and when those teams move
+on, the methodology disappears with them. No shared practitioner foundation exists for
+this problem.
+Even when evaluation datasets do exist, there is a third challenge that goes largely
+unacknowledged. If agent A catches 52% of your vulnerabilities and agent B catches 32%,
+you know which to deploy today, but you do not know why the gap exists, whether it
+is closeable, or how to get from 52% to 70% tomorrow without resorting to costly trial
+and error (Khurana and Jain, 2025). Outcome scores do not tell you whether the agent is
+failing because it does not look in the right places, because it looks but reasons incorrectly,
+or because it produces valid observations framed in ways that do not translate to actionable
+security output. These are different problems requiring different interventions, and a single
+discovery rate number cannot distinguish between them. Without behavioural insight into
+how a system fails, improving it is guesswork.
+This paper addresses all three challenges. (i) We construct evaluation ground truth
+directly from operational security data by exploiting a temporal property that every con-
+firmed, code-rooted vulnerability carries: it must exist in the codebase immediately before
+2
+
+
+Evaluating LLM Security Review Agents
+its fix merges and be absent immediately after. This double-sided oracle lets us derive a
+labelled dataset from the same bug bounty reports, penetration test findings, and inter-
+nally reported vulnerabilities that many security teams already track, without synthetic
+construction or public CVE data. (ii) We describe the methodology in enough operational
+detail that organisations with a similar vulnerability management workflow can adapt it to
+their own data, although we have validated it in only one organisation. (iii) We apply two
+complementary evaluation strategies across three frontier models, going beyond outcome
+scores by conducting a trace-level behavioural analysis that reveals how these systems ac-
+tually fail and what that means for deployment decisions. The remainder of the paper is
+organised as follows. Section 2 discusses related work. Section 3 summarises our contribu-
+tions. Section 4 describes dataset construction. Section 5 describes the evaluation pipeline.
+Section 6 presents experiments, results, and behavioural analysis. Section 7 discusses future
+work and Section 8 concludes.
+2. Related Work
+Security of LLM-generated code.
+Fu et al. (2025) conducted a large-scale study of
+weaknesses in code generated by Copilot and similar tools across real GitHub projects,
+finding that 29.5% of Python snippets examined contained security weaknesses spanning
+43 distinct CWE categories. Earlier controlled studies reached similar conclusions, with
+Pearce et al. (2022) reporting that roughly 40% of Copilot completions were vulnerable,
+and Perry et al. (2023) showing that developers using AI assistants not only introduced
+more security bugs but were also more likely to believe their code was secure. These find-
+ings ground the central concern motivating our work: if AI-assisted generation introduces
+vulnerabilities at measurable rates and the volume of such code continues to climb, the se-
+curity review systems responsible for catching those vulnerabilities face a scale and coverage
+challenge that rule-based approaches alone cannot meet. Our work does not assess code
+generation models, but rather the downstream agents responsible for reviewing what those
+models produce.
+LLM-based security review and benchmarks for secure code.
+Beyond generation,
+LLMs have been studied directly as security reviewers, and Yu et al. (2024) found that
+across seven models they consistently outperformed state-of-the-art static analysis tools at
+detecting security defects during code review. To measure capabilities of this kind, sev-
+eral benchmarks have been proposed. Bhatt et al. (2023) established a methodology for
+security-focused LLM evaluation, measuring whether capable models emit insecure code
+when prompted and providing an early benchmark others have built upon. Peng et al.
+(2025) showed that earlier benchmarks conflated functional correctness with security cor-
+rectness, motivating evaluation frameworks that treat security as a distinct dimension. Shen
+et al. (2025) demonstrated that performance on self-contained benchmarks does not trans-
+fer to the repository level, which motivates evaluation approaches that derive ground truth
+from an organisation’s own production codebase rather than from generic corpora. Jimenez
+et al. (2024) established that LLM agents evaluated on GitHub issue resolution at the repos-
+itory level perform very differently from agents evaluated on isolated code snippets, further
+pointing toward the need for realistic, repository-grounded evaluation contexts.
+Closest
+to our approach, Chen et al. (2026) introduce SecureVibeBench, which constructs realistic
+3
+
+
+Khurana Liman-Tinguiri
+secure-coding tasks from open-source vulnerability histories and evaluates whether code
+agents produce functionally correct and secure code. Two properties separate this prior
+work from ours: existing benchmarks derive ground truth from synthetic tasks, public vul-
+nerability corpora, or open-source vulnerability histories, and they evaluate code generation
+rather than vulnerability detection.
+Constructing ground truth from real vulnerabilities.
+The problem of identifying
+which change introduced a known defect has a long history in the defect prediction literature,
+beginning with the SZZ algorithm (´Sliwerski et al., 2005). Our blameful strategy draws on
+the same intuition but differs in two respects: we apply it to LLM agent evaluation rather
+than defect localisation, and we hold the result to a human security engineer’s manual
+confirmation. Public datasets such as CVEfixes (Bhandari et al., 2021) mine CVE records
+to assemble before-and-after versions of vulnerable code across open source projects, while
+subsequent audits have shown that labels derived directly from fix commits are frequently
+noisy (Steenhoek et al., 2023). The closest industry parallel is Meta’s ACH system (Foster
+et al., 2025), which deliberately injects faults into internal production code and generates
+tests guaranteed to catch them, though ACH targets fault-specific regression test generation
+rather than the evaluation of vulnerability detection agents. Our blameless strategy, which
+constructs evaluation instances directly from fix pull requests without any blame attribution,
+has no direct analogue in this literature that we are aware of.
+Agentic code analysis.
+Our Security Engineer follows the ReAct framework (Yao et al.,
+2023), which interleaves reasoning traces with tool use in an iterative loop. Agentic ap-
+proaches of this kind have begun to demonstrate concrete security value, with Big Sleep
+Team (2024) finding a previously unknown exploitable vulnerability in widely used produc-
+tion software, and related work showing that coordinated teams of agents can surface and
+exploit real vulnerabilities (Xu et al., 2024).
+LLM-as-judge evaluation.
+Using LLMs as automated evaluators has become a standard
+pattern for tasks where ground truth is difficult to specify formally (Zheng et al., 2023).
+Our Judge applies this pattern to a security-specific verdict.
+A growing body of work
+has documented that LLM judges carry systematic biases and reliability limits (Gu et al.,
+2024), and our own experience with judge calibration reinforces the view that the judge is
+not a neutral oracle but a learned system whose accuracy bounds the meaningfulness of any
+metric it produces.
+Prompt optimisation for agents.
+Yang et al. (2024) showed that a meta-optimiser
+model can iteratively improve a target prompt by examining failure cases without access
+to model weights. We adopt the same technique for the Security Engineer prompt. The
+original OPRO work already observed that optimised prompts can overfit when no held-out
+split is maintained (Yang et al., 2024), a concern we see in our own setting.
+3. Contributions
+This paper makes three contributions to the evaluation of LLM-based security code review
+systems.
+4
+
+
+Evaluating LLM Security Review Agents
+A ground-truth dataset construction methodology grounded in operational
+security data.
+We introduce a dataset construction approach that derives evaluation
+ground truth directly from confirmed vulnerabilities in production systems. The method-
+ology exploits a natural temporal property of every code-rooted vulnerability: it must
+exist immediately before its fix merges and be absent immediately after. We use this as
+a double-sided oracle to validate dataset quality automatically, providing a principled and
+reproducible alternative to synthetic benchmark construction.
+Two complementary evaluation paradigms for measuring agent performance.
+The blameful strategy presents the agent with the pull request that introduced a known
+vulnerability. The blameless strategy presents the agent with the repository state in which
+a known vulnerability exists. Together these two paradigms provide complementary evalu-
+ation signals for two central tasks that a security code review agent performs in production
+systems, and we characterise the tradeoffs between them in terms of ecological validity,
+dataset scale, and construction cost.
+A behavioural characterisation of frontier model security reasoning across
+evaluation strategies. We apply our evaluation pipeline to compare models from two
+frontier providers and conduct a trace-level behavioural analysis that goes beyond outcome
+scores. We find that the two model families exhibit complementary strengths: one demon-
+strates stronger attacker-capability reasoning, completing the chain from an observed code
+anomaly to a concrete exploit scenario, while the other demonstrates stronger exploratory
+search behaviour, reading more files and using targeted vulnerability-pattern searches to
+surface issues the first model drifts past. We observe that the relative performance of mod-
+els differs across the two evaluation strategies we used, and that outcome-only scoring can
+mischaracterise model capability by failing to account for these behavioural differences.
+4. Dataset Construction
+Building a rigorous ground-truth dataset for evaluating LLM-based security code review
+requires solving a problem that existing public benchmarks largely sidestep: how do you
+obtain confirmed vulnerabilities that reflect the actual distribution of bugs your system
+will encounter in production? Bhatt et al. (2023) and Peng et al. (2025) construct ground
+truth synthetically by generating vulnerable code to order, while Shen et al. (2025) draws
+from public CVEs in open-source C/C++ repositories. These approaches are valuable for
+measuring generic capability across common weakness classes, but they do not capture the
+patterns that dominate a specific organisation’s codebase, such as authorisation gaps in
+proprietary access control frameworks, authentication misuse tied to internal libraries, or
+data exposure bugs that only surface in the context of a specific service architecture (Zhou
+et al., 2025).
+We took a different approach, deriving ground truth directly from our operational se-
+curity data: confirmed vulnerabilities that were found, triaged, and fixed in production.
+This gives us ground truth that is, by construction, representative of the bugs our security
+code review agent will actually encounter. The central insight driving our methodology
+is that every confirmed, code-rooted vulnerability carries a natural temporal oracle: the
+vulnerability must exist in the codebase immediately before its fix is merged, and must be
+absent immediately after.
+5
+
+
+Khurana Liman-Tinguiri
+The idea of pairing vulnerable and fixed code drawn from fix commits is not new in
+itself. Public datasets such as CVEfixes (Bhandari et al., 2021) mine CVE records from the
+National Vulnerability Database to assemble before-and-after versions of vulnerable code
+across open source projects. What distinguishes our approach is that we treat the before-to-
+after transition not merely as a labelling device but as an automated quality oracle, and we
+apply it to confirmed vulnerabilities from our own operational security data rather than to
+publicly disclosed CVEs. We exploit this oracle in two complementary ways, which we call
+the blameful and blameless evaluation strategies, described in detail in Sections 4.2 and 4.3
+respectively.
+4.1. Data Sources and Filtering
+Our dataset draws from three sources of confirmed security vulnerabilities, all tracked as
+tickets in our internal system.
+The first source is our public bug bounty program, where submissions go through triage,
+validation, and remediation, with the ticket created at validation and linked to the fix PR
+at remediation, giving us externally discovered and confirmed vulnerabilities with direct
+references to the code that addressed them.
+The second source is third-party penetration testing. We conduct periodic engagements
+with external security firms whose findings are filed as tickets following the same structure
+as bug bounty reports, including fix PR references for code-rooted issues.
+The third source is internal engineer-reported vulnerabilities.
+Security engineers file
+tickets against production code drawing on static analysis tooling, manual code review, and
+internal red team engagements. These findings are validated by the reporting engineer and
+tracked through the same remediation workflow as externally reported issues.
+We applied several filters to produce a clean dataset for evaluation. We excluded all
+tickets without an associated fix PR, since the temporal oracle requires a concrete code
+change representing the remediation.
+We also excluded tickets where the fix does not
+manifest as an application code change. After filtering, we observed that authorisation issues
+were substantially over-represented relative to other vulnerability classes, a reflection of the
+discovery dynamics of our three source channels. We stratified the corpus into authorisation
+and non-authorisation subsets and sampled proportionally across both, a choice that reflects
+a degree of subjective judgement about what distribution is most useful for evaluating an
+agent that will review production pull requests. We note that other organisations applying
+this methodology may reasonably make different sampling choices depending on their own
+vulnerability distribution and deployment context.
+The filtered corpus forms the shared foundation from which both the blameful and
+blameless datasets are derived. The blameful dataset requires manual validation of each
+culprit PR, which is the binding constraint on its size and results in 40 confirmed instances.
+The blameless dataset does not require blame attribution at all, allowing it to include all
+49 instances that pass the temporal oracle quality filter. Figure 1 illustrates this construction
+process. This size asymmetry is a direct consequence of the tradeoff between ecological
+validity and scalability described in Section 4.4.
+6
+
+
+Evaluating LLM Security Review Agents
+Bug bounty
+findings
+Pentest
+findings
+Internal security
+findings
+Sources
+Apply filtering
+fix PR present, code change
+Shared corpus
+Blameless dataset
+49 instances
+Derived datasets
+AI blame attribution
+LLM proposes culprit PR
+Manual validation
+confirmed / rejected
+Blameful dataset
+40 confirmed instances
+Figure 1: Dataset construction pipeline.
+The three source channels converge through a
+shared filtering step, after which the corpus diverges into the blameless path
+(49 instances) and the blameful path (40 confirmed instances after LLM blame
+attribution and manual validation).
+4.2. Blameful Dataset Construction
+The blameful strategy asks whether the agent can find a vulnerability in the pull request
+that introduced it. This is the evaluation setting closest to production because it mirrors
+exactly what the agent is asked to do in our CI/CD pipeline: review a pull request before
+it merges and identify security issues before they enter the codebase.
+Answering this question requires knowing which PR introduced the vulnerability, in-
+formation not directly recorded in the ticket. We used an LLM-based skill built on our
+internal AI assistant platform that, given the vulnerability description and the fix PR diff,
+proposes the most likely culprit PR (´Sliwerski et al., 2005). The skill reasons about the fix
+by identifying which code patterns were removed or reversed, then searches the repository’s
+commit and PR history for changes that introduced those patterns. It returns a ranked list
+of candidate blame PRs with a confidence rationale for each. We exclude from the blame-
+ful dataset tickets where no plausible culprit PR could be identified, whether because the
+vulnerability predated the PR history, was introduced through a dependency rather than
+application code, or because the fix involved enough refactoring to make reverse attribution
+ambiguous.
+Similarly, some vulnerabilities could not be cleanly attributed to a single PR. In cases
+where the vulnerability required a sequence of changes across multiple pull requests, for ex-
+ample where one PR introduces vulnerable code behind a feature flag and a subsequent PR
+enables that flag, the blame attribution is inherently ambiguous since neither PR alone is
+sufficient to introduce the exploitable condition. These cases were labelled as partial during
+manual validation conducted by one of the authors and excluded from the blameful dataset.
+While this exclusion reduces dataset size, it preserves the integrity of the evaluation: in-
+stances where the culprit PR is definitively established produce more reliable ground truth
+than instances where the introduction is distributed across multiple code changes.
+7
+
+
+Khurana Liman-Tinguiri
+Each instance in the blameful dataset consists of the culprit PR diff, the repository
+context at the merge commit, and the ticket describing the vulnerability. The vulnerability
+description is never shown to the security agent and is reserved exclusively for the judge.
+4.3. Blameless Dataset Construction
+The blameless strategy asks whether, given a repository state in which a known vulnera-
+bility already exists, the agent can find it. Rather than presenting the agent with a diff, we
+give it access to the repository at the commit immediately preceding the fix PR merge, the
+last state in which the vulnerability was present in the codebase.
+This approach is more scalable than the blameful strategy because it does not require
+blame attribution at all. Every ticket in our filtered corpus with a clean fix PR reference
+is a direct candidate, and no LLM-assisted culprit identification or manual annotation is
+required. The pre-fix commit hash is derived from the fix PR’s merge commit parent, and
+the repository at that hash becomes the evaluation context. For each candidate instance,
+an LLM judge independently checks whether the vulnerability described in the ticket is
+detectable in the pre-fix repository state and whether it is no longer detectable in the post-
+fix state. Instances that produce a clean yes-to-no transition are retained as high-confidence
+blameless instances, while those that do not yield a clear determination in either state are
+excluded as ambiguous. As with the blameful dataset, the ticket is never shown to the
+security agent during evaluation and is reserved for use by the judge, described in detail in
+Section 5.
+4.4. Comparison of the Two Strategies
+The blameful strategy is more faithful to the CI/CD setting because the agent’s task of
+reviewing a PR diff to catch issues before they merge directly mirrors one of its two primary
+production roles. The cost of this fidelity is the blame attribution step, which limits how
+quickly the dataset can grow.
+The blameless strategy reflects the second equally important production role: scanning
+existing code for vulnerabilities that were introduced before automated review was in place,
+or that somehow bypassed CI/CD gates. Because quality filtering in the blameless strategy
+is automated through the temporal oracle, the dataset can grow more rapidly and can
+incorporate findings from sources where blame attribution is not feasible.
+Together, the two strategies provide evaluation signals across both dimensions of what
+a security agent is expected to do in practice. We recommend that organisations build-
+ing similar evaluation infrastructure maintain both strategies, using blameless evaluation
+for rapid iteration and prompt improvement cycles, and reserving blameful evaluation for
+measuring performance on the CI/CD interception task specifically.
+5. Evaluation Pipeline
+With a ground-truth dataset in hand, we needed a pipeline that could run our code re-
+view agent against each evaluation instance and automatically score the result. We built
+a two-agent pipeline consisting of a Security Engineer and a Judge. The Security En-
+gineer reviews code without any knowledge of the underlying vulnerability and produces
+8
+
+
+Evaluating LLM Security Review Agents
+structured findings. The Judge then takes those findings alongside the original vulnerability
+description and determines whether the Security Engineer’s findings, if addressed, would
+have substantially mitigated the issue. Figure 2 illustrates the full pipeline architecture,
+including the prompt optimisation loop described in Section 5.3. We follow the same archi-
+tecture for both evaluation strategies, with the Security Engineer receiving a PR diff in the
+blameful setting and a pre-fix repository snapshot in the blameless setting.
+Agent 1: Security Engineer (ReAct)
+Input: code under review, no vulnerability context
+(PR diff in blameful; repository snapshot in blameless)
+Tools: read file, list directory, search filenames
+Output: SARIF JSON findings
+security agent traces.jsonl
+Agent 2: Judge
+Output: yes / no / unknown
+Vulnerability tickets
+descriptions
+Evaluation (per instance)
+llm review system prompt.txt
+Score: discovery rate
+fraction of instances judged yes
+Optimiser LLM
+Reads traces of missed vulnerabilities
+Proposes an improved system prompt
+prompt vn
+SARIF + message trace
+SARIF
+verdicts
+score + current prompt
+message traces
+new prompt vn+1
+Figure 2: Evaluation pipeline.
+The Security Engineer agent reviews the code under re-
+view without knowledge of the underlying vulnerability and produces structured
+SARIF findings. In the blameful strategy the input is a PR diff; in the blame-
+less strategy it is a pre-fix repository snapshot. The Judge agent evaluates those
+findings against the vulnerability description and returns a yes/no/unknown ver-
+dict. An Optimiser LLM examines message traces from missed vulnerabilities
+and proposes targeted improvements to the Security Engineer’s system prompt.
+5.1. The Security Engineer Agent
+The Security Engineer receives the evaluation input, either a culprit PR diff in the blameful
+setting or access to a repository snapshot at a pre-fix commit in the blameless setting, and
+is asked to identify any security issues it can find. It operates with no knowledge of the
+9
+
+
+Khurana Liman-Tinguiri
+vulnerability it is being evaluated against (or indeed whether there is a vulnerability at
+all), never seeing the ticket or any signal that the code contains a known issue. This blind
+condition is what makes the discovery rate meaningful.
+The prompt used by the Security Engineer is taken verbatim from our production LLM-
+based code review system, the same prompt that runs on real pull requests in our CI/CD
+pipeline. This is an intentional design choice so that improvements measured in the evalu-
+ation pipeline translate directly to improvements in the live system.
+The Security Engineer operates in an agentic loop with access to three tools: reading
+a file at a specific path in the repository, listing the contents of a directory, and searching
+filenames by regex pattern. The loop runs for up to 60 turns per evaluation instance, after
+which the output is parsed as SARIF JSON, a structured format for representing security
+analysis findings. The complete sequence of tool calls, tool results, and LLM responses for
+each run is written to a trace file per evaluation instance.
+We accessed all three models through our internal model gateway.
+GPT-5.5 was
+called through an OpenAI-compatible endpoint, and Sonnet 4.6 and Opus 4.7 were called
+through AWS Bedrock using the identifiers global.anthropic.claude-sonnet-4-6 and
+global.anthropic.claude-opus-4-7. These are provider model identifiers rather than
+dated snapshots, so a provider-side update could change a model’s behaviour over time.
+We did not set temperature, top-p, or a random seed for any model, which means every
+run used the provider defaults. Individual file reads were truncated at 50,000 characters,
+and an instance whose output failed SARIF validation or raised an error was retried up to
+two times.
+5.2. The Judge Agent
+Once the Security Engineer has produced its SARIF output, the Judge receives two inputs:
+the SARIF findings and the vulnerability description for that instance, which the Security
+Engineer never saw.
+The Judge’s task is to determine whether the Security Engineer’s
+findings, if acted upon by a developer, would have substantially mitigated the reported
+vulnerability. It returns one of three verdicts: yes, no, or unknown. The Judge was GPT-
+5.5 for every Security Engineer model, using the same default sampling settings.
+We use discovery rate, the fraction of evaluation instances where the Judge returns yes,
+as our primary metric. We track unknown verdicts separately because a high unknown rate
+signals a judge reliability problem rather than an agent performance problem. Discovery
+rate is a recall measure and it asks whether the agent surfaced a vulnerability we already
+know to exist. This framework was designed to measure recall only and does not measure
+precision. Our ground truth is incomplete by construction, since it contains only vulnera-
+bilities that were reported and confirmed, so a finding that matches no known ticket is not
+evidence of a false positive and we do not score it as one.
+5.3. Prompt Optimisation
+We ran a prompt optimisation experiment using an OPRO-style approach (Yang et al.,
+2024).
+A separate LLM, also GPT-5.5, was given the Security Engineer’s traces from
+instances where the Judge returned no, along with the current prompt and the security
+ticket descriptions for those instances, and asked to propose targeted changes that might
+10
+
+
+Evaluating LLM Security Review Agents
+address the observed failure patterns. Because no held-out split was maintained, we limit
+optimisation to a single round per evaluator to reduce the risk of in-distribution overfitting.
+5.4. Prompt Design for Each Evaluation Strategy
+Both prompts share a common output contract: findings are returned as SARIF JSON
+with file path, line range, code snippet, and a message containing both a vulnerability
+description and remediation steps.
+Both apply the same severity classification (HIGH,
+MEDIUM, LOW) and a confidence scoring floor, where findings below 0.7 confidence are
+not reported.
+The blameful prompt is designed for PR-time review and scopes the agent explicitly
+to security implications newly introduced by the diff under review. It does not ask the
+agent to audit pre-existing code unless the PR directly calls into, extends, enables, or
+rewires something demonstrably insecure. This narrowing reflects a practical constraint
+of the PR review setting, since surfacing vulnerabilities the PR author did not introduce
+creates friction and undermines trust in the tool over time. The blameful prompt applies
+stricter false positive filtering, with an explicit list of excluded finding categories and a
+strong instruction to prefer missing theoretical issues over generating noise. The analysis
+methodology follows three phases: repository context research, comparative analysis, and
+vulnerability assessment of the diff.
+The blameless prompt is designed for full-codebase audit. The agent is given access
+to a fixed set of file paths to audit and can search, browse, and read the entire repository
+at a fixed commit.
+The analysis methodology follows a different three-phase structure:
+reconnaissance to map all entry points, sinks, and trust boundaries; taint analysis tracing
+data flows from user-controlled sources to dangerous operations; and an authorisation audit
+verifying every entry point has a functioning access control gate. The blameless prompt
+also includes a set of worked vulnerability examples with code, covering common patterns
+relevant to our organisation.
+These structural differences have direct implications for agent behaviour that we examine
+in Section 6.4. The blameful prompt’s narrower scope and stricter filtering produce more
+conservative output, while the blameless prompt’s broader mandate and richer examples
+appear to drive deeper exploration and more findings per instance.
+6. Experiments and Results
+6.1. Baseline Discovery Rate
+We define the baseline as the discovery rate achieved by the Security Engineer operating
+with the production prompt verbatim before any improvement.
+For the blameful evaluator, the baseline discovery rate with Sonnet 4.6 was approxi-
+mately 32%. For the blameless evaluator, the baseline discovery rate was approximately
+61% with GPT-5.5.
+The blameless evaluator, which was run using GPT-5.5, produced a higher baseline than
+the blameful evaluator running Sonnet 4.6, likely reflecting both a structural difference in
+task difficulty and a potential model difference. Disentangling these two factors motivated
+a more systematic comparison across models.
+11
+
+
+Khurana Liman-Tinguiri
+6.2. Model Comparison
+We expanded our experiments to compare performance across three frontier models: GPT-
+5.5, Sonnet 4.6, and Opus 4.7. Running the same production prompt across all three models
+on the blameful dataset revealed striking variance. GPT-5.5 achieved a discovery rate of
+52%, Sonnet 4.6 achieved 32%, and Opus 4.7 achieved 18%. The unknown verdict rates
+differed as well: Sonnet 4.6 accumulated 7 unknown verdicts, while GPT-5.5 and Opus 4.7
+each produced only 1.
+On the blameless dataset, the model ordering shifted. Sonnet 4.6 led at 71%, followed
+by GPT-5.5 at 61% and Opus 4.7 at 37%. The differences in how models perform across
+the two strategies is itself a key finding and is examined in detail in Section 6.4.
+Table 1 reports 95% confidence intervals for all discovery rates, and Table 2 reports the
+p-values for the key comparisons, computed with a chi-square test of independence on the
+counts of yes verdicts. Because we report seven such comparisons, some of them would
+be expected to fall below 0.05 by chance alone. Applying a Bonferroni correction gives an
+adjusted threshold of 0.05/7 ≈0.007, and only the GPT-5.5 versus Opus 4.7 comparison
+on the blameful dataset (p = 0.001) remains below it.
+We therefore treat every other
+comparison in this paper as exploratory and directional. In the blameful setting, the gap
+between GPT-5.5 and Sonnet 4.6 does not reach conventional significance at this dataset
+scale (p = 0.07) and should be interpreted as a directional finding; the gap between GPT-5.5
+and Opus 4.7, however, is statistically significant (p = 0.001). In the blameless setting, the
+gap between Sonnet 4.6 and GPT-5.5 is not statistically significant (p = 0.29). Figure 3
+shows the verdict distributions for both strategies.
+Table 1: 95% confidence intervals for all discovery rates across both strategies.
+Blameful (n = 40)
+Blameless (n = 49)
+Model
+Rate
+95% CI
+Rate
+95% CI
+GPT-5.5 baseline
+52.5%
+[37.5%, 67.1%]
+61.2%
+[47.2%, 73.6%]
+GPT-5.5 post-OPRO
+57.5%
+[42.2%, 71.5%]
+67.3%
+[53.4%, 78.8%]
+Sonnet 4.6 baseline
+32.5%
+[20.1%, 48.0%]
+71.4%
+[57.6%, 82.2%]
+Sonnet 4.6 post-OPRO
+30.0%
+[18.1%, 45.4%]
+69.4%
+[55.5%, 80.5%]
+Opus 4.7 baseline
+17.5%
+[8.7%, 32.0%]
+36.7%
+[24.7%, 50.7%]
+Opus 4.7 post-OPRO
+17.5%
+[8.7%, 32.0%]
+44.9%
+[31.9%, 58.7%]
+6.3. Prompt Optimisation Results
+On the blameful dataset, GPT-5.5 showed a directional improvement from 52% to 57% after
+optimisation, though at this dataset scale the difference falls within run-to-run variance
+(p = 0.65, see Table 2) and should not be interpreted as a confirmed gain. Sonnet 4.6
+and Opus 4.7 did not meaningfully improve, remaining at approximately 30% and 18%
+respectively. Figure 4 shows the post-optimisation distributions for both strategies.
+On the blameless dataset, GPT-5.5 directionally improved from 61% to 67% (p = 0.53),
+and Opus 4.7 from 37% to 45% (p = 0.41), but Sonnet 4.6 held effectively flat at 69%
+compared to 71%, a change consistent with run-to-run variance.
+12
+
+
+Evaluating LLM Security Review Agents
+GPT-5.5
+Sonnet 4.6
+Opus 4.7
+0
+10
+20
+30
+40
+Discovery rate 52%
+Discovery rate 32%
+Discovery rate 18%
+21
+13
+7
+18
+20
+32
+1
+7
+1
+Instances
+Blameful strategy, baseline (n = 40)
+Caught (yes)
+Missed (no)
+Unknown
+GPT-5.5
+Sonnet 4.6
+Opus 4.7
+0
+10
+20
+30
+40
+50
+Discovery rate 61%
+Discovery rate 71%
+Discovery rate 37%
+30
+35
+18
+14
+9
+19
+5
+5
+12
+Instances
+Blameless strategy, baseline (n = 49)
+Caught (yes)
+Missed (no)
+Unknown
+Figure 3: Baseline verdict distributions before OPRO optimisation. Top: Blameful (n =
+40): GPT-5.5 leads at 52%, Sonnet 4.6 at 32%, Opus 4.7 at 18%; gap GPT-
+5.5/Sonnet directional (p = 0.07), GPT-5.5/Opus significant (p = 0.001). Bot-
+tom: Blameless (n = 49): Sonnet 4.6 leads at 71%, GPT-5.5 at 61%, Opus 4.7
+at 37%; gap Sonnet/GPT-5.5 not significant (p = 0.29).
+13
+
+
+Khurana Liman-Tinguiri
+GPT-5.5
+Sonnet 4.6
+Opus 4.7
+0
+10
+20
+30
+40
+Discovery rate 57%
+Discovery rate 30%
+Discovery rate 18%
+23
+12
+7
+16
+20
+32
+1
+8
+1
+Instances
+Blameful strategy, post-OPRO (n = 40)
+Caught (yes)
+Missed (no)
+Unknown
+GPT-5.5
+Sonnet 4.6
+Opus 4.7
+0
+10
+20
+30
+40
+50
+Discovery rate 67%
+Discovery rate 69%
+Discovery rate 45%
+33
+34
+22
+11
+6
+19
+5
+9
+8
+Instances
+Blameless strategy, post-OPRO (n = 49)
+Caught (yes)
+Missed (no)
+Unknown
+Figure 4: Post-OPRO verdict distributions. Top: Blameful (n = 40): GPT-5.5 improves
+directionally from 52% to 57% (p = 0.65, within variance); Sonnet 4.6 and
+Opus 4.7 remain effectively unchanged. Bottom: Blameless (n = 49): GPT-
+5.5 and Opus 4.7 show directional gains (p = 0.53 and p = 0.41); Sonnet 4.6
+holds flat at 69%.
+14
+
+
+Evaluating LLM Security Review Agents
+Table 2: Significance of key comparisons (chi-square test, uncorrected for multiple compar-
+isons). With seven comparisons, the Bonferroni-adjusted threshold is 0.05/7 ≈
+0.007.
+Comparison
+p-value
+GPT-5.5 vs. Sonnet 4.6 (blameful)
+0.07
+GPT-5.5 vs. Opus 4.7 (blameful)
+0.001
+Sonnet 4.6 vs. Opus 4.7 (blameful)
+0.121
+GPT-5.5 OPRO improvement (blameful)
+0.653
+Sonnet 4.6 vs. GPT-5.5 (blameless)
+0.285
+GPT-5.5 OPRO improvement (blameless)
+0.527
+Opus 4.7 OPRO improvement (blameless)
+0.41
+We considered two explanations for why a single round of optimisation did not produce a
+confirmed gain, although we did not test either directly. First, because no held-out split was
+maintained, we limited optimisation to a single round to avoid overfitting to the evaluation
+instances, which gives the optimiser little room to refine its proposals iteratively. Second,
+at n = 40 and n = 49 a change of five percentage points corresponds to only two or three
+instances, which is within the run-to-run variance discussed in Section 6.5, so a modest true
+improvement would be difficult to distinguish from noise at this scale.
+6.4. Model Behaviour Across Both Evaluation Strategies
+While between-model discovery rate comparisons are subject to the statistical limitations
+discussed in Section 6.2, a separate and equally important observation emerges from exam-
+ining how the same model behaves across the two evaluation strategies. Sonnet 4.6 achieves
+32% on the blameful task and 71% on the blameless task. Opus 4.7 moves from 18% to 45%.
+These within-model differences are behavioural observations about how the same system
+responds to structurally different tasks, and they raise a question that outcome scores alone
+cannot answer: what is it about the task structure that produces such different behaviour
+from the same model?
+More importantly, this evaluation pipeline exists to inform a production deployment
+decision, and the production setting will look different from either evaluation strategy.
+Understanding which model is likely to generalise to production requires understanding
+why models behave the way they do, not just what their discovery rate was on a specific
+dataset (Khurana and Jain, 2025). To understand the behavioural drivers, we analysed
+agent traces across all six model and evaluator combinations.
+Table 3 summarises the
+findings.
+Exploration depth across both strategies.
+Our evaluation demonstrated that every
+model explores approximately twice as deeply in the blameless setting as in the blameful
+setting. Sonnet 4.6 goes from 25.3 average tool calls to 45.6, Opus 4.7 from 5.8 to 16.1, and
+GPT-5.5 from 11.2 to 23.5. This reflects a structural difference between the two prompts:
+the blameful prompt gives the agent a diff to react to, while the blameless prompt requires
+15
+
+
+Khurana Liman-Tinguiri
+a multi-phase audit starting from a list of modified files, which forces deeper engagement
+even on instances the agent ultimately misses. We also measured the fraction of missed
+instances where the agent made fewer than 5 tool calls before stopping, which we call the
+early-stop rate. This rate dropped from as high as 68% in blameful mode to 7% or below
+across all models in blameless mode. Figure 5 shows the exploration depth and early-stop
+rates across all six model-strategy combinations.
+For Opus 4.7, which had the lowest blameful discovery rate of the three, the exploration
+pattern is especially revealing. On 21 of its 31 missed blameful instances it made fewer than
+5 tool calls, and on 12 of its 40 total blameful instances it made zero tool calls entirely,
+returning an empty findings array without examining any files. These are not cases where
+the agent explored and found nothing, they are cases where the agent decided the diff looked
+benign without performing any exploration at all. When the blameless prompt forced deeper
+engagement, Opus’s discovery rate climbed from 18% to 45%, confirming that the underlying
+capability exists but is not triggered by the diff-anchored blameful task. Trace analysis
+reveals that these zero-tool-call failures concentrate specifically on small diffs: one-line
+parameter changes, new feature flag declarations, build dependency additions, and schema
+or config file modifications, precisely the diff types where authorisation vulnerabilities are
+most commonly introduced invisibly.
+Sonnet 4.6
+Opus 4.7
+GPT-5.5
+0
+20
+40
+25.3
+5.8
+11.2
+45.6
+16.1
+23.5
+Average tool calls
+Sonnet 4.6
+Opus 4.7
+GPT-5.5
+0
+10
+20
+30
+23.9
+3.8
+12.5
+32
+11.7
+21.8
+Average files read
+Sonnet 4.6
+Opus 4.7
+GPT-5.5
+0
+20
+40
+60
+6%
+68%
+22%
+0%
+5%
+7%
+Early-stop rate on misses (%)
+Blameful
+Blameless
+Figure 5: Agent exploration behaviour across both strategies. All three models roughly
+double their tool-call depth in the blameless setting. Opus 4.7’s 68% early-stop
+rate on blameful misses is the primary driver of its low blameful discovery rate.
+Output quality in the blameful setting.
+Even for models that made a reasonable
+number of tool calls in the blameful setting, the most common outcome on a missed instance
+was producing no security findings whatsoever: Sonnet 4.6 produced zero findings on 74%
+of its blameful missed instances despite averaging 25.3 tool calls overall. Opus 4.7 produced
+zero findings on 90% and GPT-5.5 on 74% of their respective blameful missed instances.
+The blameful prompt’s structure provides the most plausible account. It instructs the
+agent to focus only on vulnerabilities newly introduced by the diff, applies a strict false
+16
+
+
+Evaluating LLM Security Review Agents
+positive filtering standard, and explicitly favours missing theoretical issues over generating
+noise. A model that finds a potentially suspicious pattern but cannot fully confirm the taint
+chain within the visible files has a strong prompt-level incentive to stay silent.
+Yet GPT-5.5 outperforms the other two models in the blameful setting despite facing the
+same prompt constraints. Trace analysis of instances where GPT-5.5 caught a vulnerability
+that Sonnet 4.6 missed reveals two distinct patterns. The first is shallow defence acceptance:
+Sonnet identifies a security-relevant pattern, finds something plausibly safe nearby such
+as a similar authorisation annotation on a sibling method, and stops its reasoning there
+without verifying it actually covers the specific code path being traced.
+The second is
+lack of attacker mindset: Sonnet correctly identifies that code is anomalous but describes
+its conclusion in code-quality terms rather than security terms. In one representative case,
+both models examined identical code containing a service-level authorisation bypass. Sonnet
+characterised it as an unconventional coding approach. GPT-5.5 took the same observation
+and reasoned to its security conclusion, that any unauthenticated caller could trigger a
+privileged operation on behalf of any user. Both failure patterns reflect the same underlying
+gap: shallow security reasoning depth that falls short of completing the full attack chain.
+Output quality in the blameless setting.
+Sonnet 4.6 produced at least some findings
+on all of its 9 missed blameless instances, averaging 5.0 findings per missed instance. The
+agent was finding real, specific, well-formed security issues with file and line numbers, but
+those issues were not the same as the specific one in the security ticket. On one instance the
+ticket described a private-message disclosure in a specific resolution-fetching endpoint, and
+the agent reported 8 findings covering missing authorisation checks on five related endpoints
+in the same service, all of which could be genuine security issues.
+From a production perspective, this is the behaviour you want from a security agent
+scanning your production code. A deployed agent should surface all the real vulnerabilities
+it finds in a codebase, not just the one a dataset happens to be scoring it against. The
+evaluation design scores each instance against a single vulnerability ticket, but the agent
+is behaving appropriately for a repository scan, exploring deeply and reporting real issues
+with confidence. This is precisely why trace-level analysis matters alongside outcome scores:
+an outcome-only view would lead you to conclude Sonnet 4.6 missed 29% of vulnerabili-
+ties, while a trace-level view reveals it found multiple real vulnerabilities on most of those
+instances, just not the specific one in scope for that evaluation run.
+GPT-5.5, by contrast, exhibits two distinct problems in the blameless setting. The first
+is lateral drift: rather than deepening analysis of the primary vulnerable file, it reads adja-
+cent files containing no security-relevant code and exhausts its tool call budget. The second
+is a systematic blind spot for certain well-known dangerous API patterns. Across three sep-
+arate instances, GPT-5.5 read the exact file containing a vulnerable YAML deserialisation
+call and produced no output. The vulnerability is the use of the SnakeYAML library’s
+default constructor, which does not restrict the Java types that can be instantiated during
+deserialisation, enabling remote code execution via crafted YAML input (CVE-2022-1471,
+CVSS 9.8 Critical). The preferred alternative is to use a constructor that restricts type
+instantiation. Sonnet 4.6, by contrast, identified this pattern reliably through targeted file-
+name pattern searches, then correctly flagged the unsafe constructor call upon reading those
+files. GPT-5.5 read the same files and produced nothing each time, suggesting a gap in its
+17
+
+
+Khurana Liman-Tinguiri
+internalised security rule set for this specific vulnerability class rather than an exploration
+failure.
+The differences in model rankings between the two strategies are not primarily explained
+by GPT-5.5 performing slightly worse in the blameless setting. It is primarily explained
+by Sonnet’s stronger performance. The blameless prompt is structurally an exploration-
+forward task since it explicitly mandates reconnaissance across the full codebase, targeted
+searches for known vulnerability patterns, and multi-phase taint tracing. Sonnet appears to
+be a stronger explorer than it is a security reasoner: it excels at broad pattern search across
+a codebase but struggles with reasoning about whether a specific code change introduces
+an exploitable risk. That fundamental difference between the two models is what drives the
+difference in performance between the two strategies on our corpus. Figure 6 summarises
+output quality on missed instances across both settings.
+Sonnet 4.6
+Opus 4.7
+GPT-5.5
+0
+10
+20
+30
+19
+31
+19
+9
+19
+14
+Missed instances (no verdicts)
+Sonnet 4.6
+Opus 4.7
+GPT-5.5
+0
+20
+40
+60
+80
+100
+74%
+90%
+74%
+0%
+79%
+36%
+Misses with zero findings (%)
+Blameful
+Blameless
+Figure 6: Output quality on missed instances. Sonnet 4.6 produces zero findings on 0% of
+blameless misses (it always finds something, just not the evaluated vulnerability),
+compared to 74% in blameful mode. Opus 4.7’s high zero-findings rate persists
+in both settings.
+Cross-model blind spots.
+Trace analysis identified four vulnerability classes that all
+three models missed consistently. Business logic and resource exhaustion bugs were sys-
+tematically missed, likely because both the models and the prompt are heavily optimised
+toward authorisation-class detection. Dependency CVEs require mapping library version
+strings to external vulnerability databases, a capability none of the agents demonstrated
+without dedicated tooling. Field-level data sensitivity bugs require knowing which response
+fields carry internal-only classifications, information not inferable from code structure alone.
+Long upstream taint chains require tracing user-controlled inputs through multiple service
+layers to a dangerous sink, exceeding the effective reach of all three models. Addressing
+these blind spots requires specialised tooling access, fine-tuning on organisation-specific data
+classifications, or retrieval-augmented approaches that give the agent access to CVE feeds,
+dependency graphs, and internal data sensitivity annotations.
+18
+
+
+Evaluating LLM Security Review Agents
+Table 3: Within-strategy divergence summary.
+Pattern
+Blameful
+Blameless
+Primary miss reason
+Zero output despite exploration
+Wrong vulnerability or lateral drift
+GPT-5.5 advantage
+Attacker-capability framing
+N/A
+Sonnet advantage
+N/A
+Deeper targeted search
+GPT-5.5 gap
+Conservative filtering
+Dangerous API blind spot
+Sonnet gap
+Code-quality framing
+Adjacent findings not in scope
+Takeaways.
+First, the blameful task’s diff-anchored structure limits exploration depth
+and structurally excludes vulnerability classes that only become apparent when tracing au-
+thorisation patterns across the full service; within that setting GPT-5.5’s attacker-capability
+framing gives it a consistent advantage. Second, the blameful prompt’s narrower scope and
+stricter filtering likely cause models to withhold output on borderline findings, producing
+conservative behaviour appropriate for production PR review but masking real capabil-
+ity in evaluation. Third, on this corpus and with these prompts, GPT-5.5 demonstrated
+stronger attacker-capability reasoning while Sonnet 4.6 and Opus 4.7 demonstrated stronger
+exploratory search behaviour; neither strength dominates universally. Fourth, blameless
+evaluation reveals that all models are capable of producing rich and accurate security find-
+ings when given full repository access, even on instances the evaluation scores as misses,
+which means outcome-only scoring can undervalue what these agents can do in practice and
+underscores the importance of trace-level behavioural analysis when selecting a model for
+production deployment.
+6.5. Limitations
+The most significant limitation is dataset scale and composition. With 40 manually anno-
+tated culprit PRs in the blameful dataset and 49 instances in the blameless dataset, the
+corpus is small enough that moving a handful of instances changes the reported discovery
+rate by several percentage points. Beyond scale, the dataset inherits the discovery biases
+of its three source channels: bug bounty programmes, pentest engagements, and internal
+engineer findings each tend to surface certain vulnerability classes over others.
+All empirical results come from a single organisation, and we have not evaluated how well
+they generalise. The vulnerability classes, languages, frameworks, and coding conventions
+in our corpus are those of one organisation, so the model ordering we report may differ
+elsewhere, and we present the model comparisons as observations on this corpus rather than
+as general rankings. The methodology also assumes a vulnerability management workflow
+in which each confirmed vulnerability is linked to a ticket, a fix pull request, and access
+to the repository history. Organisations whose workflows lack any of these would need to
+adapt the construction steps, and we have not tested such adaptations.
+Our framework measures recall only. It reports the fraction of known vulnerabilities
+that an agent surfaces and was never designed to measure precision, so it says nothing
+about the volume or quality of additional findings the agent produces. Assessing precision
+19
+
+
+Khurana Liman-Tinguiri
+would require a different ground truth, for example labelled findings on code with no known
+vulnerabilities, and we leave that to complementary evaluations.
+Non-determinism in LLM outputs adds further measurement uncertainty. The same
+prompt and model can produce different discovery rates across separate runs on the same
+dataset, and the results reported here reflect single runs rather than averages across multiple
+executions.
+The Judge is GPT-5.5, which is also one of the models under evaluation, so its verdicts
+on its own findings may be favourably biased, and we have not measured this effect.
+Finally, judge accuracy is a ceiling on measurement quality. We have not independently
+validated the judge against human labels at scale, and the 7 unknown verdicts accumulated
+by Sonnet 4.6 suggest the judge struggles with certain finding styles. Building a meta-
+evaluation of judge accuracy against human ground truth, and understanding whether the
+judge applies consistent scoring standards across different models’ finding styles, remain
+open problems.
+7. Future Work
+Expanding the evaluation dataset.
+Two complementary approaches are worth ex-
+ploring. The first is constructing deliberately insecure pull requests against real production
+repositories, where security engineers (human or AI-assisted) introduce known vulnerabili-
+ties without merging them. The culprit PR is known by construction, eliminating the blame
+attribution step, and the fix PR can be derived by reverting the vulnerability-introducing
+commit. The second is constructing a full synthetic insecure repository purpose-built for
+evaluation (Peng et al., 2025). A larger dataset would also unlock more rigorous prompt
+optimisation: once the dataset grows to a scale where a held-out test split is practical, run-
+ning multiple rounds of OPRO with proper train and test separation would allow stronger
+generalisation claims. We are already extending the corpus with additional confirmed vul-
+nerabilities from the same source channels, and we plan to report results on the larger
+corpus, together with repeated runs, in follow-up work.
+Judge calibration and bias.
+Since models differ substantially in whether they frame
+findings as attacker capabilities versus code quality observations, it is worth investigating
+whether the judge applies consistent scoring standards across both framing styles (Soumik,
+2026). If the judge penalises findings that correctly identify a vulnerability but describe it
+in code-quality terms, then measured discovery rates are partly a function of finding style
+rather than security capability alone. Addressing this requires either a meta-evaluation of
+judge verdicts against human security engineer labels, or experiments with judge prompts
+that explicitly instruct it to assess the security substance of a finding independent of how
+it is framed.
+Reducing measurement variance.
+A straightforward improvement is to run each eval-
+uation configuration multiple times and report discovery rates as means with confidence
+intervals. A complementary direction is to investigate whether providing the Security En-
+gineer prompt with access to more structured tools would reduce variance by making the
+agent’s search more deterministic.
+20
+
+
+Evaluating LLM Security Review Agents
+Generalising the framework.
+Future work should include a structured replication study
+applying the same pipeline to a different organisation’s operational security data, both to
+validate that the methodology generalises and to produce a more diverse evaluation corpus.
+8. Conclusion
+Building trustworthy evaluation infrastructure for LLM-based security review benefits from
+grounding ground truth in real production vulnerabilities, close to the actual issues your
+agents will encounter in production. The methodology we describe is one way to do this, and
+the blameful and blameless strategies derived from it give security teams complementary
+signals across both the PR-review task and the repository-scanning task. Our experiments
+show that frontier models differ meaningfully in the capabilities these strategies measure:
+some are stronger at completing the reasoning chain from an anomaly to a concrete attacker
+capability, while others are stronger at broad systematic exploration. Neither profile domi-
+nates across both tasks, and the right deployment decision depends on which task matters
+most in your environment, what your vulnerability distribution looks like, and whether
+chaining models with different strengths outperforms either alone. We hope this framework
+gives security teams a principled foundation for navigating those tradeoffs and choosing the
+evaluation strategy, model configuration, and ground truth construction approach that fits
+their own codebase and operational reality.
+Acknowledgments
+We thank Mark Adams, who took part in the discussions that shaped this evaluation ap-
+proach and who is building tooling on top of the recall calculation described here, and Jake
+Brunetto, for serving as a sounding board throughout this work.
+References
+Guru Bhandari, Amara Naseer, and Leon Moonen. CVEfixes: Automated collection of
+vulnerabilities and their fixes from open-source software. In Proceedings of the 17th In-
+ternational Conference on Predictive Models and Data Analytics in Software Engineering
+(PROMISE), pages 30–39, 2021. doi: 10.1145/3475960.3475985.
+Manish Bhatt, Sahana Chennabasappa, Cyrus Nikolaidis, Shengye Wan, Ivan Evtimov,
+Dominik Gabi, Daniel Song, Faizan Ahmad, Cornelius Aschermann, Lorenzo Fontana,
+et al. Purple Llama CyberSecEval: A secure coding benchmark for language models,
+2023. URL https://arxiv.org/abs/2312.04724.
+Big Sleep Team. From naptime to big sleep: Using large language models to catch vulner-
+abilities in real-world code. Google Security Blog, 2024. URL https://projectzero.
+google/2024/10/from-naptime-to-big-sleep.html.
+Junkai Chen, Huihui Huang, Yunbo Lyu, Junwen An, Jieke Shi, Chengran Yang, Ting
+Zhang, Haoye Tian, Yikun Li, Zhenhao Li, et al.
+SecureVibeBench: Benchmarking
+secure vibe coding of AI agents via reconstructing vulnerability-introducing scenarios. In
+21
+
+
+Khurana Liman-Tinguiri
+Proceedings of the 64th Annual Meeting of the Association for Computational Linguistics
+(ACL), pages 24144–24168, 2026.
+Simone Daniotti, Johannes Wachs, Xiangnan Feng, and Frank Neffke. Who is using AI to
+code? Global diffusion and impact of generative AI, 2025. URL https://arxiv.org/
+abs/2506.08945.
+Christopher Foster, Abhishek Gulati, Mark Harman, Inna Harper, Ke Mao, Jillian Ritchey,
+Herv´e Robert, and Shubho Sengupta. Mutation-guided LLM-based test generation at
+Meta, 2025. URL https://arxiv.org/abs/2501.12862.
+Yujia Fu, Peng Liang, Amjed Tahir, Zengyang Li, Mojtaba Shahin, Jiaxin Yu, and Jinfu
+Chen. Security weaknesses of Copilot-generated code in GitHub projects: An empirical
+study. ACM Transactions on Software Engineering and Methodology, 34(8), 2025. doi:
+10.1145/3716848. URL https://doi.org/10.1145/3716848.
+Jiawei Gu, Xuhui Jiang, Zhichao Shi, Hexiang Tan, Xuehao Zhai, Chengjin Xu, Wei Li,
+Yinghan Shen, Shengjie Ma, Honghao Liu, Saizhuo Wang, Kun Zhang, Yuanzhuo Wang,
+Wen Gao, Lionel Ni, and Jian Guo. A survey on LLM-as-a-judge, 2024. URL https:
+//arxiv.org/abs/2411.15594.
+Carlos E. Jimenez, John Yang, Alexander Wettig, Shunyu Yao, Kexin Pei, Ofir Press,
+and Karthik Narasimhan. SWE-bench: Can language models resolve real-world GitHub
+issues?
+In Proceedings of the International Conference on Learning Representations
+(ICLR), pages 54107–54158, 2024.
+Mudita Khurana and Raunak Jain. SoK: Measuring what matters for closed-loop security
+agents. In Proceedings of the IEEE International Conference on Data Mining Workshops
+(ICDMW), pages 1274–1283, 2025. doi: 10.1109/ICDMW69685.2025.00151.
+Hammond Pearce, Baleegh Ahmad, Benjamin Tan, Brendan Dolan-Gavitt, and Ramesh
+Karri. Asleep at the keyboard? Assessing the security of GitHub Copilot’s code contri-
+butions. In Proceedings of the IEEE Symposium on Security and Privacy (S&P), pages
+754–768, 2022.
+Jinjun Peng, Leyi Cui, Kele Huang, Junfeng Yang, and Baishakhi Ray. CWEval: Outcome-
+driven evaluation on functionality and security of LLM code generation.
+In Proceed-
+ings of the IEEE/ACM International Workshop on Large Language Models for Code
+(LLM4Code), pages 33–40, 2025.
+Neil Perry, Megha Srivastava, Deepak Kumar, and Dan Boneh. Do users write more insecure
+code with AI assistants? In Proceedings of the ACM SIGSAC Conference on Computer
+and Communications Security (CCS), pages 2785–2799, 2023.
+Chihao Shen, Connor Dilgren, Purva Chiniya, Luke Griffith, Yu Ding, and Yizheng Chen.
+SecRepoBench: Benchmarking code agents for secure code completion in real-world repos-
+itories, 2025. URL https://arxiv.org/abs/2504.21205.
+Jacek ´Sliwerski, Thomas Zimmermann, and Andreas Zeller. When do changes induce fixes?
+ACM SIGSOFT Software Engineering Notes, 30(4):1–5, 2005.
+22
+
+
+Evaluating LLM Security Review Agents
+Sadman Kabir Soumik. Judging the judges: A systematic evaluation of bias mitigation
+strategies in LLM-as-a-judge pipelines.
+Transactions on Machine Learning Research,
+2026. ISSN 2835-8856. URL https://openreview.net/forum?id=QF4lAmG4zc.
+Benjamin Steenhoek, Md Mahbubur Rahman, Richard Jiles, and Wei Le. An empirical
+study of deep learning models for vulnerability detection.
+In Proceedings of the 45th
+International Conference on Software Engineering (ICSE), pages 2237–2248, 2023. doi:
+10.1109/ICSE48619.2023.00188.
+Jiacen Xu, Jack W. Stokes, Geoff McDonald, Xuesong Bai, David Marshall, Siyue Wang,
+Adith Swaminathan, and Zhou Li. AutoAttacker: A large language model guided sys-
+tem to implement automatic cyber-attacks, 2024. URL https://arxiv.org/abs/2403.
+01038.
+Chengrun Yang, Xuezhi Wang, Yifeng Lu, Hanxiao Liu, Quoc V. Le, Denny Zhou, and
+Xinyun Chen. Large language models as optimizers. In Proceedings of the International
+Conference on Learning Representations (ICLR), pages 12028–12068, 2024.
+Shunyu Yao, Jeffrey Zhao, Dian Yu, Nan Du, Izhak Shafran, Karthik Narasimhan, and
+Yuan Cao. ReAct: Synergizing reasoning and acting in language models. In Proceedings
+of the International Conference on Learning Representations (ICLR), 2023.
+Jiaxin Yu, Peng Liang, Yujia Fu, Amjed Tahir, Mojtaba Shahin, Chong Wang, and Yangx-
+iao Cai. An insight into security code review with LLMs: Capabilities, obstacles, and
+influential factors, 2024. URL https://arxiv.org/abs/2401.16310.
+Lianmin Zheng, Wei-Lin Chiang, Ying Sheng, Siyuan Zhuang, Zhanghao Wu, Yonghao
+Zhuang, Zi Lin, Zhuohan Li, Dacheng Li, Eric P. Xing, Hao Zhang, Joseph E. Gonzalez,
+and Ion Stoica. Judging LLM-as-a-judge with MT-Bench and chatbot arena. In Advances
+in Neural Information Processing Systems (NeurIPS), volume 36, pages 46595–46623,
+2023.
+Xin Zhou, Martin Weyssow, Ratnadira Widyasari, Ting Zhang, Junda He, Yunbo Lyu,
+Jianming Chang, Beiqi Zhang, Dan Huang, and David Lo.
+LessLeak-Bench: A first
+investigation of data leakage in LLMs across 83 software engineering benchmarks, 2025.
+URL https://arxiv.org/abs/2502.06215.
+23
