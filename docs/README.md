@@ -48,17 +48,17 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-11-29</span>
+      <span class="dpr-home-dashboard-kicker">2026-11-30</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">共 8 篇</strong>
+    <strong class="dpr-home-dashboard-count">共 5 篇</strong>
   </div>
   <dl class="dpr-home-dashboard-stats">
     <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>1 次</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>0</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>8</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>5</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-11-29 00:15:24 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-11-30 01:01:56 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,9 +69,7 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日速读 8 篇、精读 0 篇，其中 3 篇并列 7.0 分，尚未进行精读。</p>
-<p>最值得关注的是多语言搜索智能体能否摆脱“语言信息茧房”（CocoonBench），以及把执行轨迹引入代码审查的实证发现；后者关注的问题是：相比轨迹本身，差异更便宜。</p>
-<p>普通读者可以先读这两篇的摘要与结论，再决定是否投入时间精读，因为它们的选题相对贴近应用，风险较低。</p>
+<p>今日速读 5 篇 AI 论文，重点关注 LLM Agent 在交通场景中的安全性评测（7.0 分）。其中，最值得关注的是用依赖轨迹的评判误差和随时有效的审计，来发现 Agent 评测中的系统性风险；另一方向是借助真实到仿真环境，推动机器人智能体的规模化训练。普通读者可先看 LLM Agent 安全性评测那篇，再关注机器人仿真数据集的进展。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -93,12 +91,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">速读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">8 篇</strong>
+    <strong class="dpr-home-dashboard-count">5 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="CocoonBench: Can Multilingual Search Agents Escape Language Information Cocoons?">CocoonBench: Can Multilingual Search Agents Escape Language Information Cocoons?</span></li><li><span class="dpr-home-dashboard-paper-title" title="Diffs Are Cheap, Show Me the Trajectory: An Empirical Study of Trajectory-Informed Code Review">Diffs Are Cheap, Show Me the Trajectory: An Empirical Study of Trajectory-Informed Code Review</span></li><li><span class="dpr-home-dashboard-paper-title" title="From Memory Access to Evidence Sufficiency: Diagnosing and Addressing Demand--Evidence Misalignment">From Memory Access to Evidence Sufficiency: Diagnosing and Addressing Demand--Evidence Misalignment</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Transport-Safe Evaluation of LLM Agents: Trajectory-Dependent Judge Error and Anytime-Valid Auditing">Transport-Safe Evaluation of LLM Agents: Trajectory-Dependent Judge Error and Anytime-Valid Auditing</span></li><li><span class="dpr-home-dashboard-paper-title" title="RoboUniverse-10K: Toward the Scaling Era of Agentic Robotics via Real-to-Sim Environments">RoboUniverse-10K: Toward the Scaling Era of Agentic Robotics via Real-to-Sim Environments</span></li><li><span class="dpr-home-dashboard-paper-title" title="RecurSciBench: Benchmarking Recursive Self-Improvement in Data-Driven Scientific Research">RecurSciBench: Benchmarking Recursive Self-Improvement in Data-Driven Scientific Research</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-bench <strong>4</strong></span><span class="dpr-home-dashboard-tag">agent <strong>2</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>2</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-bench <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent <strong>1</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>1</strong></span></div>
 </section>
 </div>
 
