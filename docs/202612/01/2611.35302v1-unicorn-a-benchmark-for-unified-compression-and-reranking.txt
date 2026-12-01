@@ -1,0 +1,6887 @@
+UNICORN: A Benchmark for Unified Compression and Reranking
+Grace Byun1,2* †, Clifton Poth2*, Carlos Lassance2, Nils Reimers2
+1Emory University
+2Cohere
+Abstract
+Reranking and context compression are com-
+plementary strategies for identifying relevant
+document context in retrieval-augmented gen-
+eration. Despite recent methods that combine
+both, their joint evaluation remains limited.
+Existing benchmarks measure end-task accu-
+racy in clean retrieval settings, revealing lit-
+tle about why methods fail or how compres-
+sion interacts with reranking. We introduce
+UNICORN, a three-tier benchmark for unified
+evaluation of compression and reranking. The
+first tier, unit testing, isolates compression fail-
+ure modes under controlled, retrieval-free set-
+tings. The second-tier, integration testing, eval-
+uates reranking and compression over a fixed
+retrieval pool spanning 17 datasets, 10 domains,
+and 5 languages. The final, system testing, mea-
+sures robustness inside search agents with dy-
+namic retrieval. Further, we introduce metrics
+for preservation of answer-critical evidence and
+reranking-pruning alignment. We evaluate 11
+compression methods while training models
+for both hard and soft compression, enabling a
+direct comparison between the two regimes.
+1
+Introduction
+Large language models (LLMs) offer context win-
+dows of hundreds of thousands of tokens, but often
+fail to exploit them effectively (Liu et al., 2024;
+Hong et al., 2025). In Retrieval-Augmented Gener-
+ation (RAG) (Lewis et al., 2020), reranking effec-
+tively reduces the number of documents, but not
+the size of each, so large spans of irrelevant text
+still reach the LLM, degrading answer quality and
+increasing cost. Combining reranking with con-
+text compression has been proposed as a natural
+solution (Chirkova et al., 2025).
+A wide range of context compression meth-
+ods have been introduced (Wang et al. (2023);
+Jiang et al. (2024); Louis et al. (2026); inter alia).
+*Equal contribution.
+†Work done during an internship at Cohere.
+module under test
+1. Unit test
+RETRIEVAL-FREE
+User query
+No retrieval step
+absent
+single-doc per query
+COMPRESSOR
+rerank + compress
+compressed doc
+Generator
+LLM judge
+2. Integration test
+RETRIEVAL-FIXED
+User query
+Dense retriever
+frozen
+50 fixed candidates
+COMPRESSOR
+rerank + compress
+top-5 compressed docs
+Generator
+LLM judge
+3. System test
+RETRIEVAL-DYNAMIC
+Agent sub-query
+Dense retriever
+live
+50 candidates (this call)
+COMPRESSOR
+rerank + compress
+top-5 snippets
+Agent
+LLM judge
+re-query next call
+Figure 1: Three tiers for evaluating context compres-
+sion. The compressor is held fixed across tiers; only
+the retrieval regime changes, from absent, to computed
+once and frozen, to produced live on every agent call.
+Their evaluation, however, remains underdevel-
+oped. Many are tested on classic RAG benchmarks
+built from standardized Wikipedia corpora (Petroni
+et al., 2021), whereas production documents are
+far more diverse: noisy, of varying length, drawn
+from specialized domains, and laden with tables
+and formatting artifacts. Evaluations also tend to
+be fragmented, reporting only end-task accuracy
+and rarely revealing why a method fails. Crucially,
+none of the benchmarks measures compression and
+reranking jointly: a compressor is scored on re-
+trieval quality without inspecting which evidence
+it discards.
+We introduce UNICORN, a benchmark that eval-
+uates compression and reranking quality across
+three tiers and on domains relevant to real-world
+enterprise settings. The Unit Test probes a com-
+pressor in isolation on controlled, retrieval-free in-
+puts, exposing failure modes over evidence posi-
+tion, distractors, length, and language. The Inte-
+gration Test freezes a realistic pool shared across
+methods, measuring rerank-and-compress quality
+on diverse data. The System Test embeds the com-
+pressor in a live search agent, where the output of
+the former searches shapes later queries, stressing
+robustness under compounding, closed-loop errors.
+arXiv:2611.35302v1  [cs.IR]  25 Nov 2026
+
+
+We further propose two diagnostic metrics beyond
+end-task accuracy: whether the evidence needed
+to answer survives compression, and whether a
+method’s reranking decisions and its compression
+rate agree on document relevance.
+We evaluate a diverse set of publicly available
+hard and soft compression methods on our bench-
+mark to obtain a comprehensive picture of their
+strengths and weaknesses. Because existing meth-
+ods are trained with various base models and data,
+direct comparisons between the two compression
+regimes are difficult. We therefore train hard and
+soft baselines using matched base models and train-
+ing data. With targeted improvements to the train-
+ing setup, our hard compression model surpasses
+all prior baselines, and our soft model surpasses
+the prior soft baseline.
+Our main contributions are as follows:
+• We introduce UNICORN12 for evaluating
+ranking and compression quality over three
+tiers from unit testing to end-to-end system
+testing.
+• We evaluate various compression methods on
+UNICORN, isolating their strengths and weak-
+nesses in realistic and noisy settings.
+• We train and release directly comparable
+hard3 and soft4 compression baselines that
+define the current Pareto frontier on our bench-
+mark.
+2
+Background and Related Work
+Context Compression.
+Context compression
+methods can be broadly categorized into two main
+regimes. Hard compression methods operate in
+the token space and reduce the number of tokens
+passed to the decoder model. Hard compression
+can be abstractive (Xu et al., 2024; Yoon et al.,
+2024), where the compressor model generates a
+short summary of the document to compress, or ex-
+tractive, where the compressor selects spans to pass
+to the decoder on a token-level (Pan et al., 2024;
+Jiang et al., 2024) or sequence-level (Hwang et al.,
+2024; Mohamed et al., 2026; Do et al., 2026; Xu
+et al., 2024). Soft compression methods operate in
+1https://huggingface.co/datasets/
+unicorn-rerank/unicorn-benchmark
+2https://github.com/byunsj/unicorn-benchmark
+3https://huggingface.co/unicorn-rerank/
+unicorn-comp-h
+4https://huggingface.co/unicorn-rerank/
+unicorn-comp-s
+the latent space of the decoder (Cheng et al., 2024;
+Rau et al., 2025; Louis et al., 2025, 2026; Li et al.,
+2026; Pilchen et al., 2026) and aim to compress
+relevant context into vector representations.
+In a RAG setting, context compression can ei-
+ther be query-aware, i.e., dependent on the search
+query, or query-agnostic. Query-aware compres-
+sion naturally fits with the reranking stage in re-
+trieval pipelines, which is often realized by cross-
+encoders (Nogueira et al., 2019; Lin et al., 2020).
+Other work integrates reranking into the generator
+itself (Yu et al., 2024b), but still passes each se-
+lected document in full. Recent work has started to
+leverage the synergy between reranking and com-
+pression (Déjean and Clinchant, 2026), and our
+benchmark sits exactly at this intersection.
+RAG Benchmarks.
+Retrieval benchmarks com-
+prehensively evaluate systems across diverse do-
+mains and languages (Thakur et al., 2021; Zhang
+et al., 2023; Muennighoff et al., 2023). More recent
+benchmarks focus on various aspects of RAG, such
+as challenging technical (Thakur et al., 2026) and
+enterprise (Loison et al., 2026) documents, multi-
+hop (Tang and Yang, 2024), reasoning (SU et al.,
+2025), and deep research (Chen et al., 2025). Di-
+agnostic frameworks further analyze RAG beyond
+end-task accuracy, either with fine-grained metrics
+for the retriever and generator (Ru et al., 2024) or
+by studying how retriever, reranker, and reader con-
+figurations interact (Hsia et al., 2025), but none of
+them treats compression as a separate component.
+Our benchmark complements these works by ex-
+plicitly focusing on context compression as a new
+dimension to evaluate.
+3
+Evaluation Settings
+UNICORN mirrors the software-testing pyramid:
+Unit Test, Integration Test, and System Test. The
+one technical variable that changes across tiers
+is how the compressor’s input documents are ob-
+tained, so we tag each tier with its retrieval regime,
+retrieval-free, retrieval-fixed, or retrieval-dynamic.
+See Figure 1 and Table 1.
+3.1
+Unit Test (Retrieval-Free)
+This tier removes retrieval altogether. Context is
+manually assembled to target one specific failure
+mode, so any failure is attributable to the compres-
+sor itself rather than to what was retrieved. We
+build 10 queries for each of 10 diagnostic query
+types, for a total of 100 queries (Table 2), each
+
+
+Setting
+Retrieval
+Context Control
+Scale
+What it evaluates
+Unit Test
+Free
+Full; position, distractors, length,
+language are experimenter-set
+100 (10 Q types × 10)
+Mechanistic failure modes of the
+compressor alone
+Integration
+Test
+Fixed
+Realistic but frozen; identical pre-
+retrieved pool
+12,775 (10 domains, 5
+languages)
+Generalization across domain, lan-
+guage, document length
+System Test
+Dynamic
+Live;
+the compressor’s output
+shapes the agent’s next query
+1,076 (2 domains, vari-
+able # calls)
+End-to-end robustness under com-
+pounding, closed-loop errors
+Table 1: UNICORN Tiers. Retrieval regime varies across tiers: a single document with no retrieval (Unit), a fixed
+pool retrieved once and shared across methods (Integration), or documents retrieved turn-by-turn by a live agent
+reacting to the compressor’s own output (System).
+Query Type
+Source
+MULTI-HOP LONG
+HotpotQA (bridge)
+NUMERICAL TABLES
+FinQA, Wikipedia
+SCATTERED EVIDENCE
+arXiv papers
+INFORMATION DENSITY
+SQuAD v1.1, Wikipedia
+ADVERSARIAL DISTRACTOR
+HotpotQA
+CONTEXTUALIZED
+Quoref
+UNION
+Wikipedia
+SUMMARIZATION
+Wikipedia
+UGLY FORMATTING
+FinQA, Wikipedia
+CROSS-LINGUAL
+ViDoRe-FR, KorQuAD,
+JSQuAD
+Table 2: Unit Test: ten query types and source datasets.
+Details and citations are in Table 17 (Appendix F).
+isolating one mechanism that a compressor could
+plausibly get wrong (e.g., evidence split across two
+widely separated positions, or a same-topic adver-
+sarial distractor). Refer to Appendix F.1 and Ta-
+ble 17 for details on data construction.
+3.2
+Integration Test (Retrieval-Fixed)
+This tier plugs the compressor into the full
+rerank →compress →generate →judge pipeline.
+Tasks are selected to represent diverse domains
+with a focus on noisy, real-world and enterprise
+data (Table 3). Retrieval is computed once per
+query and held fixed. Cohere Embed-4 (Cohere,
+2025a) returns the top-50 candidates, with any
+missing gold document manually inserted to en-
+sure its inclusion. All methods rerank and com-
+press this same 50-document pool down to their
+own top-5. Relative to the Unit Test, this tier trades
+fine-grained failure attribution for realism such as
+genuine document noise, different languages, and
+long documents.
+3.3
+System Test (Retrieval-Dynamic)
+The System Test embeds the compressor inside
+a live search agent that issues its own queries
+over multiple turns and decides, based on what
+the compression model returns, whether to an-
+swer or search again.
+Retrieval is no longer
+fixed, so any passage the compressor processes
+incorrectly can steer the agent toward a worse
+follow-up query, letting errors compound turn over
+turn in ways invisible to single-shot evaluation.
+This tier spans two complementary settings drawn
+from existing agentic benchmarks: open-domain
+web browsing over a large, heterogeneous corpus
+(BrowseComp-Plus (Chen et al., 2025)) and struc-
+tured, table- and number-heavy enterprise docu-
+ment QA (OfficeQA (Databricks, 2025; Opsahl-
+Ong et al., 2026)), for a combined 1,076 queries.
+Following Chen et al. (2025), the baseline passes
+the top-5 retrieved documents to the agent with-
+out reranking or compression. We use Qwen3-
+Embedding-8B over the pre-built BrowseComp-
+Plus index for retrieval and gpt-oss-120B as the
+agent. OfficeQA follows the same protocol with
+Embed v4 as the retriever. For all compressors we
+use the recommended thresholds, and conservative
+settings only when these compress too aggressively
+(Appendix H.1). For OfficeQA we mainly report
+exact and numeric-tolerance accuracy following
+Databricks (2025). LLM-judge results are in Ap-
+pendix H.2.2. More details in Appendix H.1.
+4
+Metrics
+UNICORN uses LLM judge scores as the main
+quality metric across tiers. Evidence Recall and
+Ranking-Compression Alignment are introduced as
+additional diagnostic metrics.
+LLM Judge.
+Across all tiers, generated answers
+are scored by an LLM judge (Qwen3.5-35B-A3B,
+Qwen Team (2026)) against reference answers. See
+Appendix E for prompting details and robustness
+of judge selection.
+Evidence Recall.
+End-task accuracy alone can-
+not tell whether a compressor discarded the infor-
+mation needed to answer. Evidence Recall mea-
+sures the fraction of gold evidence that survives
+compression. Three datasets (ConditionalQA, Hot-
+
+
+Dataset
+Lang.
+Domain
+Query Type
+#Q
+Highlighted aspect
+ViDoRe V3
+(Loison et al., 2026)
+En
+Computer Science,
+Fi-
+nance,
+HR,
+Industrial,
+Pharmaceuticals
+Document-grounded
+(extractive, numerical,
+boolean, multi-hop)
+1,489
+Enterprise
+domains;
+PDF →Markdown
+Fr
+Energy, Finance, Physics
+Document-grounded
+930
+Multilingual
+Academic Papers (New)
+(Alican Acar, 2024)
+En
+arXiv scientific papers
+Numbers/metrics, Enti-
+ties, Multi-hop logic
+372
+Long docs; synthetically
+generated from ArXiver
+JSQuAD
+(Kurihara et al., 2022)
+Ja
+Wikipedia
+Extractive
+200
+Multilingual
+KorQuAD
+(Kim et al., 2020)
+Ko
+Wikipedia
+Extractive
+100
+Multilingual;
+HTML →MD
+KLUE-MRC
+(Park et al., 2021)
+Ko
+News, Wikipedia
+Extractive
+200
+Multilingual
+LegalQuAD
+(Hoppe et al., 2021)
+De
+Legal
+Extractive
+200
+Multilingual, Legal
+FinQA
+(Chen et al., 2021)
+En
+Finance; earnings reports
+Numerical reasoning
+1,138
+Tables (hard to compress)
+& Calculation
+HotpotQA
+(Yang et al., 2018)
+En
+Wikipedia
+Multi-hop (2-hop)
+7,405
+Multi-hop reasoning
+Enterprise RAG Bench
+(Sun et al., 2026)
+En
+Simulated enterprise docs
+(Slack, Jira, Confluence)
+Constrained, Semantic,
+Conflicting info, . . .
+470
+Realistic enterprise RAG
+ConditionalQA
+(Sun et al., 2022)
+En
+Public policy
+Extractive,
+boolean,
+conditional, multi-hop
+271
+Scenario
+descriptions,
+conditional answers
+Total
+10 domains, 5 languages
+12,775
+Table 3: Integration Test datasets. All examples provide a pre-retrieved candidate pool (with the gold document
+guaranteed within the top-50 candidates) and gold-evidence span annotations. (Academic Paper is the sole exception
+that uses a fixed 10-document pool; Appendix B).
+potQA and LegalQuAD) provide native evidence
+annotations that are used directly. For all remain-
+ing datasets, evidence spans are annotated by an
+ensemble of two LLMs: a span selected by both
+models gets weight w=2, a span selected by one
+gets w=1, and the metric is the weight of preserved
+spans divided by the weight of all gold spans. This
+rewards consensus evidence more while still credit-
+ing single-model spans. A human-annotated subset
+validates the LLM annotations (Appendix C).
+Ranking–Compression
+Alignment.
+Ideally,
+ranking and compression should agree and the
+top-ranked document should not be emptied
+entirely. We report three diagnostics (Table 11).
+M1, top-1 empty rate: the fraction of queries
+for which compression completely removes the
+rank-1 document. M2, rank alignment: per query,
+the Spearman agreement between the reranker
+order and the order induced by token retention
+kept(d)/orig(d), averaged over queries.
+M3,
+downstream impact:
+the gap in mean judge
+accuracy between queries whose rank-1 document
+stays nonempty and those whose rank-1 document
+is emptied (Appendix D.1).
+5
+Compression Methods
+This section first presents evaluated existing meth-
+ods and then our own trained baselines.
+5.1
+Existing Public Baselines
+We compare different existing baselines including
+hard and soft compression. Provence (Chirkova
+et al., 2025), XProvence (Mohamed et al., 2026),
+OpenProvence (Tateno, 2025), Semantic Highlight
+(Zilliz, 2026), LLMLingua-2 (Pan et al., 2024),
+LongLLMLingua (Jiang et al., 2024), Sentinel
+(Zhang et al., 2026), RECOMP (Xu et al., 2024),
+DSLR (Hwang et al., 2024) 5, and OSCAR (Louis
+et al., 2026). We additionally include Keyword
+Snippet, a rule-based baseline that scores spans by
+query-term overlap and applies no learned model.
+See Table 7 in Appendix A for details.
+For Integration and System Tests, we keep the
+top-5 of the 50 retrieved candidates by each
+method’s document-level score. Semantic High-
+light, LLMLingua-2, Sentinel, RECOMP, OSCAR,
+and Comp-S produce no ranking signal, so we
+5We use Zerank-2 as reranker for DSLR, following Ze-
+roEntropy (2026).
+
+
+Model (threshold, comp %)
+Multi-hop Numeric
+Scattered Info-dens. Adversar. Context.
+Union
+Summariz.Ugly-fmt
+X-lingual
+Avg.
+Unpruned (Oracle)
+0.77
+0.99
+0.97
+1.00
+1.00
+1.00
+0.97
+0.35
+0.90
+0.96
+0.89
+Comp-H (ours) (τ0.4, 75%)
+0.52
+1.00
+0.78
+1.00
+1.00
+0.72
+0.92
+0.45
+0.87
+0.71
+0.80
+Comp-S (ours) (94%)
+0.03
+0.71
+0.15
+0.81
+0.60
+0.76
+0.23
+0.75
+0.80
+0.24
+0.51
+Semantic Highlight (τ0.1, 76%)
+0.65
+1.00
+0.74
+1.00
+1.00
+0.41
+0.88
+0.51
+0.89
+0.83
+0.79
+OpenProvence (τ0.2, 76%)
+0.71
+0.88
+0.71
+1.00
+1.00
+0.71
+0.88
+0.36
+0.89
+0.71
+0.78
+Provence (τ0.2, 74%)
+0.32
+0.93
+0.71
+1.00
+0.80
+0.62
+0.89
+0.48
+0.90
+0.70
+0.73
+DSLR-Zerank (τ0.3, 73%)
+0.51
+1.00
+0.62
+1.00
+0.90
+0.33
+0.78
+0.48
+0.89
+0.78
+0.73
+Sentinel (τ0.3, 72%)
+0.80
+0.88
+0.63
+1.00
+0.90
+0.73
+0.45
+0.39
+0.70
+0.67
+0.72
+RECOMP (τ0.5, 68%)
+0.41
+0.90
+0.52
+0.90
+0.81
+0.61
+0.23
+0.33
+0.60
+0.03
+0.53
+XProvence (τ0.3, 78%)
+0.03
+0.42
+0.06
+0.91
+0.70
+0.64
+0.70
+0.60
+0.71
+0.51
+0.53
+Oscar (94%)
+0.02
+0.33
+0.05
+0.87
+0.90
+0.80
+0.25
+0.41
+0.42
+0.11
+0.42
+LLMLingua-2 (τ0.2, 76%)
+0.17
+0.32
+0.09
+0.47
+0.12
+0.41
+0.20
+0.51
+0.43
+0.31
+0.30
+Keyword Snippet (86%)
+0.03
+0.32
+0.07
+0.41
+0.21
+0.42
+0.01
+0.18
+0.12
+0.42
+0.22
+LongLLMLingua (τ0.2, 65%)
+0.05
+0.13
+0.04
+0.33
+0.22
+0.23
+0.06
+0.07
+0.31
+0.13
+0.15
+Table 4: Per-query-type judge accuracy on the Unit Test at matched compression ratio (each at the threshold closest
+to 75%). Comp-S, Oscar and Keyword Snippet expose no keep-threshold and therefore appear as single points
+(compression ratio in parentheses); for the two soft compressors this is the nominal rate-16 figure. Blue outline
+marks the best pruning model per column, ties included.
+rerank their candidates with bge-reranker-v2-m3
+(Chen et al., 2024) before compression. For Unit
+and Integration Tests, all methods feed their re-
+tained text to a shared generator, Qwen3.5-9B
+(Qwen Team, 2026), except OSCAR, which de-
+codes with its own trained model.
+5.2
+Matched Hard and Soft Compression
+Existing baselines use a wide variety of base mod-
+els and training corpora. To allow for a more direct
+comparison between the hard and soft compres-
+sion regimes, we train our own hard (Comp-H) and
+soft (Comp-S) compressor baselines using identical
+base model, generator and training data.
+Compressor.
+Both compression regimes share
+the same pre-trained base. We select BidirLM-0.6B
+(Boizard et al., 2026), a Qwen decoder adapted to
+a bidirectional encoder by continued pre-training.
+For Comp-H, we follow the setup of Chirkova et al.
+(2025) with a per-token relevance prediction head
+and a per-sequence reranking head. For Comp-S,
+we follow Louis et al. (2026) in appending learn-
+able memory tokens to the compressor input.
+Training data.
+The first pool of training data,
+shared with many public baselines, primarily con-
+tains queries and documents sourced from web
+search and Wikipedia, such as MSMarco (Bajaj
+et al., 2016) or Natural Questions (Kwiatkowski
+et al., 2019), extended by similar multilingual data.
+We extend this data by a second pool that consists
+of publicly available corpora of parsed PDF docu-
+ments, such as from ColPali (Faysse et al., 2025).
+Each training sample consists of query, positive,
+and mined hard negative documents. Details on
+the exact training datasets used can be found in
+Appendix I.1.
+For Comp-H, we derive sequence level relevance
+annotations from an LLM teacher. To support di-
+verse and multilingual documents, all text is seg-
+mented with the model-based method proposed in
+Frohmann et al. (2024). We add rule-based segmen-
+tation for splitting tables into rows. All segmented
+documents are then annotated with Qwen3.5-27B
+(Qwen Team, 2026) with reasoning enabled. For
+Comp-S, we augment all training samples with an-
+swers by the generator from the non-compressed
+documents. For reranking, we obtain teacher scores
+by scoring all samples with Cohere Rerank 4 Pro
+(Cohere, 2025b). As a last preparation step, we
+filter all training sets to remove samples with low
+consistency between the span relevance and the
+reranking teacher. See Appendix I.2 for details on
+filtering and Appendix I.3 for training details.
+6
+Results & Analysis
+6.1
+Unit Test
+Overview.
+Table 4 reports judge accuracy on
+each of the ten unit-test query types at matched
+compression. At the ≈75% compression point,
+margins among the top three are narrow. Comp-H
+is best or tied-best on five of the ten types and leads
+with 0.80, followed by Semantic Highlight (0.79)
+and OpenProvence (0.78). Sentinel (0.72) and RE-
+COMP (0.53) rank below Provence and DSLR-
+
+
+0
+20
+40
+60
+80
+100
+0
+0.2
+0.4
+0.6
+Gold Oracle (0.73)
+Compression Ratio (%)
+Avg. Answer Accuracy
+0
+20
+40
+60
+80
+100
+0
+20
+40
+60
+80
+Compression Ratio (%)
+Evidence Recall (%)
+0
+20
+40
+60
+80
+Keyword
+LongLLMLingua
+Provence
+XProvence
+DSLR-Zerank
+BGE-M3
+OpenProvence
+Comp-H
+52.1
+64.3
+64.7
+65
+70.2
+73
+74
+79.3
+Rerank nDCG@5
+Comp-H
+Comp-S
+Oscar
+DSLR-Zerank
+OpenProvence
+Sem HL
+Provence
+XProvence
+Sentinel
+RECOMP
+LLMLingua-2
+LongLLMLingua
+Keyword
+Figure 2: Average answer accuracy (left), evidence recall (middle), and reranking nDCG@5 (right) on the 17
+Integration Test datasets. Open circles mark each reranker’s no-pruning top-5 baseline, and the gold-oracle line is
+the setting where full gold documents are given. Soft compressors produce no readable text and thus no evidence
+recall, so they appear only on the left. Evidence recall counts a gold evidence sentence that survives in the kept
+context. Comp-H ranks evidence best in all three panels.
+EN Factoid / RAG
+Multilingual
+Vidore – EN
+Vidore – FR
+Model (config, ratio)
+Acad.
+ConQAFinQA Hotpot Enter.
+JSQ.
+KorQ. KLUE Legal
+CS
+Fin.
+HR
+Ind.
+Pharm. Energy Fin.
+Phys.
+Gold Oracle
+.95
+.76
+.55
+.87
+.83
+.96
+.84
+.88
+.83
+.69
+.64
+.61
+.62
+.58
+.63
+.58
+.55
+Comp-H (τ0.2, 75%)
+.92
+.66
+.41
+.46
+.59
+.92
+.75
+.76
+.75
+.66
+.55
+.58
+.54
+.52
+.60
+.54
+.55
+Comp-S (94%)
+.16
+.48
+.07
+.42
+.33
+.61
+.18
+.25
+.33
+.62
+.37
+.37
+.39
+.33
+.42
+.34
+.50
+Oscar (94%)
+.12
+.40
+.04
+.69
+.12
+.49
+.07
+.17
+.07
+.57
+.24
+.28
+.34
+.32
+.22
+.16
+.26
+DSLR-Zerank (τ0.5, 75%)
+.72
+.66
+.27
+.23
+.41
+.92
+.58
+.49
+.57
+.51
+.44
+.45
+.39
+.46
+.53
+.43
+.53
+OpenProvence (τ0.2, 74%)
+.84
+.71
+.29
+.44
+.50
+.92
+.61
+.61
+.70
+.62
+.45
+.52
+.46
+.45
+.51
+.43
+.45
+Semantic HL (τ0.1, 77%)
+.80
+.63
+.26
+.42
+.55
+.92
+.72
+.62
+.77
+.59
+.47
+.51
+.44
+.50
+.55
+.49
+.53
+Provence (τ0.1, 74%)
+.78
+.62
+.22
+.35
+.47
+.91
+.47
+.51
+.51
+.62
+.42
+.47
+.44
+.49
+.46
+.40
+.49
+Sentinel (τ0.1, 77%)
+.75
+.54
+.22
+.47
+.35
+.83
+.39
+.52
+.61
+.38
+.38
+.36
+.32
+.44
+.42
+.39
+.46
+RECOMP (τ0.6, 70%)
+.69
+.45
+.17
+.18
+.32
+.82
+.55
+.67
+.40
+.59
+.34
+.31
+.35
+.35
+.34
+.24
+.37
+XProvence (τ0.3, 77%)
+.09
+.29
+.06
+.37
+.19
+.89
+.27
+.57
+.23
+.51
+.38
+.39
+.36
+.46
+.41
+.35
+.51
+LLMLingua-2 (τ0.2, 77%)
+.38
+.48
+.05
+.15
+.17
+.14
+.32
+.21
+.32
+.41
+.24
+.24
+.21
+.15
+.29
+.27
+.18
+LongLLMLingua (τ0.1, 64%)
+.15
+.24
+.05
+.42
+.13
+.47
+.05
+.06
+.10
+.20
+.16
+.15
+.18
+.24
+.15
+.15
+.25
+Keyword Snippet (80%)
+.07
+.13
+.05
+.27
+.12
+.92
+.31
+.41
+.24
+.17
+.13
+.13
+.20
+.24
+.14
+.15
+.26
+Table 5: Integration Test per-dataset judge accuracy at matched compression (≈75% target); each model is shown
+at its configuration closest to 75%. Comp-H outperforms other baselines in 13 out of 17 datasets. See Appendix G.
+Zerank (0.73), and all sentence-level methods stay
+far above LLMLingua-2, LongLLMLingua, and
+Keyword Snippet. Semantic Highlight matches or
+surpasses Comp-H at higher compression (Figure 8
+in Appendix F).
+Compressor failure modes.
+Unit Test controls
+the context construction process, so failures di-
+rectly reflect limitations in compression rather than
+retrieval errors. Table 4 shows that compression
+difficulty is highly dependent on the structure of
+the required evidence. The types that are hard for
+every method break the same assumption: that the
+answer resides in the single most query-similar sen-
+tence, which is the signal most compressors rely on.
+In CONTEXTUALIZED queries, the answer sentence
+often contains only a pronoun, while the referenced
+entity appears in an earlier sentence with low query
+similarity. Similarity-based compressors therefore
+discard the antecedent and break the coreference
+chain. SCATTERED queries spread the required ev-
+idence over several spans that are all needed, so
+a compressor tuned to keep the top span returns a
+partial answer. MULTI-HOP LONG queries embed
+the two gold HotpotQA paragraphs inside a single
+128K-token document of distractor paragraphs, so
+removing either one breaks the reasoning chain.
+CROSS-LINGUAL queries require relevance match-
+ing across languages, which is noisier and causes
+correct evidence to be discarded more often as
+compression increases. These failures are struc-
+tural rather than model specific, which is why these
+categories remain challenging for most methods.
+On top of this, RECOMP drops to 0.03 on CROSS-
+LINGUAL, likely because its encoder is trained only
+on English NQ.
+Same average, different budgets.
+The average
+compression ratio hides how methods spread com-
+pression across query types. At the matched set-
+ting, every other sentence-level pruner removes
+over 99.6% of the MULTI-HOP LONG document
+
+
+(fewer than 500 of 128K tokens kept), while Sen-
+tinel removes 68–74% of every type and keeps
+about 38K tokens. Its top MULTI-HOP LONG score
+(0.80, above the unpruned 0.77) thus comes from
+keeping more context, not from more precise se-
+lection. We still match on the average ratio, since
+in practice one threshold is used for all inputs and
+the compressor decides how much to keep per doc-
+ument. Adapting this budget is part of what the
+benchmark measures.
+Where compression is beneficial.
+On INFOR-
+MATION DENSITY, ADVERSARIAL DISTRACTOR,
+and NUMERICAL TABLES, the best methods stay
+at the uncompressed ceiling while discarding most
+of the context, so here compression is essentially
+free. On SUMMARIZATION, results look even bet-
+ter: the uncompressed setting reaches only 0.35
+and almost every compression method passes it.
+These broad overview questions span multiple sub-
+topics and have no single answer-bearing span, and
+with the full context generators tend to elaborate on
+a few sub-topics rather than covering all of them.
+Compression removes redundant details, and the
+resulting answers cover the sub-topics more evenly.
+Two factors help: how much is removed — holding
+the model fixed, Comp-H improves from 0.45 at
+τ0.4 to 0.62 at τ0.9 — and the compression fam-
+ily, where Comp-S achieves the best performance
+(0.75). Soft compression summarizes the context
+into a dense paraphrase instead of selecting sen-
+tences, which is exactly what an overview question
+rewards. Detailed results and qualitative examples
+are in Appendix F.
+6.2
+Integration Test
+Overview.
+Figure 2 shows the average judge
+score and evidence recall against compression ratio,
+aggregated over 17 datasets. Multiple models start
+from similar no-compression baselines but drop
+differently as compression increases. Token-level
+compressors and keyword snippets drop fastest,
+reaching around 0.2 accuracy at about 75% com-
+pression. Comp-H defines the Pareto frontier in
+the accuracy–compression space. At about 75%
+compression, it keeps a judge score of 0.63, close
+to its no-compression baseline (0.68).
+Compression depends on answer structure.
+When answers require exact spans or structured
+6For BrowseComp-Plus, we follow Chen et al. (2025) and
+truncate retrieved documents to the first 512 tokens. See
+Appendix H.1.2 for analysis.
+values, fine-grained token-level compression can re-
+move critical information. As in Table 5, on FinQA,
+every method performs below its typical level, but
+token-level compressors collapse (LLMLingua-2
+and LongLLMLingua 0.05) compared with Comp-
+H (0.41). Token-level deletion removes decimal
+points and table delimiters, causing values to de-
+tach from row and column headers. Soft compres-
+sion also fails here: replacing passages with a fixed
+number of memory embeddings forces the genera-
+tor to regenerate rather than copy. Numeric values
+and proper names are easily lost under this con-
+straint, so it struggles on numeric and entity-centric
+tasks (e.g., Academic Papers and FinQA).
+In contrast, soft compression is preferable when
+answers require semantic judgment or aggrega-
+tion rather than verbatim extraction. On ViDoRe
+Computer Science boolean queries, Comp-S (0.94)
+and OSCAR (0.80) match or exceed the gold-
+document oracle (0.82) despite 94% compression
+(Appendix G.1.3). Since Comp-S and OSCAR
+only run at a fixed rate (≈93.6%), we also com-
+pare all methods at a matched ratio (Table 19, Ap-
+pendix G). Boolean questions often depend on the
+overall meaning of passages rather than a single
+answer-bearing sentence, causing sentence-level
+pruning to discard useful context. This pattern
+mirrors the Unit Test, where soft compression is
+strong for summarization or contextualized queries
+requiring coreference resolution. The advantage
+of each strategy is thus not determined by task dif-
+ficulty alone, but by how evidence is distributed
+and answers are structured. See Appendix G.2 for
+examples.
+Ranking and compression can disagree.
+The
+Integration Test reveals that producing ranking
+scores and the pruning mask from the same model
+does not guarantee alignment between the two. Our
+alignment diagnostics make this clear: XProvence
+(τ0.3) removes all content from its rank-1 docu-
+ment for 33% of queries, achieving only 0.16 judge
+accuracy on these cases compared with 0.47 when
+the top-ranked document retains some content (Ap-
+pendix G.1.2). This pattern holds across methods:
+documents preserved by ranking can still be lost
+during compression, degrading answer quality.
+Evidence recall as a proxy for final quality.
+For sentence-level hard compression methods, evi-
+dence recall correlates strongly with judge accuracy
+across configurations (Pearson r=0.980, n=98;
+partial r=0.967 controlling for compression ra-
+
+
+BrowseComp-Plus
+OfficeQA
+Method
+Mode
+Acc.
+Recall
+Comp.%
+Search
+±5%
+±1%
+±0.1%
+Exact
+Recall
+Comp.%
+Search
+Baseline 6
+Retrieval-only
+40.8
+46.0
+0
+9.6
+38.3
+31.3
+27.2
+22.2
+39.7
+0
+5.0
+Rerank-only (BGE)
+45.9
+50.7
+0
+9.5
+45.0
+39.1
+34.9
+29.4
+48.5
+0
+3.9
+Comp-H
+Compr-only
+47.2
+50.2
+98.3
+12.5
+30.5
+23.2
+20.7
+16.3
+40.2
+83.8
+7.7
+Rerank+Compr.
+64.1
+65.6
+98.8
+10.5
+41.9
+32.9
+26.8
+22.8
+59.8
+84.6
+6.7
+DSLR-Zerank
+Compr-only
+31.9
+42.3
+94.6
+12.4
+31.4
+24.1
+19.2
+14.3
+39.8
+49.5
+6.0
+Rerank+Compr.
+44.6
+53.7
+95.8
+10.7
+41.6
+35.5
+27.4
+22.9
+46.7
+37.8
+5.0
+OpenProvence
+Compr-only
+43.3
+47.2
+97.0
+11.9
+32.9
+25.6
+20.3
+16.3
+39.5
+78.3
+7.7
+Rerank+Compr.
+56.3
+59.0
+97.4
+10.1
+37.8
+27.2
+19.9
+17.5
+49.9
+79.2
+7.1
+Provence
+Compr-only
+38.6
+46.2
+96.3
+11.9
+27.2
+20.7
+16.7
+15.0
+39.7
+80.1
+8.0
+Rerank+Compr.
+52.5
+58.1
+95.7
+11.6
+29.3
+23.6
+19.1
+16.3
+43.7
+81.1
+8.0
+XProvence
+Compr-only
+26.9
+42.1
+88.2
+12.6
+14.2
+10.6
+8.9
+7.7
+41.5
+94.3
+12.2
+Rerank+Compr.
+23.1
+37.3
+92.0
+12.6
+16.3
+10.2
+7.8
+6.9
+51.0
+93.5
+12.0
+Semantic HL
+Compr-only
+41.9
+46.9
+96.4
+12.7
+37.0
+30.1
+25.2
+19.5
+38.8
+44.4
+5.8
+Rerank+Compr.
+48.9
+53.1
+97.0
+11.3
+39.8
+31.3
+26.0
+20.7
+46.6
+43.1
+4.8
+LLMLingua-2
+Compr-only
+28.9
+35.1
+46.2
+6.4
+25.6
+18.3
+16.7
+13.8
+38.8
+36.8
+6.0
+Rerank+Compr.
+23.1
+32.5
+46.0
+4.7
+28.6
+20.4
+15.9
+12.2
+46.9
+36.6
+5.2
+LongLLMLingua
+Compr-only
+16.5
+33.0
+48.6
+6.9
+4.1
+1.2
+1.2
+0.8
+37.6
+42.5
+7.8
+Rerank+Compr.
+28.3
+43.1
+45.7
+7.9
+5.7
+3.3
+2.0
+1.2
+41.9
+42.5
+7.9
+Table 6: System Test results with the gpt-oss-120B agent. Recall is the fraction of gold documents that the agent
+retrieves over the whole interaction. The bar in Comp.% is the percentage of retrieved tokens that the compressor
+removes. Search is the average number of search tool calls per query.
+0
+20
+40
+0
+20
+40
+60
+Answer accuracy (%)
+88
+92
+96
+100
++rerank
+retrieval
+BrowseComp-Plus (open-web search)
+Compression Ratio (%)
+0
+20
+40
+60
+80
+100
+0
+10
+20
+30
+40
++rerank
+retrieval
+Compression Ratio (%)
+Numeric accuracy (%)
+OfficeQA (enterprise docs)
+Comp-H
+DSLR
+OpenProv.
+Prov.
+XProv.
+SemHL
+LLMLingua-2
+LongLLMLingua
+Baseline (retrieval)
+Baseline (+rerank)
+Figure 3: System Test (Left: BrowseComp-Plus, Right: OfficeQA): answer accuracy vs. compression ratio using
+the 120B agent. Each method is shown at both operating points (⋆Rerank+Compress, • Compress-only); ◦and
+□are the no-compression baselines (retrieval-only and rerank-only with BGE). On OfficeQA the marker is the
+exact numeric accuracy and the whisker above it reaches the accuracy within a ±5% tolerance; the two dashed
+lines there are drawn at the ±5% level of each baseline. Top-right is best: our model is alone in that corner on
+BrowseComp-Plus. On OfficeQA, no compressor recovers the rerank-only baseline, but Comp-H comes the closest
+to it and matches DSLR-Zerank while compressing about twice as much.
+tio). The association also holds per query (pooled
+r=0.55, positive in all 17 datasets) and transfers to
+held-out datasets and compressors (Appendix D.2),
+indicating that performance depends on which ev-
+idence spans are retained, not simply how much
+text is removed. Evidence recall can therefore com-
+pare sentence-level compressors without running
+generation, but it is not a per-query substitute for
+end-task accuracy.
+6.3
+System Test
+BrowseComp-Plus.
+The results exhibit a two-
+stage pattern. Compression alone improves over
+the retrieval-only baseline for three evaluated sys-
+tems including Comp-H, even though both operate
+on the same per-search top-5 budget (Table 6). This
+suggests that removing redundant context can help
+the agent exploit retrieved evidence more effec-
+tively rather than just reducing the input length. In-
+terestingly, compression also increases interaction-
+level retrieval recall across many evaluated sys-
+tems, suggesting that a more focused context helps
+the agent exploit search more effectively. Adding
+reranking further improves performance for most
+systems by improving both evidence quality and
+final answer accuracy. The pattern is not univer-
+sal, however. For XProvence and LLMLingua-2,
+reranking lowers interaction-level recall. A likely
+reason is that a narrow reranker and an aggressive
+compressor remove too much together, leaving the
+
+
+agent with insufficient context to form a good next
+query. Such interactions are difficult to observe in
+static retrieval benchmarks because they depend on
+how the agent adapts its search behavior over the
+course of retrieval.
+OfficeQA.
+OfficeQA shows a different trend.
+Compression alone performs worse than the
+retrieval-only baseline for every evaluated sys-
+tem, and reranking recovers only part of the loss.
+Reranking raises interaction-level recall for all com-
+pressors, by nearly 20 points in the best case, but
+only two systems exceed the retrieval-only baseline
+in exact match, and none reaches the rerank-only
+baseline. On numeric documents, therefore, com-
+pression degrades answer quality, and higher recall
+does not translate into higher answer accuracy. The
+main challenge is preserving small but critical nu-
+merical evidence, since removing a single token,
+row, or table cell can eliminate the exact value re-
+quired for answering. Compressors that operate at
+the token level are the most vulnerable in this set-
+ting, which is consistent with the failures observed
+in our Unit and Integration Tests.
+What compression still buys is cost: Comp-H
+matches the retrieval-only baseline (22.8 vs. 22.2
+exact) while removing 84.6% of the retrieved to-
+kens, whereas DSLR-Zerank reaches a similar
+score only by keeping most of the context (37.8%
+removed). As shown in Appendix H.2.4, this also
+holds when accounting for all tokens in agentic tra-
+jectories. We additionally benchmark end-to-end
+latency for all methods in Appendix J.
+7
+Conclusion
+We introduced UNICORN, a benchmark for joint
+evaluation of context compression and reranking
+across three levels, from controlled document-level
+tests to live search agents. Our analysis shows that
+compression is not simply a matter of reducing con-
+text length: the key is whether answer-critical evi-
+dence survives and whether compression decisions
+align with ranking. Sentence-level compressors of-
+ten preserve critical evidence under high compres-
+sion, while token-level methods struggle with struc-
+tured evidence such as tables and exact values, and
+soft compression is more effective when answers
+require semantic aggregation rather than extraction.
+By training matched hard and soft compression
+models with the same base model and data, we en-
+able a controlled comparison between compression
+regimes. We release UNICORN to establish the
+base for a more comprehensive evaluation of com-
+pression methods on diverse and real-world data.
+The failure cases revealed by UNICORN simulta-
+neously guide the way for future optimizations of
+compression methods in the context of RAG.
+Limitations
+Our benchmark mainly relies on existing datasets,
+which inevitably contain a small number of queries
+that are not fully answerable from the available tex-
+tual context alone (e.g., cases requiring non-textual
+evidence or lacking sufficient supporting informa-
+tion). Therefore, some residual noise remains. We
+retain these cases to preserve comparability with
+the original benchmarks, and because they do not
+systematically favor any particular compression
+method. Generators are instructed to abstain when
+the provided context is insufficient, and we addi-
+tionally report gold-oracle results as a reference
+ceiling to contextualize the achievable performance.
+Removing queries flagged as unanswerable leaves
+the method rankings almost unchanged (overall
+Spearman’s ρ=0.993). Further analysis and human
+validation are provided in Appendix C.3. Evidence
+recall matches gold spans against the compressed
+text, making it directly applicable to sentence-level
+pruning but not to soft compression. We thus re-
+port evidence recall as a complementary diagnostic
+alongside end-task accuracy, which remains our
+primary metric.
+Due to reliance on existing public data, our
+benchmark is also limited in the number of lan-
+guages and domains covered. The majority of data
+is in English, with remaining data being in other
+high-resource languages. Extending our bench-
+mark to a wider range of languages and domains is
+a natural avenue for future work.
+All reported results for trained models come
+from single runs due to required compute re-
+sources.
+References
+Muhammet Hatipoglu Alican Acar, Alara Dirik. 2024.
+Arxiver.
+https://huggingface.co/datasets/
+neuralwork/arxiver.
+Anthropic. 2026a. Claude opus 4.6 system card. Tech-
+nical report, Anthropic. Accessed: 2026-07-25.
+Anthropic. 2026b.
+System card:
+Claude opus
+4.8.
+https://www-cdn.anthropic.com/
+0b4915911bb0d19eca5b5ee635c80fef830a37ea.
+pdf. Accessed: 2026-07-26.
+
+
+Payal Bajaj, Daniel Campos, Nick Craswell, Li Deng,
+Jianfeng Gao, Xiaodong Liu, Rangan Majumder,
+Andrew McNamara, Bhaskar Mitra, Tri Nguyen,
+et al. 2016.
+Ms marco: A human generated ma-
+chine reading comprehension dataset. arXiv preprint
+arXiv:1611.09268.
+Nicolas Boizard, Théo Deschamps-Berger, Hippolyte
+Gisserot-Boukhlef, Céline Hudelot, and Pierre
+Colombo. 2026. Bidirlm: From text to omnimodal
+bidirectional encoders by adapting and composing
+causal llms. Preprint, arXiv:2604.02045.
+Luiz Bonifacio,
+Vitor Jeronymo,
+Hugo Queiroz
+Abonizio, Israel Campiotti, Marzieh Fadaee, Roberto
+Lotufo, and Rodrigo Nogueira. 2021. mmarco: A
+multilingual version of the ms marco passage ranking
+dataset. arXiv preprint arXiv:2108.13897.
+Jianlv Chen, Shitao Xiao, Peitian Zhang, Kun Luo, Defu
+Lian, and Zheng Liu. 2024. Bge m3-embedding:
+Multi-lingual, multi-functionality, multi-granularity
+text embeddings through self-knowledge distillation.
+Preprint, arXiv:2402.03216.
+Zhiyu Chen, Wenhu Chen, Charese Smiley, Sameena
+Shah, Iana Borova, Dylan Langdon, Reema Moussa,
+Matt Beane, Ting-Hao Huang, Bryan Routledge, and
+William Yang Wang. 2021. FinQA: A dataset of nu-
+merical reasoning over financial data. In Proceedings
+of the 2021 Conference on Empirical Methods in Nat-
+ural Language Processing, pages 3697–3711, Online
+and Punta Cana, Dominican Republic. Association
+for Computational Linguistics.
+Zijian Chen, Xueguang Ma, Shengyao Zhuang, Ping
+Nie, Kai Zou, Andrew Liu, Joshua Green, Kshama
+Patel, Ruoxi Meng, Mingyi Su, Sahel Shari-
+fymoghaddam, Yanxi Li, Haoran Hong, Xinyu
+Shi, Xuye Liu, Nandan Thakur, Crystina Zhang,
+Luyu Gao, Wenhu Chen, and Jimmy Lin. 2025.
+Browsecomp-plus: A more fair and transparent eval-
+uation benchmark of deep-research agent. Preprint,
+arXiv:2508.06600.
+Xin Cheng, Xun Wang, Xingxing Zhang, Tao Ge, Si-
+Qing Chen, Furu Wei, Huishuai Zhang, and Dongyan
+Zhao. 2024. xrag: Extreme context compression for
+retrieval-augmented generation with one token. In
+Advances in Neural Information Processing Systems
+37: Annual Conference on Neural Information Pro-
+cessing Systems 2024, NeurIPS 2024, Vancouver, BC,
+Canada, December 10 - 15, 2024.
+Nadezhda Chirkova,
+Thibault Formal,
+Vassilina
+Nikoulina, and Stéphane Clinchant. 2025. Provence:
+efficient and robust context pruning for retrieval-
+augmented generation. Preprint, arXiv:2501.16214.
+Cohere. 2025a.
+Introducing Embed 4: Multimodal
+search for business.
+Cohere. 2025b. Introducing Rerank 4: Cohere’s most
+powerful reranker yet.
+Gheorghe Comanici, Eric Bieber, Mike Schaekermann,
+Ice Pasupat, Noveen Sachdeva, Inderjit Dhillon, Mar-
+cel Blistein, Ori Ram, Dan Zhang, Evan Rosen, Luke
+Marris, Sam Petulla, Colin Gaffney, Asaf Aharoni,
+Nathan Lintz, Tiago Cardal Pais, Henrik Jacobs-
+son, Idan Szpektor, Nan-Jiang Jiang, and 3416 oth-
+ers. 2025. Gemini 2.5: Pushing the frontier with
+advanced reasoning, multimodality, long context,
+and next generation agentic capabilities. Preprint,
+arXiv:2507.06261.
+Pradeep Dasigi, Nelson F. Liu, Ana Marasovi´c, Noah A.
+Smith, and Matt Gardner. 2019. Quoref: A read-
+ing comprehension dataset with questions requiring
+coreferential reasoning. Preprint, arXiv:1908.05803.
+Databricks. 2025.
+Officeqa: A grounded reasoning
+benchmark.
+Thao Do, Dinh Phu Tran, An Vo, Seon Kwon Kim, and
+Daeyoung Kim. 2026. Loocomp: Leverage leave-
+one-out strategy to encoder-only transformer for ef-
+ficient query-aware context compression. Preprint,
+arXiv:2603.09222.
+Hervé Déjean and Stéphane Clinchant. 2026. Efficient
+listwise reranking with compressed document repre-
+sentations. Preprint, arXiv:2604.26483.
+Manuel Faysse, Hugues Sibille, Tony Wu, Bilel Omrani,
+Gautier Viaud, Céline Hudelot, and Pierre Colombo.
+2025. ColPali: Efficient document retrieval with
+vision language models. In International Conference
+on Learning Representations.
+Markus Frohmann, Igor Sterner, Ivan Vuli´c, Benjamin
+Minixhofer, and Markus Schedl. 2024. Segment any
+text: A universal approach for robust, efficient and
+adaptable sentence segmentation. In Proceedings
+of the 2024 Conference on Empirical Methods in
+Natural Language Processing, pages 11908–11941,
+Miami, Florida, USA. Association for Computational
+Linguistics.
+GLM-5-Team, :, Aohan Zeng, Xin Lv, Zhenyu Hou,
+Zhengxiao Du, Qinkai Zheng, Bin Chen, Da Yin,
+Chendi Ge, Chenghua Huang, Chengxing Xie,
+Chenzheng Zhu, Congfeng Yin, Cunxiang Wang,
+Gengzheng Pan, Hao Zeng, Haoke Zhang, Hao-
+ran Wang, and 168 others. 2026.
+Glm-5: from
+vibe coding to agentic engineering.
+Preprint,
+arXiv:2602.15763.
+Wei He, Kai Liu, Jing Liu, Yajuan Lyu, Shiqi Zhao,
+Xinyan Xiao, Yuan Liu, Yizhong Wang, Hua Wu,
+Qiaoqiao She, et al. 2018. DuReader: A chinese
+machine reading comprehension dataset from real-
+world applications. In Proceedings of the Workshop
+on Machine Reading for Question Answering, pages
+37–46.
+Sebastian Hofstätter, Sophia Althammer, Michael
+Schröder, Mete Sertkan, and Allan Hanbury. 2020.
+Improving efficient neural ranking models with cross-
+architecture knowledge distillation. arXiv preprint
+arXiv:2010.02666.
+
+
+Kelly Hong, Anton Troynikov, and Jeff Huber. 2025.
+Context rot: How increasing input tokens impacts
+llm performance. Technical report, Chroma.
+Christoph Hoppe, David Pelkmann, Nico Migenda,
+Daniel Hötte, and Wolfram Schenck. 2021. Towards
+intelligent legal advisors for document retrieval and
+question-answering in german legal documents. In
+2021 IEEE Fourth International Conference on Artifi-
+cial Intelligence and Knowledge Engineering (AIKE),
+pages 29–32.
+Jennifer Hsia, Afreen Shaikh, Zhiruo Wang, and Gra-
+ham Neubig. 2025. Ragged: towards informed de-
+sign of scalable and stable rag systems. In Proceed-
+ings of the 42nd International Conference on Ma-
+chine Learning, ICML’25. JMLR.org.
+Edward J Hu, Yelong Shen, Phillip Wallis, Zeyuan
+Allen-Zhu, Yuanzhi Li, Shean Wang, Liang Wang,
+Weizhu Chen, et al. 2022. Lora: Low-rank adaptation
+of large language models. Iclr, 1(2):3.
+Taeho Hwang, Soyeong Jeong, Sukmin Cho, SeungY-
+oon Han, and Jong Park. 2024. DSLR: Document
+refinement with sentence-level re-ranking and recon-
+struction to enhance retrieval-augmented generation.
+In Proceedings of the 3rd Workshop on Knowledge
+Augmented Methods for NLP, pages 73–92, Bangkok,
+Thailand. Association for Computational Linguistics.
+Huiqiang Jiang, Qianhui Wu, Xufang Luo, Dongsheng
+Li, Chin-Yew Lin, Yuqing Yang, and Lili Qiu. 2024.
+Longllmlingua: Accelerating and enhancing llms
+in long context scenarios via prompt compression.
+Preprint, arXiv:2310.06839.
+Daniel Khashabi, Adam Ng, Tushar Khot, Ashish Sab-
+harwal, Hannaneh Hajishirzi, Chris Callison-Burch,
+and Wen-tau Yih. 2021. GooAQ: Open question an-
+swering with diverse answer types. In Findings of the
+Association for Computational Linguistics: EMNLP
+2021, pages 421–433.
+Youngmin Kim, Seungyoung Lim, Hyunjeong Lee, Soy-
+oon Park, and Myungji Kim. 2020. Korquad 2.0:
+Korean qa dataset for web document machine com-
+prehension. Journal of KIISE, 47(6):577–586.
+Kentaro Kurihara, Daisuke Kawahara, and Tomohide
+Shibata. 2022. JGLUE: Japanese general language
+understanding evaluation. In Proceedings of the Thir-
+teenth Language Resources and Evaluation Confer-
+ence, pages 2957–2966, Marseille, France. European
+Language Resources Association.
+Tom Kwiatkowski, Jennimaria Palomaki, Olivia Red-
+field, Michael Collins, Ankur Parikh, Chris Alberti,
+Danielle Epstein, Illia Polosukhin, Jacob Devlin, Ken-
+ton Lee, Kristina Toutanova, Llion Jones, Matthew
+Kelcey, Ming-Wei Chang, Andrew M. Dai, Jakob
+Uszkoreit, Quoc Le, and Slav Petrov. 2019. Natu-
+ral questions: A benchmark for question answering
+research. Transactions of the Association for Compu-
+tational Linguistics, 7:452–466.
+Patrick Lewis, Ethan Perez, Aleksandra Piktus, Fabio
+Petroni, Vladimir Karpukhin, Naman Goyal, Hein-
+rich Küttler, Mike Lewis, Wen-tau Yih, Tim Rock-
+täschel, et al. 2020. Retrieval-augmented generation
+for knowledge-intensive nlp tasks. Advances in neu-
+ral information processing systems, 33:9459–9474.
+Ang Li,
+Sean McLeish,
+Haozhe Chen,
+Nimit
+Kalra, Zaiqian Chen, Artem Gazizov, Venkata
+Anoop Suhas Kumar Morisetty, Bhavya Kailkhura,
+Harshitha Menon, Zhuang Liu, Brian R. Bartoldson,
+Tom Goldstein, Sanae Lotfi, Micah Goldblum, and
+Pavel Izmailov. 2026. End-to-end context compres-
+sion at scale. Preprint, arXiv:2606.09659.
+Jimmy J. Lin, Rodrigo Nogueira, and Andrew Yates.
+2020. Pretrained transformers for text ranking: Bert
+and beyond. Proceedings of the 14th ACM Interna-
+tional Conference on Web Search and Data Mining.
+Nelson F. Liu, Kevin Lin, John Hewitt, Ashwin Paran-
+jape, Michele Bevilacqua, Fabio Petroni, and Percy
+Liang. 2024. Lost in the middle: How language
+models use long contexts. Trans. Assoc. Comput.
+Linguistics, 12:157–173.
+LlamaIndex. 2024.
+Vdr multilingual train.
+https:
+//huggingface.co/datasets/llamaindex/
+vdr-multilingual-train. Dataset.
+António Loison, Quentin Macé, Antoine Edy, Vic-
+tor Xing, Tom Balough, Gabriel Moreira, Bo Liu,
+Manuel Faysse, Céline Hudelot, and Gautier Viaud.
+2026. Vidore v3: A comprehensive evaluation of re-
+trieval augmented generation in complex real-world
+scenarios. Preprint, arXiv:2601.08620.
+Maxime Louis, Hervé Déjean, and Stéphane Clin-
+chant. 2025.
+PISCO: Pretty simple compression
+for retrieval-augmented generation. In Findings of
+the Association for Computational Linguistics: ACL
+2025, pages 15506–15521, Vienna, Austria. Associa-
+tion for Computational Linguistics.
+Maxime Louis, Thibault Formal, Hervé Déjean, and
+Stéphane Clinchant. 2026. OSCAR: Online soft com-
+pression for RAG. In The Fourteenth International
+Conference on Learning Representations.
+Youssef Mohamed, Mohamed Elhoseiny, Thibault For-
+mal, and Nadezhda Chirkova. 2026.
+Xprovence:
+Zero-cost multilingual context pruning for retrieval-
+augmented generation. Preprint, arXiv:2601.18886.
+Niklas Muennighoff, Nouamane Tazi, Loic Magne, and
+Nils Reimers. 2023. MTEB: Massive text embedding
+benchmark. In Proceedings of the 17th Conference
+of the European Chapter of the Association for Com-
+putational Linguistics, pages 2014–2037, Dubrovnik,
+Croatia. Association for Computational Linguistics.
+Rodrigo Nogueira, Wei Yang, Kyunghyun Cho, and
+Jimmy Lin. 2019. Multi-stage document ranking
+with bert. Preprint, arXiv:1910.14424.
+
+
+Krista Opsahl-Ong, Arnav Singhvi, Jasmine Collins,
+Ivan Zhou, Cindy Wang, Ashutosh Baheti, Owen
+Oertell, Jacob Portes, Sam Havens, Erich Elsen,
+Michael Bendersky, Matei Zaharia, and Xing Chen.
+2026.
+Officeqa pro:
+An enterprise benchmark
+for end-to-end grounded reasoning.
+Preprint,
+arXiv:2603.08655.
+Zhuoshi Pan, Qianhui Wu, Huiqiang Jiang, Menglin Xia,
+Xufang Luo, Jue Zhang, Qingwei Lin, Victor Rühle,
+Yuqing Yang, Chin-Yew Lin, H. Vicky Zhao, Lili Qiu,
+and Dongmei Zhang. 2024. Llmlingua-2: Data distil-
+lation for efficient and faithful task-agnostic prompt
+compression. Preprint, arXiv:2403.12968.
+Sungjoon Park, Jihyung Moon, Sungdong Kim, Won Ik
+Cho, Jiyoon Han, Jangwon Park, Chisung Song, Jun-
+seong Kim, Yongsook Song, Taehwan Oh, Joohong
+Lee, Juhyun Oh, Sungwon Lyu, Younghoon Jeong,
+Inkwon Lee, Sangwoo Seo, Dongjun Lee, Hyunwoo
+Kim, Myeonghwa Lee, and 12 others. 2021. Klue:
+Korean language understanding evaluation. Preprint,
+arXiv:2105.09680.
+Fabio Petroni, Aleksandra Piktus, Angela Fan, Patrick
+Lewis, Majid Yazdani, Nicola De Cao, James Thorne,
+Yacine Jernite, Vladimir Karpukhin, Jean Maillard,
+Vassilis Plachouras, Tim Rocktäschel, and Sebastian
+Riedel. 2021. KILT: a benchmark for knowledge
+intensive language tasks. In Proceedings of the 2021
+Conference of the North American Chapter of the
+Association for Computational Linguistics: Human
+Language Technologies, pages 2523–2544, Online.
+Association for Computational Linguistics.
+Hippolyte Pilchen, Edouard Grave, and Patrick Perez.
+2026. ARC-encoder: learning compressed text repre-
+sentations for large language models. Transactions
+on Machine Learning Research. Featured Certifica-
+tion.
+Qwen Team. 2026. Qwen3.5: Towards native multi-
+modal agents.
+Pranav Rajpurkar, Jian Zhang, Konstantin Lopyrev, and
+Percy Liang. 2016. SQuAD: 100,000+ questions for
+machine comprehension of text. In Proceedings of
+the 2016 Conference on Empirical Methods in Natu-
+ral Language Processing, pages 2383–2392, Austin,
+Texas. Association for Computational Linguistics.
+David Rau, Hervé Déjean, Nadezhda Chirkova, Thibault
+Formal, Shuai Wang, Vassilina Nikoulina, and
+Stéphane Clinchant. 2024. Bergen: A benchmarking
+library for retrieval-augmented generation. Preprint,
+arXiv:2407.01102.
+David Rau, Shuai Wang, Hervé Déjean, Stéphane Clin-
+chant, and Jaap Kamps. 2025. Context embeddings
+for efficient answer generation in retrieval-augmented
+generation. In Proceedings of the Eighteenth ACM
+International Conference on Web Search and Data
+Mining, WSDM ’25, page 493–502, New York, NY,
+USA. Association for Computing Machinery.
+Dongyu Ru, Lin Qiu, Xiangkun Hu, Tianhang Zhang,
+Peng Shi, Shuaichen Chang, Cheng Jiayang, Cunxi-
+ang Wang, Shichao Sun, Huanyu Li, Zizhao Zhang,
+Binjie Wang, Jiarong Jiang, Tong He, Zhiguo Wang,
+Pengfei Liu, Yue Zhang, and Zheng Zhang. 2024.
+Ragchecker: a fine-grained framework for diagnos-
+ing retrieval-augmented generation. In Proceedings
+of the 38th International Conference on Neural In-
+formation Processing Systems, NIPS ’24, Red Hook,
+NY, USA. Curran Associates Inc.
+ByungHoon So, Kyuhong Byun, Kyungwon Kang, and
+Seongjin Cho. 2022. JaQuAD: Japanese question an-
+swering dataset for machine reading comprehension.
+Preprint, arXiv:2202.01764.
+Hongjin SU, Howard Yen, Mengzhou Xia, Weijia Shi,
+Niklas Muennighoff, Han yu Wang, Liu Haisu, Quan
+Shi, Zachary S Siegel, Michael Tang, Ruoxi Sun, Jin-
+sung Yoon, Sercan O Arik, Danqi Chen, and Tao Yu.
+2025. BRIGHT: A realistic and challenging bench-
+mark for reasoning-intensive retrieval. In The Thir-
+teenth International Conference on Learning Repre-
+sentations.
+Haitian Sun, William Cohen, and Ruslan Salakhutdinov.
+2022. ConditionalQA: A complex reading compre-
+hension dataset with conditional answers. In Pro-
+ceedings of the 60th Annual Meeting of the Associa-
+tion for Computational Linguistics (Volume 1: Long
+Papers), pages 3627–3637, Dublin, Ireland. Associa-
+tion for Computational Linguistics.
+Yuhong Sun, Joachim Rahmfeld, Chris Weaver, Wei-
+jia Chen, Roshan Desai, Wenxi Huang, and Mark H.
+Butler. 2026. Enterpriserag-bench: A rag bench-
+mark for company internal knowledge.
+Preprint,
+arXiv:2605.05253.
+Yixuan Tang and Yi Yang. 2024. Multihop-rag: Bench-
+marking retrieval-augmented generation for multi-
+hop queries. Preprint, arXiv:2401.15391.
+Yuichi Tateno. 2025. Openprovence: An open-source
+implementation of efficient and robust context prun-
+ing for retrieval-augmented generation.
+Nandan Thakur, Jimmy Lin, Samuel Havens, Michael
+Carbin, Omar Khattab, and Andrew Drozdov. 2026.
+Freshstack: Building realistic benchmarks for evalu-
+ating retrieval on technical documents. Advances in
+Neural Information Processing Systems, 38.
+Nandan Thakur, Nils Reimers, Andreas Rücklé, Ab-
+hishek Srivastava, and Iryna Gurevych. 2021. BEIR:
+A heterogeneous benchmark for zero-shot evaluation
+of information retrieval models. In Proceedings of
+the Neural Information Processing Systems Track on
+Datasets and Benchmarks 1, NeurIPS Datasets and
+Benchmarks 2021, December 2021, virtual.
+Zhiruo Wang, Jun Araki, Zhengbao Jiang, Md Rizwan
+Parvez, and Graham Neubig. 2023. Learning to filter
+context for retrieval-augmented generation. arXiv
+preprint arXiv:2311.08377.
+
+
+Thomas Wolf, Lysandre Debut, Victor Sanh, Julien
+Chaumond, Clement Delangue, Anthony Moi, Pier-
+ric Cistac, Tim Rault, Rémi Louf, Morgan Funtowicz,
+Joe Davison, Sam Shleifer, Patrick von Platen, Clara
+Ma, Yacine Jernite, Julien Plu, Canwen Xu, Teven Le
+Scao, Sylvain Gugger, and 3 others. 2020. Trans-
+formers: State-of-the-art natural language processing.
+In Proceedings of the 2020 Conference on Empiri-
+cal Methods in Natural Language Processing: Sys-
+tem Demonstrations, EMNLP 2020 - Demos, Online,
+November 16-20, 2020, pages 38–45. Association for
+Computational Linguistics.
+Fangyuan Xu, Weijia Shi, and Eunsol Choi. 2024. RE-
+COMP: improving retrieval-augmented lms with con-
+text compression and selective augmentation. In The
+Twelfth International Conference on Learning Rep-
+resentations, ICLR 2024, Vienna, Austria, May 7-11,
+2024. OpenReview.net.
+Zhilin Yang, Peng Qi, Saizheng Zhang, Yoshua Ben-
+gio, William W. Cohen, Ruslan Salakhutdinov, and
+Christopher D. Manning. 2018. Hotpotqa: A dataset
+for diverse, explainable multi-hop question answer-
+ing. Preprint, arXiv:1809.09600.
+Chanwoong Yoon, Taewhoo Lee, Hyeon Hwang, Min-
+byul Jeong, and Jaewoo Kang. 2024.
+CompAct:
+Compressing retrieved documents actively for ques-
+tion answering. In Proceedings of the 2024 Confer-
+ence on Empirical Methods in Natural Language Pro-
+cessing, pages 21424–21439, Miami, Florida, USA.
+Association for Computational Linguistics.
+Wenhao Yu, Zhengyuan Zhang, Yuxiang Ji, et al. 2024a.
+VisRAG: Vision-based retrieval-augmented genera-
+tion on multi-modality documents. arXiv preprint
+arXiv:2410.10594.
+Yue Yu, Wei Ping, Zihan Liu, Boxin Wang, Jiaxuan
+You, Chao Zhang, Mohammad Shoeybi, and Bryan
+Catanzaro. 2024b. Rankrag: unifying context rank-
+ing with retrieval-augmented generation in llms. In
+Proceedings of the 38th International Conference on
+Neural Information Processing Systems, NIPS ’24,
+Red Hook, NY, USA. Curran Associates Inc.
+ZeroEntropy. 2026. Smarter context compression for
+llm pipelines: zerank-2 as a calibrated classifier.
+Xinyu Zhang, Nandan Thakur, Odunayo Ogundepo,
+Ehsan Kamalloo, David Alfonso-Hermelo, Xi-
+aoguang Li, Qun Liu, Mehdi Rezagholizadeh, and
+Jimmy Lin. 2023. MIRACL: A multilingual retrieval
+dataset covering 18 diverse languages. Transactions
+of the Association for Computational Linguistics,
+11:1114–1131.
+Yong Zhang, Heng Li, Yanwen Huang, Ning Cheng,
+Yang Guo, Yun Zhu, Yanmeng Wang, Shaojun Wang,
+and Jing Xiao. 2026. Sentinel: Decoding context uti-
+lization via attention probing for efficient llm context
+compression. Preprint, arXiv:2505.23277.
+Fengbin Zhu, Wenqiang Lei, Fuli Feng, Chao Wang,
+Haozhou Zhang, and Tat-Seng Chua. 2022. Towards
+complex document understanding by discrete reason-
+ing. In Proceedings of the 30th ACM International
+Conference on Multimedia, pages 4857–4866.
+Zilliz.
+2026.
+zilliz/semantic-highlight-bilingual-
+v1.
+https://huggingface.co/zilliz/
+semantic-highlight-bilingual-v1.
+A
+Baselines
+Table 7 compares different baselines that we test
+with UNICORN.
+B
+Academic Paper Dataset
+We select academic research papers due to their
+high lexical and information density, structural
+complexity, and the need for multi-hop reason-
+ing over long contexts. Also, academic papers
+often contain hard-to-compress information such
+as precise numbers, experimental identifiers, and
+rare or domain-specific terminology. The ArXiver
+dataset (Alican Acar, 2024) is used as a source.
+Context construction
+Each example is a fixed
+10-document pool: one target paper plus nine re-
+trieved hard negatives (nearest-neighbor papers
+from abstracts with BAAI/bge-base-en-v1.5).
+Unlike our other datasets in Integration Test, where
+documents are short enough to keep a top-50 pool,
+papers are ∼10k tokens each, so a top-50 list would
+far exceed a 128k window. We therefore use k=10
+and pool under a 115k-token budget (≈90% of
+128k; cl100k_base), yielding N=200 with mean
+context length 104,679 tokens (max 114,528; Ta-
+ble 8).
+Query generation
+Over each target paper, we
+generate QA–Evidence triples with Gemini 2.5
+Flash under three query types. (Claude Opus 4.6
+is used for evidence double-annotation, Appendix
+C.1.2.) Query types are:
+• Type A (Numerical): extract a specific met-
+ric/hyperparameter/result; the answer must
+contain a number attested in the evidence.
+• Type B (Entity): describe a method setting
+or variable and ask for its name/label.
+• Type C (Multi-hop):
+require combining
+facts from at least two disjoint passages (e.g.,
+method vs. results).
+We retain only examples that satisfy three pro-
+grammatic checks: evidence spans must be exact
+substrings of the source paper, Type A answers
+
+
+Method
+Backbone
+Granularity
+Q-aware
+Doc-level ranking score
+Notable behaviour
+Sentence-level hard compression baselines
+Provencea
+DeBERTa-v3
+Sentence
+Yes
+First 512-tok block only
+(si=0); later blocks dis-
+carded
+512-tok window; Inter-
+nal NLTK splitter
+XProvenceb
+BGE-M3
+Sentence
+Yes
+First block only
+8192-tok window
+OpenProvence-largec
+ModernBERT
+Sentence
+Yes
+Max over 512-tok blocks
+(sigmoid-calibrated
+prob)
+Sliding 512-tok blocks;
+multilingual splitter
+Semantic Highlightd
+BGE-M3
+Sentence
+Yes
+None internally; score
+by BGE-M3
+8192-tok window; Sup-
+ports English and Chi-
+nese
+DSLR
+Zerank-2e
+Sentence
+Yes
+Max over sentence-level
+scores
+Thresholding
+as
+de-
+scribed in ZeroEntropy
+(2026)
+Sentinelf
+Qwen2.5-0.5B (proxy)
++ attention probe
+Sentence
+Yes
+None internally; score
+by BGE-M3
+Logistic-regression
+probe
+on
+proxy-LM
+attention; higher thresh-
+old = less compression
+RECOMP (extractive)g Contriever-MS MARCO
+Sentence
+Yes
+None internally; score
+by BGE-M3
+Query–sentence dual en-
+coder trained on NQ;
+threshold on sentence
+score
+Token-level baselines
+LLMLingua-2h
+XLM-RoBERTa-large
+Token
+No
+None internally; score
+by BGE-M3
+Threshold = keep-rate
+(higher = less compres-
+sion)
+LongLLMLinguai
+Llama-2-7B
+Token
+Yes
+Negated conditional per-
+plexity
+Ranks
+by
+perplexity,
+then compress the top-5;
+Threshold = keep-rate
+Soft-compression baselines
+OSCARj
+Llama3.2-1B (compressor)
+Qwen2-7B (decoder)
+Chunk
+(128 tok)
+Yes
+None internally; score
+by BGE-M3
+Each chunk →8 mem-
+ory embeddings;
+an-
+swers with its own de-
+coder
+Heuristic (rule-based) baseline
+Keyword Snippet
+None (rule-based)
+Snippet
+(≈300 char)
+Yes
+Fraction of unique query
+tokens matched (lexical);
+retrieval order kept other-
+wise
+Structure-aware
+ex-
+cerpt
+(prose/list/table)
+anchored
+at
+densest
+keyword
+match;
+no
+learned model; thresh-
+old ignored
+Table 7: Context-compression methods evaluated.
+a https://huggingface.co/naver/provence-reranker-debertav3-v1
+b https://huggingface.co/naver/XProvence-reranker-bgem3-v2
+c https://huggingface.co/hotchpotch/open-provence-reranker-large-v1
+d https://huggingface.co/zilliz/semantic-highlight-bilingual-v1
+e https://huggingface.co/zeroentropy/zerank-2-reranker
+f https://huggingface.co/ReRaWo/Sentinel
+g https://huggingface.co/fangyuan/nq_extractive_compressor
+h https://huggingface.co/microsoft/llmlingua-2-xlm-roberta-large-meetingbank
+i https://huggingface.co/NousResearch/Llama-2-7b-hf
+j https://huggingface.co/naver/oscar-qwen2-7B
+must share a numeric value with the evidence, and
+Type C examples must cite at least two evidence
+spans. If the generated output does not meet the
+requirement, it is filtered. Because not every paper
+contains material for all three types (e.g., some re-
+port no extractable numerical result), the per-type
+counts are uneven and papers contribute a variable
+number of queries. The resulting dataset contains
+372 queries from 197 papers, comprising 88 Type
+A, 144 Type B, and 140 Type C examples. See
+Table 9.
+
+
+Metric
+Tokens
+Description
+Context components (average)
+Target document
+9,745
+Ground-truth paper
+Single distractor
+10,548
+One hard negative
+Total distractors
+94,934
+Sum of 9 distractors
+Full context (target + 9 distractor papers)
+Mean length
+104,679
+Max length
+114,528
+Table 8: Token statistics of the curated Academic Paper
+(cl100k_base).
+Academic Paper QA-Evidence Generation
+[System]
+You are a strict 'Hard Examiner' for a PhD-level reading
+comprehension test.
+Your goal is to generate "Gold Standard" Q&A pairs that are
+DIFFICULT for a keyword-based search engine (like BM25)
+to find, but solvable for a Semantic Reranker or a Domain
+Expert. You must generate Q&A pairs from the provided
+research paper and format them exactly according to the
+given template.
+*** CRITICAL RULES FOR QUESTION GENERATION ***
+1. **NO PAPER TITLES**: The Query MUST NOT contain the exact
+title of the paper.
+2. **AVOID ABSTRACTS**: Do NOT generate questions based
+solely on the Abstract or Introduction.
+Focus on **Related Work, Methodology, Experiments,
+Analysis and Tables**.
+3. **PARAPHRASE STRONGLY**: Do NOT copy-paste sentences
+from the text to form
+the question. Use synonyms and high-level descriptions.
+- Bad: "In the Unproportional Mosaicing method..."
+(Too easy, keyword match)
+- Good: "In the data augmentation technique that
+randomly splits images into various-sized blocks..."
+(Harder, requires semantic understanding)
+4. **STANDALONE BUT UNIQUE (FINGERPRINTING)**: The question
+must be self-contained and target ONLY this paper.
+- **Constraint:** If the paper proposes a method with a
+very unique name (like "XYZ-Net"), do NOT use the name
+directly. Instead, **describe its specific architectural
+features or mechanism**.
+- **Exception:** If describing is too vague, combine the
+model name with a specific Dataset Name or Metric
+(e.g., "The XYZ-Net performance on CVIQD
+dataset").
+5. **NO PRONOUNS**: Do NOT use terms like "in this study",
+"the proposed method", "according to the authors"
+without a qualifying noun.
+Rules for Answers:
+- Be concise. Give the exact number, term, or synthesized
+fact.
+Rules for Evidence:
+- Evidence must be verbatim, exact substrings copied from
+the provided paper.
+- Ideally, pick evidence from the middle or end of the paper
+(Results, Tables, Discussion).
+Output Format:
+- Return EXACTLY 3 items as a JSON list (Type A, B, C).
+- **Ensure strictly valid JSON syntax.** Escape all double
+quotes (") inside the question/answer strings.
+- Do not wrap the output in markdown code blocks.
+Just return the raw JSON string.
+[User]
+=====Paper Full Text=====
+{paper_text}
+=====[Task (Template)]=====
+Generate exactly 3 Q&A pairs (One of each type A, B, C) as a
+JSON list.
+Focus on the **deep details** of the paper (Tables,
+Experimental Results, Ablation Studies).
+A) Numbers & Metrics (Hard):
+- Ask for a specific numerical value found in a Table or
+Result section.
+- **Trick:** Do not explicitly name the Table (e.g., don't
+say "In Table 2...").
+Instead, describe the experimental condition (dataset,
+model variant, resolution) so that the question is
+standalone.
+- Example: "When the ViT-B/16 model is pre-trained with
+masked patch prediction, what is the specific fine-tuning
+accuracy on ImageNet?"
+B) Entity & Nomenclature (Reverse Definition):
+- Describe a mechanism's function or a variable's role and
+ask for its **Symbol** or **Name**.
+- **Constraint:** The description must not contain the name
+itself.
+- **Constraint 2:** Focus on **Novel Terms or Specific
+Redefinitions** introduced in this paper. DO NOT ask about
+general knowledge (e.g., "What is ReLU?", "What is a
+Convolution?").
+- Example: "What specific term is used to describe the
+phenomenon where the shock acts as the boundary layer of the
+corona?" (Answer: Propagating Oscillatory Shock model)
+C) Multi-Hop Logic (Comparison):
+- Ask to compare two distinct values, conditions, or ablation
+settings mentioned in different parts of the text.
+- Example: "How do the optimal pretraining task weightings
+differ between datasets with limited unlabeled data versus
+those with extensive unlabeled data?"
+=====[Evidence requirement]=====
+- A & B: A LIST of ONE OR MORE exact quotes copied verbatim
+from the paper.
+- C: A LIST of at least 2 exact quotes from DIFFERENT parts
+of the text (e.g., one quote for Condition A, one for
+Condition B).
+=====[Output JSON schema]=====
+[
+{
+"template_type": "A",
+"query": "Question text here...",
+"answer": "Answer text here...",
+"evidence": ["verbatim quote 1"]
+},
+{
+"template_type": "B",
+"query": "Question text here...",
+"answer": "Answer text here...",
+"evidence": ["verbatim quote 2"]
+},
+{
+"template_type": "C",
+"query": "Question text here...",
+"answer": "Answer text here...",
+"evidence": ["verbatim quote 3", "verbatim quote 4"]
+}
+]
+C
+Evidence
+C.1
+Evidence Annotation Prompts
+We annotate evidence only for Unit and Integration
+Tests since in System Test, the retrieval is dynamic
+within 100K and 83K documents.
+C.1.1
+Unit Test
+We build 100 single-document items (10 types
+× 10). After assembling each document, Claude
+Opus 4.8 (Anthropic, 2026b) writes a natural ques-
+tion, answer, and verbatim evidence spans un-
+der type-specific prompts. Spans must match the
+
+
+Type
+Query
+Answer
+Evidence
+A (88)
+For ASVspoof 2019, what t-DCF
+and EER did the fusion of MFCC-
+ResNet, Spec-ResNet, and CQCC-
+ResNet achieve on the logical access
+task?
+t-DCF 0.1569, EER
+6.02
+(w=2, core) “The fusion model reached a 0.1569
+t-DCF and 6.02 EER on logical access task . .. ”
+B
+(144)
+What magnetic configuration—two
+QSLs crossing diagonally above
+a flux rope with no true null—
+facilitates magnetic reconnection?
+Hyperbolic flux tube
+(HFT)
+(w=1, supporting) “The analysis reveals that the
+crossing between the two QSLs does not possess
+a null point structure.”
+(w=2, core) “...this configuration of Q-value
+map indicates the presence of a hyperbolic flux
+tube (HFT) structure, which is also a magnetic
+structure conducive to facilitating magnetic re-
+connection.”
+C
+(140)
+In the triple-coverage analysis, what
+was the most frequent error for fac-
+tual KGs, and how did it change for
+fictional KGs?
+Factual: hallucinated;
+fictional: absent
+(w=2) “When expressing factual data, the most
+common error category was hallucinated; ex-
+pressing triples in a way that was incompatible
+with the source prompt.”
+(w=2) “When generating text for fictional data,
+the most common error was instead information
+missing from the generated text.”
+Table 9: Query templates and examples in the Academic Paper set (N=372).
+source as exact substrings. MULTI-HOP LONG is
+constructed from HotpotQA gold documents and
+CROSS-LINGUAL translates only the question/an-
+swer and retains native evidence. Instructions var-
+ied by query type.
+QA and Evidence Generation Prompt (Unit Test)
+[System]
+You are an expert annotator building evaluation QA for a
+context-compression benchmark. Every question must read
+like a NATURAL question a real user would ask about the
+document--never artificial, templated, or self-referential
+(do not say 'according to the document').
+The answer must be derivable SOLELY from the provided
+document. You must copy every evidence span VERBATIM from
+the document: an exact character-for-character substring
+(same words, same order,
+same punctuation; whitespace may differ).
+Output ONLY a single JSON object, no prose, no code fences.
+[User]
+{TYPE_SPECIFIC_INSTRUCTIONS}
+Return JSON:
+{"query": "...", "answer": "...",
+"evidence": ["<verbatim span 1>", "..."]}
+DOCUMENT:
+{doc_text}
+C.1.2
+Integration Test
+In the Integration Test, we annotate evidence for ev-
+ery dataset except ConditionalQA, HotpotQA and
+LegalQuAD, which already release reliable, verba-
+tim evidence. For the remaining datasets, Claude
+Opus 4.6 (Anthropic, 2026a) and Gemini 2.5 Flash
+(Comanici et al., 2025) generate verbatim support-
+ing spans given the query, gold answer, and gold
+document. Both models receive the same instruc-
+tions: spans must be copied character-for-character
+and kept minimal but self-sufficient, with no para-
+phrase, summarization, or translation. We use the
+same general query template for JSQuAD, Ko-
+rQuAD, KLUE, and Enterprise RAG, but vary the
+in-context example by dataset.
+For the ViDoRe datasets, prompting the mod-
+els to output evidence text directly produced mi-
+nor paraphrasing, normalization differences, and
+altered table formatting. Because our pipeline veri-
+fies each span against the source at the string level,
+these mismatches were caught as verification fail-
+ures rather than silently accepted. To avoid them
+and reduce output tokens, we instead extract gold
+evidence by segmenting each document with nltk,
+numbering the segments, and asking the LLMs to
+return only the IDs of the segments that support
+the gold answer. The evidence text is then recon-
+structed from those IDs, with no paraphrasing.
+As noted in Appendix B, the academic-paper
+dataset is synthetic, so we use Gemini to create
+the query, gold answer, and evidence jointly, and
+Claude to double-annotate evidence. After human
+validation, the academic-paper and FinQA datasets
+were re-annotated for higher evidence quality us-
+ing the more detailed prompt shown below, which
+was needed for tabular datasets. FinQA is a spe-
+cial case: its official gold_inds are paraphrased
+pointers rather than verbatim text, so we prompt the
+models to resolve each pointer to its literal source
+span and to attach the table’s column-header row.
+
+
+Evidence Annotation Prompt (General)
+You are extracting evidence for a QA benchmark.
+Task:
+- Read the Query, Gold Answer, and Document.
+- Return supporting evidence as exact copied spans from
+the Document.
+- Spans may be clauses, phrases, or full sentences.
+They do NOT need to be sentence-aligned.
+Critical constraints:
+1) Verbatim only: every span must be copied exactly from
+the Document (character-level exact text).
+2) Minimal but self-sufficient: keep spans as short as
+possible, but enough to justify why the Gold Answer is
+correct.
+3) No paraphrase, no summarization, no translation, no
+added punctuation.
+4) If no supporting text exists, return an empty list.
+5) Output JSON only.
+[Example]
+Query: {fewshot_query}
+Gold Answer: {fewshot_answer}
+Document: {fewshot_doc}
+Output:
+{{"evidence": {fewshot_evidence_json}}}
+---
+Now process this:
+Query: {query}
+Gold Answer: {answer}
+Document: {doc_text}
+Return JSON only in this exact shape:
+{"evidence": ["exact span 1", "exact span 2"]}
+Evidence Annotation Prompt (ViDoRe V3)
+You are a research assistant specializing in document
+analysis. The document below has LINE NUMBERS
+(e.g. "1: ...", "2: ..."). Your task: find ALL line numbers
+that contain evidence supporting the Gold Answer.
+IMPORTANT: This is a difficult case where a previous
+extraction attempt found NO evidence. You must try
+harder. Apply these broadened rules:
+1. DIRECT evidence: lines containing exact numbers, dates,
+names, or facts mentioned in the Gold Answer.
+2. INDIRECT evidence: lines that provide necessary context
+to understand the answer (e.g., column headers for a table
+value, section titles, definitions).
+3. PARTIAL matches: if the Gold Answer mentions a count
+(e.g. "11 diagrams"), include lines that list or
+enumerate those items even if the count itself is not
+explicitly stated.
+4. TABLE handling: include the header row AND the relevant
+data row(s). For markdown tables (lines starting
+with |), always include the column-header row if you
+select any data row.
+5. If the document truly contains NO relevant information at
+all, return {{"line_ids": []}}.
+[Example]
+[Query]
+{FEWSHOT_QUERY}
+[Gold Answer]
+{FEWSHOT_ANSWER}
+[Numbered Document]
+{numbered_fewshot}
+[Output]
+{fewshot_output}
+---
+Now do the same for the following.
+[Query] (the question the user asked)
+{query}
+[Gold Answer] (find sentences that support this)
+{answer}
+[Numbered Document] (select sentence numbers from here)
+{numbered_doc_str}
+[Instructions]
+- Output: list only the sentence numbers (integers) of lines
+that contain evidence for the Gold Answer above.
+Return nothing else.
+- "Evidence" = any sentence whose text is needed to support
+or explain the Gold Answer: exact numbers, dates, names,
+definitions, or key facts. When the Gold Answer mentions
+a specific figure or value (e.g. $18.841 billion),
+include the line(s) in the document that contain that
+figure or value.
+- For markdown tables:
+- Include the specific data row(s) that contain the facts
+used in the Gold Answer.
+- Include the header row only if it is necessary to
+interpret the selected values (e.g., to identify the year,
+unit, or segment).
+- Do not include unrelated rows, repeated headers,
+captions, or footers.
+- Do not paraphrase or copy text; only return line IDs.
+Return valid JSON in this form only:
+{{"line_ids": [1, 2, 5, 6]}}."""
+Evidence Annotation Prompt (Academic Paper)
+You are extracting evidence for a QA benchmark.
+Task:
+- Read the Query, Gold Answer, and Document.
+- Return supporting evidence as exact copied spans from
+the Document.
+- Spans may be clauses, phrases, or full sentences.
+They do NOT need to be sentence-aligned.
+Critical constraints:
+1) Verbatim only: every span must be copied exactly from
+the Document.
+2) Minimal but self-sufficient: keep spans as short as
+possible, BUT they must contain ALL context needed to answer
+the Query from the spans alone. In particular:
+- For tabular data, include the table header row
+(column names / units) and the row label together with the
+answer cell.
+- For numbers/equations/symbols, include the surrounding
+label or definition (variable name, units, condition,
+dataset, ...).
+- For named entities/terms, include enough of the clause
+to bind the entity to the concept asked about.
+- Do not include unrelated sentences or whole paragraphs.
+3) No paraphrase, no summarization, no translation, no
+added punctuation.
+4) If no supporting text exists, return an empty list.
+5) Output JSON only.
+[Example]
+Query: {fewshot_query}
+Gold Answer: {fewshot_answer}
+Document: {fewshot_doc}
+Output:
+{{"evidence": {fewshot_evidence_json}}}
+---
+Now process this:
+Query: {query}
+Gold Answer: {answer}
+Document: {doc_text}
+Return JSON only in this exact shape:
+{"evidence": ["exact span 1", "exact span 2"]}
+
+
+Evidence Annotation Prompt (FinQA)
+[system]
+You are a precise text extraction assistant.
+Given a financial document and a set of evidence
+descriptions, extract verbatim spans from the document
+that the descriptions refer to, plus any spans essential
+to answer the question.
+Rules:
+1. Every returned text must be a character-for-character
+substring of the document.
+2. The evidence descriptions are paraphrased pointers,
+not verbatim text. Use them to find the literal source span.
+3. For "table_*" descriptions, extract the matching table
+row in its document format (e.g. ['row_label','value',...]).
+Include that table's column-header row once per referenced
+table when present.
+4. For "text_*" descriptions, extract the matching sentence
+verbatim.
+5. If other spans are required to answer (e.g. unit/scale
+qualifiers or referenced context), include them too.
+6. Return only a JSON array of {"doc_id": "...",
+"text": "..."} objects.
+Example:
+[Document]
+... amount ( in millions ) .[['', 'amount ( in millions )'],
+['2014 net revenue', '$ 5735'], ['volume/weather', '95'],
+['2015 net revenue', '$ 5829']] ...
+[Evidence Descriptions]
+{
+"table_1": "the 2014 net revenue of amount ( in millions )
+is $ 5735 ;",
+"table_8": "the 2015 net revenue of amount ( in millions )
+is $ 5829 ;"
+}
+[Gold Doc ID]
+00
+[Output]
+[{"doc_id": "00", "text": "['', 'amount ( in millions )']"},
+{"doc_id": "00", "text": "['2014 net revenue', '$ 5735']"},
+{"doc_id": "00", "text": "['2015 net revenue', '$ 5829']"}]
+[user]
+[Document]
+{gold_doc}
+[Evidence Descriptions]
+{gold_inds_json}
+[Gold Doc ID]
+{gold_doc_id}
+Return ONLY the JSON array.
+C.2
+Substring-aware Ensemble Merge
+We merge the two models’ spans per document into
+a single weighted gold set with the following rules:
+1. Exact agreement. If a span is produced by
+both models (identical after whitespace nor-
+malization), it is assigned weight w=2.
+2. Containment promotion.
+If one model’s
+span is a substring of the other’s, the shared
+(shorter) span is promoted to w=2, and the
+longer span is split into its leftover frag-
+ment(s), which stay at w=1 with their original
+source.
+3. Single-source. Any remaining span selected
+by only one model keeps w=1.
+For ViDoRe, both models select from the same
+numbered sentence candidates, so their selections
+are aligned by construction and exact agreement is
+unambiguous. The remaining datasets—JSQuAD,
+KorQuAD, KLUE, Enterprise RAG, and FinQA—
+instead use free-form verbatim extraction, where
+the two models may select the same underlying sen-
+tence but draw slightly different span boundaries
+(one longer, one shorter). Containment promotion
+handles this case. To avoid spurious agreement,
+it is applied only when the shared span is at least
+four words long and occurs exactly once in the
+document, so that short or repeated strings are not
+mistaken for consensus. Leftover fragments from
+splitting are kept only if they span at least two
+words; punctuation-only or single-token residue
+(e.g. stray conjunctions) is removed. Rather than
+discarding filtered fragments automatically, we col-
+lected the borderline cases and reviewed them man-
+ually, retaining any that carried genuine evidence.
+In practice, almost all were semantically empty
+connectives.
+C.3
+Human Validation
+Using the interface in Figure 4 and 5, two anno-
+tators 7 audited 110 queries, with each query and
+its highlighted spans initially reviewed by one an-
+notator. The audit covered 317 evidence-bearing
+query–document pairs and 1,057 highlighted spans
+(453 with w=1 and 604 with w=2). The initial au-
+dit identified omitted table headers as a systematic
+weakness, particularly in FinQA, whose sufficiency
+was 41.7% (5/12). Header-aware re-annotation
+with an updated prompt eliminated these failures
+(FinQA: 4/8 to 8/8; Academic Papers: 8/10 to
+10/10).
+With the revised annotations, 90.0% (99/110)
+of audited queries were evidence-sufficient. Of
+the reviewed evidence spans, 684 (64.7%) were
+fully relevant, 260 (24.6%) partially relevant, and
+113 (10.7%) irrelevant. Nearly all irrelevant spans
+(109/113) occurred in the long, multi-document
+ViDoRe examples, and most were single-model
+spans (90/113; 79.6% with w=1): the irrelevance
+rate was 19.9% for single-model spans, compared
+with 3.8% for consensus spans (w=2), so the en-
+semble weighting already discounts the majority of
+7co-authors of the paper
+
+
+Figure 4: The web interface used for human evidence validation: annotators review highlighted evidence spans on
+the gold document and rate their relevance and sufficiency. (1/2)
+Figure 5: The web interface used for human evidence validation (2/2)
+these errors. To assess annotation reliability, we ad-
+ditionally double-annotated a subset of 822 spans
+from 65 queries across seven datasets. The two
+annotators achieved 81.0% exact agreement, with
+Cohen’s κ = 0.62, weighted κ = 0.71, and Gwet’s
+AC1 = 0.75, indicating substantial inter-annotator
+agreement. These results support the reliability
+of our human evidence-quality assessments. The
+correlation between evidence recall and judge accu-
+racy in Appendix D.2 indicates that the annotated
+spans capture the information needed to answer the
+query despite this residual noise.
+In the human audit above, two ViDoRe queries
+could not be answered even from their complete
+sets of gold documents. This is not a missing-
+evidence problem in our extraction. ViDoRe v3
+annotates each qrel with a content_type marking
+the modality of the evidence region (Text, Table,
+Image, Chart, Infographic, or Mixed). Because
+we operate on parsed Markdown, such regions have
+no textual counterpart, which is also why gold cov-
+erage on ViDoRe is lower than elsewhere. A di-
+agnostic check with Gemini over all Integration
+Test datasets flagged 20.4% of ViDoRe queries
+(493/2,419) as unanswerable, compared with 7.9%
+(795/10,085) elsewhere. We nonetheless retain
+all queries in the main results, since these flags
+come from Gemini rather than human annotators
+and a filtered subset would no longer be compa-
+rable to results reported on the full datasets. To
+check whether this choice affects our conclusions,
+we re-compute the method rankings after remov-
+
+
+ing the flagged queries. The rankings are iden-
+tical on 9 of the 15 affected datasets, and Spear-
+man’s ρ ≥0.95 on all of them (overall ρ=0.993,
+Kendall’s τ=0.970). Unanswerable queries there-
+fore lower absolute scores but do not change the rel-
+ative ordering of methods. The Integration Test ad-
+ditionally reports a gold-oracle ceiling that passes
+all available gold documents to the generator with-
+out reranking or compression, which shows how
+much headroom remains.
+C.4
+Evidence Statistics
+Table 10 reports gold-document and evidence-span
+statistics for each Integration Test dataset. Gold
+coverage is at or near 100% for all datasets except
+ViDoRe, where it ranges from 89.8% to 95.6%.
+This gap comes from the source annotation rather
+than from our extraction. ViDoRe v3 labels each
+qrel with a content_type indicating the modality
+of the evidence region (Text, Table, Image, Chart,
+Infographic, or Mixed), and some ViDoRe gold
+pairs are annotated as non-textual. Since we op-
+erate on the parsed Markdown text, evidence in a
+figure or chart region has no textual counterpart to
+extract, and both extractors return an empty span
+for such pairs.
+D
+Metrics
+D.1
+Retrieval–Compression Alignment
+Metrics
+See Table 11 for details on Retrieval–Compression
+Alignment Metrics.
+D.2
+Evidence Recall
+Definition
+Evidence Recall measures the fraction
+of gold evidence that survives compression. This
+is a metric mainly for hard sentence-level compres-
+sion methods. We build an ensemble gold annota-
+tion from Claude Opus 4.6 (Anthropic, 2026a) and
+Gemini 2.5 Flash (Comanici et al., 2025), merging
+their spans by agreement. A span selected by both
+models is treated as core evidence (weight w=2);
+a span selected by only one is supporting evidence
+(w=1). Let G be the set of gold evidence spans
+required to answer the query, and let P ⊆G be the
+preserved spans. With w(s) the weight of span s,
+Weighted Evidence Recall (WER) is
+WER =
+P
+s∈P w(s)
+P
+s∈G w(s).
+One modification is made for token-level compres-
+sors, which delete words inside sentences. Here, a
+sentence counts as surviving when more than half
+of its content-weighted tokens remain.
+Evidence Recall and Judge Accuracy Correla-
+tion
+Figure 6 relates average evidence recall to
+average judge accuracy at the model×threshold
+level. Each point aggregates query-level scores.
+The Unit Test uses an unweighted mean over ten
+diagnostic query types, and the Integration Test av-
+erages over 17 datasets. Correlations are computed
+across these aggregate points; we report query-level
+and held-out analyses separately below. Across
+sentence-level compressors and Keyword Snippet,
+the two metrics are strongly associated (Pearson
+r=0.980, Spearman ρ=0.986, n=98). The associ-
+ation is not an artifact of pooling the two tiers: it
+holds within each separately (Unit r=0.987, n=53;
+Integration r=0.978, n=45). Because both metrics
+fall as more tokens are removed, the raw correla-
+tion might only reflect how many tokens are kept.
+We check this in two ways. First, we remove the
+effect of compression ratio from both metrics by
+linear regression, and the correlation between the
+residuals is still r=0.967 (Table 12). Second, we
+group the points into bands of similar compression
+ratio. Within a band all methods keep about the
+same fraction of tokens, but evidence recall still
+ranks them by accuracy (Table 13). Evidence recall
+therefore tracks which spans are kept, not only how
+many. Token-level compressors (LLMLingua-2,
+LongLLMLingua) are plotted but excluded from
+the fit. Because they delete words inside sentences,
+their recall is measured by majority vote. Even un-
+der this criterion recall predicts their accuracy far
+more loosely than it does for sentence-level pruners
+(r=0.817, ρ=0.676, n=22). The gap widens once
+compression is partialled out (0.700 vs. 0.967):
+for token-level methods the association is driven
+largely by how many tokens are kept rather than
+by which spans survive. Soft compressors emit
+no readable text, so evidence recall is undefined.
+Evidence recall is therefore a useful diagnostic es-
+pecially for sentence-level compression. When
+accuracy drops, evidence recall tells us whether the
+compressor discarded the evidence or whether the
+generator failed on evidence that was still there,
+which is a distinction accuracy alone cannot make.
+Query-level and held-out analyses.
+The aggre-
+gate points above share queries and compressors
+and are therefore not independent. We re-analyze
+the Integration Test outputs of the fit set in Figure 6.
+At the query level, evidence recall and judge ac-
+
+
+Dataset
+Queries Gold pairs Unique gold w=1 Claude w=1 Gemini w=2 Both Native w=1 Spans / gold Gold coverage
+Academic Papers
+372
+372
+372
+456
+242
+480
+–
+3.17
+100%
+ConditionalQA
+271
+271
+59
+–
+–
+–
+1,165
+4.30
+100%
+Enterprise RAG
+470
+741
+722
+3,876
+377
+1,971
+–
+8.40
+97.2%
+FinQA
+1,138
+1,138
+380
+25
+133
+2,711
+–
+2.52
+100%
+HotpotQA
+7,405
+14,810
+13,783
+–
+–
+–
+18,003
+1.22
+99.99%
+JSQuAD
+200
+200
+172
+72
+25
+215
+–
+1.56
+100%
+KLUE-MRC
+200
+200
+199
+149
+20
+235
+–
+2.02
+100%
+KorQuAD
+100
+100
+88
+57
+17
+210
+–
+2.84
+100%
+LegalQuAD
+200
+200
+200
+–
+–
+–
+200
+1.00
+100%
+ViDoRe–CS
+215
+1,049
+589
+876
+533
+1,696
+–
+2.96
+95.6%
+ViDoRe–Energy
+308
+1,103
+722
+1,012
+482
+1,529
+–
+2.74
+93.7%
+ViDoRe–Finance (EN)
+309
+1,461
+785
+1,431
+882
+2,357
+–
+3.20
+89.8%
+ViDoRe–Finance (FR)
+320
+1,468
+883
+1,545
+862
+2,201
+–
+3.14
+93.4%
+ViDoRe–HR
+318
+1,731
+613
+2,124
+914
+2,203
+–
+3.03
+93.9%
+ViDoRe–Industrial
+283
+1,614
+1,000
+1,444
+1,272
+2,800
+–
+3.42
+92.5%
+ViDoRe–Pharm.
+364
+1,732
+946
+961
+856
+2,207
+–
+2.32
+93.4%
+ViDoRe–Physics
+302
+2,178
+962
+1,121
+408
+2,251
+–
+1.74
+95.6%
+Total
+12,775
+30,368
+22,475
+15,149
+7,023
+23,066
+19,368
+2.13
+97.3%
+Table 10: Gold-document and evidence-span statistics in Integration Test. Gold pairs are query–document pairs
+with a positive qrel. Unique gold is the number of distinct gold documents. Spans are extracted by two models:
+w=1 Claude and w=1 Gemini count spans selected by only one model, and w=2 Both counts spans selected
+by both. ConditionalQA, HotpotQA and LegalQuAD provide reliable native evidence (supporting evidence for
+ConditionalQA, supporting facts for HotpotQA, verbatim answer extracted from source document for LegalQuAD),
+which we use directly without weighting (Native w=1). Spans / gold is averaged over all gold pairs, including those
+with no span. Gold coverage is the share of gold pairs with at least one span.
+Metric
+Definition
+Interpretation
+M1 Top-1 empty rate
+Fraction of queries whose rank-1 document is
+fully compressed (kept=0).
+Directly counts the sharpest self-contradiction:
+discarding the document ranked first.
+M2 Spearman alignment
+Per-query Spearman correlation between rerank
+order (by score) and compression order (by
+surviving text), averaged over queries.
+High: Compression preserves the reranker’s
+intent; low: the two stages disagree.
+M3 Downstream impact
+Mean judge score ([0, 1]) on queries whose
+rank-1 document was emptied vs. the rest.
+A large gap shows the discrepancy actually
+degrades answers.
+Table 11: Retrieval–Compression alignment metrics. For each query the reranker returns its top-K documents in
+score order, and kept denotes how many tokens are preserved after compression.
+Set
+n
+Pearson r
+Partial r
+Unit Test
+53
+0.987
+0.968
+Integration Test
+45
+0.978
+0.964
+Pooled
+98
+0.980
+0.967
+Token-level
+22
+0.817
+0.700
+Table 12: Correlation between average evidence recall
+and average judge accuracy. Partial r: both metrics
+residualized on compression ratio. Token-level methods
+are scored with the majority-vote criterion and are ex-
+cluded from the pooled row.
+curacy correlate at r=0.55 over all configuration–
+query pairs. The correlation is positive in every
+dataset (0.36–0.77) and unchanged after removing
+per-query means (r=0.57). Mean judge accuracy
+rises monotonically with evidence recall, from 0.10
+when no gold evidence survives to 0.74 when all
+of it does. To test generalization, we fit a linear
+map from evidence recall to judge accuracy and
+Compression (%)
+n
+Pearson r
+Spearman ρ
+[50, 75)
+22
+0.979
+0.977
+[75, 85)
+39
+0.962
+0.972
+[85, 95)
+28
+0.965
+0.973
+[95, 100)
+7
+0.962
+0.964
+Table 13: Evidence recall vs. judge accuracy within
+bands of similar compression ratio (Unit + Integration
+pooled). The association holds inside every band, so
+compression rate alone does not explain it. Two points
+below 50% are excluded.
+apply it to unseen data. Leaving one dataset out,
+the predictions rank the 45 configurations on the
+held-out dataset with a median Kendall τ=0.91
+(MAE 0.090). Leaving one compressor out, the
+pooled out-of-fold predictions reach τ=0.93 (MAE
+0.022), versus τ=0.44 (MAE 0.085) when com-
+pression ratio is the predictor. Resampling com-
+pressors with replacement gives a 95% bootstrap in-
+terval of [0.971, 0.987] for the configuration-level
+
+
+0
+20
+40
+60
+80
+100
+0
+0.2
+0.4
+0.6
+0.8
+Average evidence recall (%)
+Average judge accuracy
+Ours · Hard
+DSLR-Zerank
+OpenProv.
+SemanticHL
+Provence
+XProvence
+Keyword
+LLMLingua-2‡
+LongLLMLingua‡
+Figure 6: Average evidence recall vs. average judge accuracy (model×threshold aggregates). Each point is one
+compressor at one threshold. Filled: unit test (unweighted mean over 10 query types); open: integration test (mean
+over 17 datasets); squares: token-level methods‡. Dashed: linear fit on sentence-level compressors + Keyword (excl.
+‡; Pearson r=0.98, n=98). ‡These methods delete words inside sentences, so their evidence recall is measured
+by majority vote: a sentence counts as recalled when more than half of its content-weighted tokens survive. They
+are plotted but excluded from the fit because recall predicts their accuracy far more loosely (r=0.82, n=22). Soft
+compressors emit no readable text and have no evidence recall.
+Analysis
+Statistic
+Value
+Query level
+Pooled r
+0.551
+Query fixed effects r
+0.565
+Per-dataset r (min–max)
+0.36–0.77
+Judge at ER= 0 / ER= 1
+0.10 / 0.74
+Leave-one-dataset-out
+Median τ (MAE)
+0.91 (0.090)
+Leave-one-compressor-out
+τ (MAE), ER
+0.93 (0.022)
+τ (MAE), compression
+0.44 (0.085)
+Compressor bootstrap
+95% CI of r
+[0.971, 0.987]
+Table 14: Query-level and held-out analyses of the ev-
+idence recall–judge accuracy association (Integration
+Test fit set of Figure 6: 45 configurations, 17 datasets,
+12,775 queries). τ: Kendall’s τ; MAE in judge-accuracy
+units.
+correlation. Because the query-level correlation is
+moderate, evidence recall is best used to compare
+compressors and thresholds without running gener-
+ation, not to predict the outcome of an individual
+query.
+E
+Evaluation Settings
+E.1
+Models, Decoding, and Resources
+Table 15 summarizes the essential settings. Gen-
+eration is greedy (temperature 0) in every tier.
+Unit and Integration tests share the same generator
+Qwen/Qwen3.5-9B and cap output at 256 tokens.
+Agents in the System test, openai/gpt-oss-20b
+and 120b, run with medium reasoning effort and a
+much larger output budget because they interleave
+reasoning with live search calls. The judge model
+is fixed to Qwen/Qwen3.5-35B-A3B across all tiers
+and decodes deterministically (temperature 0). All
+inference is served with vLLM on a single node
+of 8×NVIDIA H100 GPUs except for the System
+test, which used B200 GPUs.
+Unit
+Integration
+System
+Generation
+Model
+Qwen3.5-9B
+gpt-oss-20/120b
+Temperature
+0
+Max tokens
+256
+256
+10,000
+Reason. effort
+–
+medium
+Context
+single doc
+top-5 of 50
+live search
+Judging
+Model
+Qwen3.5-35B-A3B
+Temperature
+0
+Scoring
+yes/no prob.
+rubric
+Table 15: Key evaluation settings per tier.
+E.2
+Generator and Judge Prompts
+Prompts are shared within each evaluation tier. The
+Unit and Integration tests use an identical genera-
+tor prompt and an identical judge prompt following
+Rau et al. (2024). The System tests (BrowseC-
+omp and OfficeQA) share their own generator and
+judge prompts (following Chen et al. (2025), which
+differ from the Unit/Integration ones because gen-
+eration is run by a search agent and grading uses a
+structured rubric). OfficeQA additionally reports a
+numeric-tolerance metric on top of the same LLM
+judge.
+
+
+(A) Generator prompt — Unit and Integration
+Tests
+System message followed by the context
+and question.
+Generator (Unit & Integration Tests)
+[system]
+Answer the Question, using only information provided in the
+Context. If no useful information is provided, you must
+output `No answer'.
+[user]
+Context:
+{context}
+Question:
+{query}
+(B) Generator prompt — System Tests
+The
+agent answers by issuing search-tool calls.
+Generator (System Test)
+You are a deep research agent. You need to answer the given
+question by interacting with a search engine, using the
+search tool provided. Please perform reasoning and use
+the tool step by step, in an interleaved manner.
+You may use the search tool multiple times.
+Question: {Question}
+Your response should be in the following format:
+Explanation: {your explanation for your final answer.
+For this explanation section only, you should cite
+your evidence documents inline by enclosing their docids
+in square brackets [] at the end of sentences.
+For example, [20].}
+Exact Answer: {your succinct, final answer}
+Confidence: {your confidence score between 0% and 100% for
+your answer}
+(C) Judge prompt — Unit and Integration Tests
+We follow the evaluation method of Rau et al.
+(2024). The judge answers Yes/No; the score is
+the softmax weight on the ‘Yes’ first token, giving
+a value in [0, 1].
+Judge (Unit & Integration Tests)
+[system]
+You are an evaluation tool. Answer with one of Yes, No.
+[user]
+Here is a question, a golden answer and an AI-generated
+answer. Can you judge whether the AI-generated answer
+is correct according to the question and golden answer,
+simply answer with one of Yes, No.
+Question: {question}
+Golden answer: {answer}
+Generated answer: {prediction}
+(D) Judge Prompt — System Tests
+We mini-
+mally modify the BrowseComp-Plus judge prompt
+to ensure Qwen consistently outputs the required
+correct: yes/no field, preventing parse failures
+that would otherwise reduce accuracy and calibra-
+tion coverage.
+Judge (System Test)
+Judge whether the following [response] to [question] is
+correct or not based on the precise and unambiguous
+[correct_answer] below.
+[question]: {question}
+[response]: {response}
+[correct_answer]: {correct_answer}
+Your judgement must be in the format and criteria
+specified below:
+extracted_final_answer: The final exact answer extracted
+from the [response].
+[correct_answer]: Repeat the [correct_answer] given above.
+reasoning: Explain why the extracted_final_answer is
+correct or incorrect based on [correct_answer], in the
+context of this [question]. You should judge whether the
+extracted_final_answer is semantically equivalent to
+[correct_answer], allowing the extracted_final_answer to
+be string variations of [correct_answer]. You should also
+allow the extracted_final_answer to be more precise or
+verbose than [correct_answer], as long as its additional
+details are correct. Do not comment on any background to the
+problem, do not attempt to solve the problem, do not argue
+for any answer different than [correct_answer], focus only
+on whether the answers are semantically equivalent.
+correct: Answer 'yes' if extracted_final_answer matches the
+[correct_answer] given above, or is within a small margin of
+error for numerical problems. Answer 'no' otherwise,
+i.e. if there is any inconsistency, ambiguity,
+non-equivalency, or if the extracted answer is incorrect.
+confidence: The extracted confidence score between 0%
+and 100% from [response]. Put 100 if there is no
+confidence score available.
+E.3
+Choice of Judge Model
+Figure 7: Integration Test scores per dataset of Qwen3.5-
+35B-A3B judge vs GLM-5.2 judge. We plot all model
+configs shown in Table 5.
+We ablate whether the choice of judge model
+significantly influences the results of our evalu-
+ations. For this purpose, we take evaluation runs
+shown in Table 5 and re-judge them using GLM-5.2
+(GLM-5-Team et al., 2026). The per-dataset judge
+
+
+Dataset
+Pearson Spearman
+Academic Papers
+0.9675
+1.0000
+ConditionalQA
+0.9261
+0.9860
+Enterprise RAG
+0.9344
+0.9930
+FinQA
+0.9605
+0.9441
+HotpotQA
+0.9692
+0.9930
+JSQuAD
+0.9435
+0.9790
+KLUE-MRC
+0.9751
+1.0000
+KorQuAD
+0.9450
+1.0000
+LegalQuAD
+0.9069
+0.9860
+ViDoRe-CS
+0.8867
+0.9301
+ViDoRe-Energy
+0.9016
+0.9930
+ViDoRe-Finance (EN)
+0.9133
+0.9930
+ViDoRe-Finance (FR)
+0.9141
+0.9790
+ViDoRe-HR
+0.8971
+1.0000
+ViDoRe-Industrial
+0.9079
+0.9930
+ViDoRe-Pharmaceuticals
+0.8839
+0.9790
+ViDoRe-Physics
+0.8419
+0.9510
+Total
+0.9532
+1.0000
+Table 16: Per-answer Pearson correlation and per-
+method Spearman rank correlation between Qwen3.5-
+35B-A3B as judge and GLM-5.2 as judge.
+scores are plotted against each other in Figure 7.
+In Table 16, we additionally show Pearson’s cor-
+relation between raw per-answer judge scores and
+Spearman’s rank correlation between orderings of
+models, averaged over datasets. Both confirm that
+judge scores are highly correlated across datasets
+and that our evaluation framework is robust to the
+choice of judge model.
+F
+Unit Test
+F.1
+Settings
+Data
+Table 17 shows how the Unit Test is con-
+structed.
+All queries were reviewed and mod-
+ified by a human annotator for quality control.
+One query in INFORMATION-DENSITY and three
+queries in CONTEXTUALIZED were modified and
+four queries were replaced with different query–
+document pairs. Three queries in UNION were
+modified.
+F.2
+Results
+Figure 8 reports the unweighted mean judge accu-
+racy (top row) and evidence recall (bottom row)
+across the ten unit-test query types.
+Since each unit-test instance contains a single
+document, reranking is not involved and the task
+isolates compression quality alone. Under this set-
+ting, Comp-H and Semantic Highlight are the two
+strongest methods, both staying close to the un-
+compressed ceiling over a wide range of compres-
+sion ratios. The two are nearly tied at the matched
+∼75% point (0.80 vs. 0.79). In the mid-to-high
+compression range (∼78–87%), Semantic High-
+light sits slightly above Comp-H.
+F.3
+Qualitative Examples
+All answers in Figures 9–12 are real generations
+on the Unit Test. Figures 9 and 10 are failure cases
+and Figures 11 and 12 are cases where compression
+matches or beats the full context. The failure cases
+use the aggressive t0.7 setting to expose where
+hard compression removes needed evidence. At
+the lower threshold, the same queries are preserved
+and answered correctly.
+
+
+Query Type
+Source
+Document Construction
+MULTI-HOP LONG
+HotpotQA (Yang et al.,
+2018) (bridge)
+Two gold bridge paragraphs embedded at ∼25% and ∼70% depth
+in ∼128K tokens of HotpotQA distractor paragraphs.
+NUMERICAL TABLES
+FinQA (Chen et al., 2021)
+(6), Wikipedia (4)
+Documents dense in multi-digit figures, identifiers, and rare named
+entities.
+SCATTERED EVIDENCE
+arXiv papers (Alican Acar,
+2024)
+Full paper body (8–26K chars) with relevant facts spread across
+sections.
+INFORMATION DENSITY
+SQuAD v1.1 (Rajpurkar
+et al., 2016), Wikipedia
+Dense (5): tight SQuAD paragraph; sparse (5): SQuAD paragraph
+buried among ∼6 unrelated Wikipedia paragraphs.
+ADVERSARIAL DISTRAC-
+TOR
+HotpotQA
+One gold + three same-topic, highest-retrieval-score non-gold
+paragraphs, shuffled; each record carries a same-type
+wrong-answer span.
+CONTEXTUALIZED
+Quoref (dev) (Dasigi et al.,
+2019)
+Wikipedia paragraph where the answer requires coreference
+resolution; the answer name appears only in the antecedent
+sentence.
+UNION
+Wikipedia
+Article whose set members (e.g., filmographies, band lineups) are
+scattered across ≥3 sentences, never listed in a single sentence.
+SUMMARIZATION
+Wikipedia
+Overview sections of a broad topic with no single answer span.
+UGLY FORMATTING
+FinQA (5), Wikipedia (5)
+Natural (serialized tables) and synthetic noise (markup, OCR
+headers/footers, mojibake, hyphenation); evidence offsets
+remapped to remain verbatim.
+CROSS-LINGUAL
+ViDoRe-FR (Loison et al.,
+2026) (3), KorQuAD (Kim
+et al., 2020) (4), JSQuAD
+(Kurihara et al., 2022)(3)
+English query over a native FR/KO/JA document; only the query
+and answer are translated.
+Table 17: Unit Test: the ten query types, their source datasets, and document construction procedures.
+0
+0.2
+0.4
+0.6
+0.8
+1
+Unpruned (0.89)
+Pruning Threshold
+Avg. Answer Accuracy
+0
+0.2
+0.4
+0.6
+0.8
+1
+Unpruned (0.89)
+Avg. Compression Ratio (%)
+Avg. Answer Accuracy
+0
+0.2
+0.4
+0.6
+0.8
+0
+20
+40
+60
+80
+100
+Unpruned (100)
+Pruning Threshold
+Evidence Recall (%)
+0
+20
+40
+60
+80
+100
+0
+20
+40
+60
+80
+100
+Unpruned (100)
+Avg. Compression Ratio (%)
+Evidence Recall (%)
+Comp-H
+Comp-S
+Oscar
+Keyword Snippet
+DSLR-Zerank
+OpenProvence
+Sem HL
+Provence
+xProvence
+LLMLingua-2
+LongLLMLingua
+Sentinel
+RECOMP
+Figure 8: Unit Test results. Top: average answer accuracy over the 10 query types, vs. pruning threshold (left)
+and vs. average compression ratio (right). Bottom: average evidence recall, on the same axes. Soft compression
+(Comp-S, Oscar) emits soft memory embeddings with no readable compressed text, so evidence recall is undefined
+and they appear only in the accuracy row. Fixed-rate methods (Comp-S, Oscar, Keyword Snippet) have no threshold
+and are placed at threshold = 0 in the left panels. For LLMLingua models and Sentinel, a higher threshold keeps
+more of the context rather than pruning more, so their curves rise with the threshold in the left panels, opposite to all
+other methods. The dashed line marks the uncompressed ceiling, that is the value when no compression is applied:
+answer accuracy 0.89 (top) and 100% evidence recall (bottom).
+
+
+contextualized: a pruned antecedent leaves an unre-
+solvable pronoun
+Q. How many kilograms does the Rosetta Stone
+weigh?
+Gold. 760
+Unpruned (0.99)
+The Rosetta Stone weighs
+approximately 760 kilo-
+grams.
+Comp-H, t0.7 (0.07)
+Keeps only “It weighs ap-
+proximately 760 kg.” With
+no referent for “It”, the
+model refuses to answer.
+Analysis. The number 760 is literally present,
+but pruning dropped the low-overlap subject
+sentence naming the Rosetta Stone. Similarity-
+based pruning keeps the answer sentence and
+discards its antecedent, breaking the corefer-
+ence.
+Figure 9: Unit Test Example (Compression Failure):
+Coreference broken by aggressive pruning.
+cross_lingual:
+an English query never lexically
+matches the Japanese evidence
+Q. Is summer in the Kinki region longer or
+shorter than in Hokuriku? (EN query, JA docu-
+ment)
+Gold. Longer
+Unpruned (1.00)
+Summer in the Kinki re-
+gion is longer than in the
+Hokuriku region.
+Comp-H, t0.7 (0.02)
+The gold Japanese sen-
+tence is scored as low rele-
+vance and cut, so the model
+refuses.
+Analysis. Relevance must be scored across lan-
+guages, which is noisy, so the one Japanese
+sentence the English query needs is pruned. At
+t0.1 the same query stays correct (1.00), so
+this is a cost of aggressive compression, not of
+compression itself.
+Figure 10: Unit Test Example (Compression Failure):
+Cross-lingual evidence lost under aggressive pruning.
+summarization: pruning frees budget to cover the
+whole question
+Q. Can you give an overview of quantum com-
+puting and where it stands today?
+Gold. Uses superposition and entanglement,
+qubit is the basic unit, not yet practical due
+to decoherence, heavy government investment,
+quantum advantage claimed on narrow tasks.
+Unpruned (0.27)
+A long mechanistic deep
+dive on qubits, superposi-
+tion, and measurement that
+reaches the output length
+limit before it ever covers
+“where it stands today”.
+Comp-H, t0.7 (0.89)
+Overview plus current sta-
+tus: experimental, not yet
+practical, governments in-
+vesting in scalable qubits.
+Covers both halves of the
+question.
+Analysis. Same source facts, but the full con-
+text is so rich that the generator front-loads one
+sub-topic and runs out of output budget. Com-
+pressing to the essential spans lets the answer
+address every part of the question.
+Figure 11: Unit Test Example (Success): Compression
+beats the full context on broad overview questions.
+multi_hop: removing a distractor enables the bridge
+Q. Who was known by the stage name Aladin
+and worked as a consultant helping organiza-
+tions improve performance?
+Gold. Eenasul
+Fateh
+Unpruned (0.20)
+“There is no single indi-
+vidual who fits both de-
+scriptions.” Distracted by
+a separate management-
+consulting paragraph, the
+model refuses to bridge.
+Comp-H, t0.7 (1.00)
+Eenasul Fateh was known
+by the stage name Aladin
+and was a former interna-
+tional management consul-
+tant.
+Analysis. The distractor paragraph blocks the
+two-hop connection. Removing it links Aladin
+to Eenasul Fateh to consultant, and the model
+answers correctly.
+Figure 12: Unit Test Example (Success): Compression
+removes a distractor that blocked multi-hop reasoning.
+
+
+G
+Integration Test
+G.1
+Results
+G.1.1
+General Results
+Model
+Config
+Ratio Judge Evi.Recall N@5
+Comp-H
+no compr.
+–
+0.68
+81.4
+79.3
+t=0.2
+74.6
+0.63
+68.9
+79.3
+Semantic HL
+no compr.
+–
+0.67
+77.1
+73.0
+t=0.1
+77.3
+0.57
+57.2
+73.0
+OpenProvence
+no compr.
+–
+0.66
+76.6
+74.0
+t=0.2
+74.4
+0.56
+57.0
+73.3
+DSLR-Zerank
+no compr.
+–
+0.65
+75.4
+70.2
+t=0.5
+75.1
+0.51
+46.4
+70.2
+Provence
+no compr.
+–
+0.62
+68.5
+64.7
+t=0.1
+73.6
+0.51
+43.8
+64.7
+XProvence
+no compr.
+–
+0.63
+71.1
+65.0
+t=0.3
+77.4
+0.37
+27.6
+65.0
+LLMLingua-2
+no compr.
+–
+0.67
+77.1
+73.0
+t=0.2
+76.8
+0.25
+1.8
+73.0
+Sentinel
+no compr.
+–
+0.67
+77.1
+73.0
+t=0.1
+77.2
+0.46
+40.2
+73.0
+RECOMP
+no compr.
+–
+0.67
+77.1
+73.0
+t=0.6
+70.0
+0.42
+35.5
+73.0
+Keyword Snippet
+no compr.
+–
+0.56
+59.8
+52.1
+–
+80.5
+0.23
+16.9
+52.1
+LongLLMLingua no compr.
+–
+0.62
+68.0
+64.3
+t=0.1
+63.6
+0.19
+11.6
+64.3
+Comp-S∗
+fixed
+93.6
+0.36
+n/a
+73.0
+OSCAR∗
+fixed
+93.6
+0.27
+n/a
+73.0
+Table 18: Integration Test. Comparison at matched
+compression (≈75% target) over 17 datasets, with the
+no-compression upper reference (shaded; full reranked
+top-5, 0% compression).
+Ratio: compression (%);
+Evi.Recall: evidence recall (%); N@5: NDCG@5.
+N@5 matches across the two rows by construction ex-
+cept OpenProvence, whose zero_score_when_empty
+default zeroes the score of emptied documents. Soft
+compression models, Sentinel, RECOMP, LLMLingua-
+2 and Semantic Highlight use BGE-M3 for rerank-
+ing.
+∗Fixed-rate soft compressors (≈93.6%) cannot
+reach 75%. See Table 19 for a comparison at matched
+≈93.6%.
+Table 18 compares judge score, evidence recall,
+and NDCG@5 at matched compression. Overall,
+Comp-H shows the strongest results across all three
+metrics. Figure 13 shows how accuracy varies with
+the compression threshold.
+Matched comparison with soft compression.
+Soft compressors (Comp-S, OSCAR) have no
+threshold and run at a fixed ≈93.6% ratio, so they
+cannot be compared at the 75% target in Table 5.
+For a controlled hard-vs-soft comparison, Table 19
+reports each hard compressor at the threshold clos-
+est to 93.6%. Comp-H remains the best on average
+(0.46), followed by Semantic Highlight (0.44), and
+both clearly outperform Comp-S (0.36) and OS-
+0
+0.2
+0.4
+0.6
+0.8
+0
+0.2
+0.4
+0.6
+Gold Oracle (0.73)
+Threshold
+Avg. Answer Accuracy
+Comp-H
+Comp-S∗
+Oscar∗
+DSLR-Zerank
+OpenProvence
+Semantic Highlight
+Provence
+XProvence
+Sentinel†
+RECOMP
+LLMLingua-2†
+LongLLMLingua†
+Keyword Snippet
+Figure 13: Average accuracy vs. pruning threshold, ag-
+gregated over 17 datasets in Integration Test. Open cir-
+cles at threshold 0 are each reranker’s no-pruning top-5
+baseline. †For the token-level compressors and Sentinel,
+the threshold controls how much context is kept rather
+than acting as a pruning cutoff, so their curves run in the
+opposite direction. ∗The soft compressors and Keyword
+Snippet have no threshold; they are drawn as single
+markers.
+CAR (0.27). Comp-S is best on ViDoRe CS and
+Physics, which is consistent with our finding that
+soft compression is strong when answers require
+semantic aggregation. Overall, the matched com-
+parison does not change our main findings.
+G.1.2
+Retrieval–Compression Alignment
+As defined in Section D.1, a faithful compres-
+sor should compress in agreement with its own
+reranker. Figure 14 probes this with two of the
+diagnostics, M1 and M2. Our focus here is the
+internal inconsistency between reranking and com-
+pression, so we exclude models that do not rerank
+internally.
+M1 (top-1 empty rate)
+Comp-H almost never
+destroys its own rank-1 document: it stays 0.46%
+at ∼67% compression and ∼2% at ∼79%, becom-
+ing non-trivial only under extreme (>90%) com-
+pression. Every other reranker baseline empties
+the rank-1 document far more often at comparable
+compression (e.g. Provence (7.2%), DSLR-Zerank
+(9.9%), and XProvence (33%)). OpenProvence ap-
+pears deceptively low (1.4% at 74%) because its
+default zero_score_when_empty=True sets the
+reranking score of a fully-compressed document
+to zero, demoting it out of the top rank so it is
+no longer counted as an ‘empty rank-1’. To iso-
+late this effect we also ran the ablation with the
+flag disabled (zero=false). Here the top-1 empty
+rate rises—at thresholds 0.1/0.3/0.5 it grows from
+0.4/3.3/10.3% (default) to 1.9/7.4/17.7%.
+
+
+EN Factoid / RAG
+Multilingual
+ViDoRe – EN
+ViDoRe – FR
+Model
+Config Comp.% Acad. ConQA FinQA Hotpot Enter. JSQ. KorQ. KLUE Legal CS Fin. HR Ind. Pharm. Energy Fin. Phys. Avg.
+Gold Oracle
+–
+–
+.95
+.76
+.55
+.87
+.83
+.96
+.84
+.88
+.83
+.69
+.64
+.61
+.62
+.58
+.63
+.58
+.55
+.73
+Comp-H (ours)
+τ 0.8
+93.3
+.62
+.37
+.19
+.22
+.35
+.90
+.57
+.44
+.74
+.49
+.36
+.44
+.41
+.39
+.46
+.40
+.46
+.46
+Comp-S (ours)
+–
+93.6
+.16
+.48
+.07
+.42
+.33
+.61
+.18
+.25
+.33
+.62
+.37
+.37
+.39
+.33
+.42
+.34
+.50
+.36
+OSCAR
+–
+93.6
+.12
+.40
+.04
+.69
+.12
+.49
+.07
+.17
+.07
+.57
+.24
+.28
+.34
+.32
+.22
+.16
+.26
+.27
+OpenProvence
+τ 0.8
+94.7
+.53
+.53
+.13
+.22
+.29
+.89
+.34
+.11
+.54
+.38
+.31
+.42
+.30
+.31
+.35
+.23
+.22
+.36
+Semantic HL
+τ 0.5
+91.8
+.57
+.41
+.14
+.27
+.40
+.88
+.45
+.45
+.76
+.47
+.37
+.39
+.36
+.40
+.45
+.38
+.38
+.44
+XProvence
+τ 0.6
+94.5
+.06
+.12
+.04
+.25
+.09
+.46
+.04
+.21
+.09
+.18
+.14
+.15
+.18
+.26
+.15
+.12
+.28
+.17
+Provence
+τ 0.9
+92.6
+.45
+.31
+.09
+.18
+.27
+.74
+.28
+.25
+.22
+.23
+.27
+.24
+.27
+.32
+.32
+.25
+.34
+.30
+RECOMP
+τ 0.8
+97.1
+.11
+.07
+.05
+.04
+.08
+.34
+.21
+.25
+.12
+.17
+.08
+.07
+.12
+.10
+.07
+.07
+.07
+.12
+Methods that cannot reach ≈94% compression (shown at their maximum)
+DSLR-Zerank
+τ 0.6
+80.2
+.67
+.65
+.23
+.19
+.40
+.93
+.59
+.46
+.58
+.44
+.40
+.43
+.35
+.45
+.49
+.40
+.50
+.48
+LLMLingua-2
+τ 0.1
+85.7
+.19
+.28
+.04
+.06
+.09
+.13
+.18
+.09
+.19
+.15
+.14
+.13
+.11
+.07
+.15
+.15
+.09
+.13
+Keyword Snippet
+–
+80.5
+.07
+.13
+.05
+.27
+.12
+.92
+.31
+.41
+.24
+.17
+.13
+.13
+.20
+.24
+.14
+.15
+.26
+.23
+Sentinel
+τ 0.1
+77.2
+.75
+.54
+.22
+.47
+.35
+.83
+.39
+.52
+.61
+.38
+.38
+.36
+.32
+.44
+.42
+.39
+.46
+.46
+Table 19: Integration Test per-dataset judge accuracy at matched ≈93.6% compression. Each hard compressor
+is shown at the threshold whose mean compression over the 17 datasets is closest to the 93.6% rate of the soft
+compressors. Bold marks the best among matched methods per column (ties included); methods below the separator
+run at lower compression and are not compared.
+50
+60
+70
+80
+90
+100
+0
+20
+40
+60
+80
+Avg. Compression Ratio (%)
+Top-1 Empty Rate (%)
+M1 · Is the rank-1 document pruned to nothing?
+50
+60
+70
+80
+90
+100
+0
+0.2
+0.4
+0.6
+0.8
+1
+Avg. Compression Ratio (%)
+Spearman ρ (score vs. retention)
+M2 · Does pruning respect the ranking?
+Comp-H
+DSLR-Zerank
+OpenProvence
+OpenProvence · zero_score_when_empty=false
+Provence
+XProvence
+Figure 14: Integration Test · M1 and M2 against average compression ratio. M1: Top-1 empty rate. M2: mean
+per-query Spearman rank correlation (over the reranked top-K documents) between the reranker’s ranking and the
+per-document token retention rate (kept÷original tokens), which is unaffected by document length. Comp-H keeps
+the rank-1 document intact at compression ratios where other baselines already discard it.
+Comp-H
+DSLR-Zerank
+OpenProv.
+Provence
+XProvence
+0
+0.2
+0.4
+0.6
+0.63
+0.58
+0.55
+0.50
+0.47
+0.16
+0.06
+0.08
+0.21
+0.16
+Mean Judge Accuracy
+rank-1 kept
+rank-1 emptied
+Figure 15: Integration Test · M3 · downstream im-
+pact. Mean judge accuracy on queries where the rank-1
+document is kept vs. emptied, at threshold 0.3.
+M2 (rank alignment)
+M2 checks whether the
+compressor keeps more text in the paragraph its
+own reranker scores higher. However, higher M2 is
+not by itself better. At ≈75% compression, DSLR-
+Zerank’s alignment score reaches 0.61 against
+Comp-H 0.43, but empties the rank-1 document
+in 9.9% of queries versus our 1.2%, and scores
+0.51 judge accuracy against Comp-H 0.63. M2 di-
+agnoses whether compression follows the ranking,
+not whether the surviving context is useful, and
+must be read together with M1.
+M3 (downstream impact)
+M1 and M2 charac-
+terize the discrepancy, but do not show whether it
+hurts. M3 tests this directly by splitting queries
+by whether the rank-1 document was emptied and
+comparing mean judge accuracy. Figure 15 shows
+the M3 scores at threshold 0.3. Across every model,
+emptying the rank-1 document sharply degrades
+answers. Comp-H drops from 0.63 (rank-1 kept)
+to 0.16 (rank-1 emptied), and the baselines col-
+lapse just as steeply: DSLR-Zerank 0.58→0.06,
+OpenProvence 0.55→0.08, Provence 0.50→0.21,
+
+
+and XProvence 0.47→0.16. Whenever a compres-
+sor prunes away the document it ranked first, an-
+swer quality drops sharply. This confirms that rank-
+ing–compression misalignment is a real failure.
+G.1.3
+Performance by Query Type
+We report performance by query type (Tables 20
+and 21) for datasets that originally contain a query
+type classification (Academic Papers, Enterpris-
+eRAG, HotpotQA, and ViDoRe).
+G.2
+Qualitative Examples
+See Figures 16, 17, and 18 for examples.
+Academic Papers: soft compression regenerates the
+number instead of copying it
+Q. What is the minimum hydrostatic pressure
+required for hydrogen atom movement to be-
+come observable in the trigonal polymorph of
+brucite at 1750 K?
+Gold. 10.1 GPa (“the onset pressure for pro-
+ton mobility decreases further to 10.1 and 13.4
+GPa when the temperatures are set to 1750K
+and 2000K”)
+Comp-S, 94% com-
+pressed (0.00)
+⇒“Around 19 GPa.”
+Oscar (0.00) reports the
+value is not stated and then
+guesses “around 1 GPa”.
+Both produce the right unit
+and a plausible magnitude,
+but not the number in the
+text.
+Comp-H, 99% com-
+pressed (1.00)
+Keeps the answer-bearing
+sentence
+verbatim
+and
+quotes it.
+⇒“10.1 GPa”.
+Analysis. Extractive compression discards 99%
+of the retrieved tokens yet leaves the one sen-
+tence intact, so the generator can copy the dig-
+its. The soft compressors replace each passage
+with a fixed number of memory embeddings, so
+the value has to be reconstructed from a lossy
+representation and both models emit a fabri-
+cated pressure. Semantic Highlight and the
+gold-document oracle both answer 10.1 GPa.
+Figure 16: Integration Test Example (Academic Pa-
+pers). Exact numeric values survive aggressive extrac-
+tive pruning but not fixed-rate soft compression.
+FinQA: deleting table delimiters removes the row the
+question needs
+Q. Excluding accretion, what was the ending
+balance of the asset retirement liability as of
+September 27, 2003 (in millions)?
+Gold. 6 ($7.2 ending balance −$1.2 accre-
+tion)
+LLMLingua-2, 77%
+compressed (0.01)
+retirement
+liability
+29
+2002,$
+5.,
+obligations,.,.,
+retirement
+liability
+27 2003,$ 7.
+⇒quotes this string back,
+answers $7 million, and
+states
+that
+the
+context
+gives no accretion figure
+to subtract.
+Comp-H, 86% com-
+pressed (1.00)
+[[’...september
+29
+2002’,
+’$
+5.5’],
+[’additional
+asset
+retirement
+obligations
+recognized’,
+’0.5’],
+[’accretion
+recognized’,
+’1.2’],
+[’...september
+27
+2003’, ’$ 7.2’]]
+⇒$7.2 −$1.2 = $6.0
+million.
+Analysis.
+The cell delimiters collapse into
+,.,.,., dissolving the label–value pairs: the
+accretion row (1.2) disappears entirely and
+both balances lose their decimals (5.5→5.,
+7.2→7.). The subtraction the question asks
+for is no longer expressible in the compressed
+text, so the generator returns the truncated end-
+ing balance instead. Comp-H keeps the table
+rows atomic and performs the subtraction.
+Figure 17: Integration Test Example (FinQA). Two
+models both compress the gold document, but token-
+level compression detaches numbers from their row
+labels, so a value the question depends on becomes
+unrecoverable.
+
+
+HotpotQA: a distractor’s number survives without its
+antecedent
+Q. “Mis’ry’s Comin’ Aroun’ ” is by an Ameri-
+can librettist that won how many Tony Awards?
+Gold. eight Tony Awards (hop 1: the song is
+by Oscar Hammerstein II; hop 2: “Hammer-
+stein won eight Tony Awards”)
+Comp-H, 87% com-
+pressed (0.00)
+Kept, in full:
+“Mis’ry’s
+Comin’
+Aroun’
+is
+a
+once-neglected song from
+the 1927 musical Show
+Boat
+by
+Jerome
+Kern
+and Oscar Hammerstein
+II.” + “He won three
+Tony Awards and three
+Academy
+Awards”
+—
+the latter from the page
+of
+Alan
+Jay
+Lerner,
+a
+different
+American
+librettist. Hammerstein’s
+document is pruned from
+215 tokens to 0.
+⇒“... won three Tony
+Awards.”
+Oscar
+(soft),
+no
+readable
+context
+(0.99)
+⇒
+“Mis’ry’s
+Comin’
+Aroun’
+is
+by
+Oscar
+Hammerstein II, who won
+eight Tony Awards.”
+Analysis. Both candidates state a Tony count
+and neither names the song, so a query-
+similarity scorer has little to separate “Ham-
+merstein won eight Tony Awards . . . ” from “He
+won three Tony Awards ...”. Retrieval is not
+the bottleneck: Hammerstein’s page is among
+the five documents Comp-H selects, and Comp-
+H deletes all 215 of its tokens. What survives is
+the closing sentence of Lerner’s page without
+the earlier sentences that name him — a Tony
+count on a bare pronoun, in a context where the
+only people named are Jerome Kern and Oscar
+Hammerstein II. The generator reads the count
+as Hammerstein’s, while Oscar, which encodes
+the same documents as memory embeddings
+instead of selecting sentences, answers eight.
+Figure 18: Integration Test Example (HotpotQA).
+Sentence pruning deletes the answer-bearing second-
+hop sentence and keeps a near-identical sentence about a
+different librettist, stripped of the antecedent that would
+identify him.
+
+
+Academic Papers — EN synthetic factoid ·372 q
+Num.
+&Metrics (88)
+Entity
+&Nom. (144)
+Multi-Hop (140)
+Gold
+.95
+.98
+.92
+Comp-H
+.89
+.97
+.87
+Comp-S
+.15
+.19
+.15
+Oscar
+.18
+.35
+.13
+Zerank-2
+.76
+.90
+.50
+OpenProv.
+.73
+.93
+.81
+Provence
+.72
+.90
+.69
+xProvence
+.11
+.07
+.08
+SemHL+BGE
+.68
+.92
+.74
+LL2+BGE
+.22
+.55
+.30
+HotpotQA — EN multi-hop ·7,405 q
+Bridge 2-hop (5918)
+Comparison (1487)
+Gold
+.88
+.85
+Comp-H
+.45
+.52
+Comp-S
+.38
+.60
+Oscar
+.68
+.73
+Zerank-2
+.26
+.14
+OpenProv.
+.42
+.49
+Provence
+.36
+.34
+xProvence
+.40
+.25
+SemHL+BGE
+.47
+.23
+LL2+BGE
+.14
+.18
+Enterprise RAG Bench — EN internal docs ·470 q
+Basic (175)
+Semantic (125)
+Intra-doc Reason. (40)
+Project- Rel. (40)
+Constrained (30)
+Conflicting (20)
+Compl. (20)
+Misc (20)
+Gold
+.95
+.89
+.98
+.22
+.59
+.99
+.32
+.96
+Comp-H
+.69
+.59
+.71
+.15
+.50
+.67
+.23
+.78
+Comp-S
+.53
+.21
+.17
+.07
+.12
+.36
+.14
+.59
+Oscar
+.15
+.07
+.10
+.01
+.04
+.24
+.10
+.29
+Zerank-2
+.54
+.45
+.22
+.09
+.25
+.54
+.17
+.50
+OpenProv.
+.62
+.48
+.60
+.13
+.40
+.71
+.10
+.52
+Provence
+.60
+.39
+.60
+.15
+.27
+.57
+.22
+.64
+xProvence
+.25
+.14
+.12
+.09
+.11
+.31
+.12
+.36
+SemHL+BGE
+.67
+.49
+.71
+.16
+.38
+.80
+.24
+.66
+LL2+BGE
+.20
+.18
+.11
+.05
+.13
+.28
+.05
+.27
+ViDoRe ·Computer Science — EN ·215 q
+Extr. (74)
+Open- ended (67)
+Compare- contrast (59)
+Enum. (42)
+Multi- hop (23)
+Bool. (20)
+Gold
+.73
+.62
+.71
+.55
+.63
+.82
+Comp-H
+.72
+.62
+.61
+.53
+.52
+.80
+Comp-S
+.57
+.57
+.69
+.34
+.49
+.94
+Oscar
+.62
+.51
+.42
+.36
+.50
+.80
+Zerank-2
+.56
+.50
+.45
+.33
+.26
+.64
+OpenProv.
+.63
+.62
+.62
+.46
+.52
+.73
+Provence
+.65
+.61
+.56
+.46
+.47
+.72
+xProvence
+.54
+.54
+.59
+.40
+.29
+.50
+SemHL+BGE
+.67
+.57
+.60
+.43
+.37
+.73
+LL2+BGE
+.40
+.36
+.37
+.19
+.24
+.76
+ViDoRe ·Energy — FR ·308 q
+Extr. (112)
+Num. (99)
+Open- ended (74)
+Enum. (57)
+Compare- contrast (51)
+Bool. (40)
+Multi- hop (27)
+Gold
+.71
+.68
+.53
+.58
+.51
+.80
+.51
+Comp-H
+.66
+.67
+.46
+.51
+.56
+.79
+.55
+Comp-S
+.46
+.46
+.28
+.23
+.34
+.76
+.41
+Oscar
+.23
+.25
+.17
+.09
+.11
+.54
+.07
+Zerank-2
+.61
+.61
+.43
+.41
+.45
+.69
+.38
+OpenProv.
+.59
+.52
+.40
+.43
+.45
+.69
+.37
+Provence
+.50
+.41
+.37
+.44
+.43
+.66
+.40
+xProvence
+.46
+.42
+.36
+.34
+.40
+.57
+.37
+SemHL+BGE
+.64
+.58
+.43
+.55
+.45
+.69
+.47
+LL2+BGE
+.30
+.30
+.28
+.23
+.23
+.43
+.28
+Table 20: Integration Test per-query-type judge accuracy (1/2). Each sub-table is one dataset; columns are query
+subtypes (counts in parentheses). Models are shown at its matched-compression config (~75%; soft compressors at
+fixed 94%). Bold = best non-gold model in that column; italics = gold-document oracle.
+
+
+ViDoRe ·Finance-EN — EN ·309 q
+Extr. (136)
+Num. (101)
+Open- ended (54)
+Compare- contrast (52)
+Bool. (48)
+Enum. (33)
+Multi- hop (24)
+Gold
+.69
+.68
+.56
+.42
+.83
+.61
+.34
+Comp-H
+.61
+.54
+.51
+.34
+.65
+.56
+.30
+Comp-S
+.46
+.34
+.31
+.18
+.56
+.32
+.14
+Oscar
+.25
+.17
+.28
+.14
+.41
+.19
+.18
+Zerank-2
+.49
+.45
+.40
+.26
+.60
+.43
+.15
+OpenProv.
+.48
+.38
+.45
+.24
+.62
+.49
+.25
+Provence
+.47
+.39
+.46
+.24
+.48
+.50
+.20
+xProvence
+.45
+.32
+.37
+.27
+.47
+.45
+.18
+SemHL+BGE
+.53
+.47
+.39
+.30
+.54
+.54
+.30
+LL2+BGE
+.27
+.22
+.23
+.10
+.37
+.20
+.12
+ViDoRe ·Finance-FR — FR ·320 q
+Extr. (151)
+Num. (105)
+Open- ended (90)
+Compare- contrast (56)
+Enum. (31)
+Bool. (16)
+Multi- hop (14)
+Gold
+.72
+.72
+.40
+.49
+.47
+.77
+.30
+Comp-H
+.66
+.63
+.39
+.48
+.38
+.73
+.28
+Comp-S
+.44
+.41
+.22
+.17
+.20
+.68
+.25
+Oscar
+.23
+.17
+.09
+.05
+.09
+.33
+.09
+Zerank-2
+.54
+.52
+.33
+.32
+.27
+.69
+.21
+OpenProv.
+.50
+.48
+.35
+.38
+.32
+.56
+.23
+Provence
+.50
+.46
+.29
+.32
+.36
+.59
+.18
+xProvence
+.44
+.32
+.29
+.22
+.35
+.50
+.19
+SemHL+BGE
+.61
+.54
+.37
+.41
+.39
+.57
+.30
+LL2+BGE
+.33
+.30
+.25
+.14
+.21
+.41
+.26
+ViDoRe ·HR — EN ·318 q
+Open- ended (88)
+Extr. (87)
+Num. (84)
+Compare- contrast (61)
+Enum. (61)
+Bool. (41)
+Multi- hop (30)
+Gold
+.51
+.74
+.71
+.48
+.53
+.70
+.55
+Comp-H
+.48
+.68
+.63
+.39
+.50
+.82
+.46
+Comp-S
+.35
+.43
+.36
+.25
+.26
+.53
+.22
+Oscar
+.27
+.35
+.26
+.17
+.19
+.42
+.15
+Zerank-2
+.44
+.54
+.53
+.30
+.31
+.59
+.25
+OpenProv.
+.45
+.62
+.53
+.38
+.39
+.67
+.46
+Provence
+.44
+.56
+.47
+.29
+.39
+.60
+.31
+xProvence
+.35
+.54
+.46
+.26
+.33
+.38
+.26
+SemHL+BGE
+.48
+.60
+.53
+.38
+.38
+.67
+.36
+LL2+BGE
+.32
+.24
+.18
+.11
+.14
+.35
+.17
+ViDoRe ·Industrial — EN ·283 q
+Extr. (125)
+Open- ended (67)
+Enum. (55)
+Bool. (44)
+Compare- contrast (29)
+Num. (29)
+Multi- hop (28)
+Gold
+.73
+.42
+.43
+.88
+.54
+.75
+.35
+Comp-H
+.61
+.40
+.36
+.80
+.48
+.63
+.28
+Comp-S
+.46
+.17
+.25
+.67
+.27
+.54
+.23
+Oscar
+.33
+.26
+.14
+.65
+.20
+.36
+.13
+Zerank-2
+.45
+.31
+.31
+.61
+.20
+.40
+.15
+OpenProv.
+.54
+.38
+.35
+.57
+.42
+.46
+.25
+Provence
+.50
+.37
+.33
+.57
+.42
+.39
+.18
+xProvence
+.41
+.26
+.23
+.55
+.33
+.31
+.23
+SemHL+BGE
+.50
+.33
+.31
+.59
+.47
+.41
+.23
+LL2+BGE
+.21
+.20
+.18
+.35
+.12
+.17
+.08
+ViDoRe ·Pharmaceuticals — EN ·364 q
+Open- ended (144)
+Extr. (102)
+Compare- contrast (59)
+Enum. (58)
+Num. (50)
+Bool. (38)
+Multi- hop (35)
+Gold
+.52
+.68
+.42
+.50
+.60
+.84
+.48
+Comp-H
+.46
+.62
+.36
+.41
+.54
+.85
+.33
+Comp-S
+.26
+.39
+.27
+.18
+.28
+.75
+.23
+Oscar
+.27
+.36
+.15
+.20
+.21
+.70
+.17
+Zerank-2
+.42
+.60
+.29
+.39
+.47
+.64
+.24
+OpenProv.
+.43
+.55
+.35
+.39
+.30
+.64
+.28
+Provence
+.45
+.62
+.36
+.42
+.50
+.68
+.24
+xProvence
+.44
+.57
+.31
+.36
+.53
+.58
+.31
+SemHL+BGE
+.43
+.63
+.38
+.40
+.56
+.74
+.33
+LL2+BGE
+.13
+.16
+.10
+.09
+.10
+.35
+.07
+ViDoRe ·Physics — FR ·302 q
+Open- ended (151)
+Extr. (77)
+Compare- contrast (66)
+Num. (33)
+Enum. (30)
+Bool. (25)
+Multi- hop (22)
+Gold
+.47
+.71
+.53
+.56
+.54
+.70
+.38
+Comp-H
+.48
+.67
+.52
+.64
+.43
+.76
+.33
+Comp-S
+.46
+.53
+.51
+.52
+.33
+.70
+.48
+Oscar
+.16
+.37
+.14
+.42
+.18
+.57
+.18
+Zerank-2
+.45
+.64
+.54
+.62
+.48
+.77
+.35
+OpenProv.
+.41
+.50
+.48
+.47
+.32
+.61
+.24
+Provence
+.40
+.60
+.46
+.67
+.40
+.69
+.35
+xProvence
+.44
+.66
+.50
+.66
+.40
+.59
+.28
+SemHL+BGE
+.47
+.64
+.50
+.66
+.45
+.65
+.28
+LL2+BGE
+.17
+.25
+.14
+.15
+.19
+.25
+.07
+Table 21: Integration Test per-query-type judge accuracy (2/2)
+
+
+H
+System Test
+H.1
+BrowseComp-Plus
+H.1.1
+Setup
+Benchmark
+and
+retrieval.
+BrowseComp-
+Plus
+(Chen
+et
+al.,
+2025)
+contains
+830
+queries over a fixed corpus of 100,195 doc-
+uments.
+The first stage is dense retrieval
+with Qwen3-Embedding-8B over the prebuilt
+Tevatron/browsecomp-plus-indexes. For each
+search call issued by the agent, we retrieve the
+top-50 documents, rerank and compress them, and
+return the top-5 as agent-visible snippets.
+Agent.
+We
+use
+openai/gpt-oss-120b
+at
+medium reasoning effort, served by vLLM through
+an OpenAI-compatible Responses API. We disable
+the whole-document reader (get_document): if it
+is enabled, the agent can bypass the compressor
+and read the raw document again, which confounds
+any measurement of compression quality. We set
+max_output_tokens=10,000, allow at most 100
+tool-calling rounds per query, and retry up to 3
+times on transient Responses/Harmony tool-parser
+errors.
+Compressor.
+For the system test, we try to follow
+the recommended / default compression thresholds
+of each baseline whenever available and adopt a
+conservative compression strategy to avoid overly
+aggressive token reduction that may harm answer
+quality. Specifically, we set τ = 0.1 for Comp-
+H, OpenProvence, Provence, and Semantic High-
+light.
+Semantic Highlight’s default is 0.5, but
+since it compresses aggressively on our system
+test, we use 0.1. We use 0.3 for XProvence, 0.4 for
+DSLR-Zerank, 0.5 for LLMLingua-2, and 0.55 for
+LongLLMLingua.
+Judge.
+We follow the standard LLM-as-judge
+protocol of BrowseComp-Plus with one change:
+we grade with Qwen3.5-35B-A3B under determin-
+istic decoding, so that the judge is the same as in
+our Unit Test and Integration Test.
+H.1.2
+Effect of the Token Cap
+The original BrowseComp-Plus truncates each doc-
+ument at 512 tokens for budget reasons. In our
+main experiments, we follow the original trunca-
+tion settings for the baseline, but not for evaluated
+compression methods, because we want to isolate
+the effect of compression on long documents. In
+Table 22, we directly compare the truncated and
+un-truncated settings for the baseline. The two
+pipelines differ only in the truncation step.
+No Cap:
+100K corpus
+|
+{z
+}
+fixed
+Qwen3-Embed-8B
+−−−−−−−−−→top-50
+rerank & compress
+−−−−−−−−−→top-5
+−→agent −→judge
+512 Cap:
+100K corpus
+|
+{z
+}
+fixed
+Qwen3-Embed-8B
+−−−−−−−−−→top-50
+rerank & compress
+−−−−−−−−−→top-5
+−→per-doc 512-token cap −→agent −→judge
+For completeness, we additionally run all com-
+pression methods under the original 512-token cap,
+which corresponds to a realistic budget-constrained
+setting.
+Method
+Mode
+Acc.
+Recall
+Search
+512 Cap
+Retrieval-only
+40.8
+46.0
+9.6
+Retrieval+Rerank
+45.9
+50.7
+9.5
+No Cap
+Retrieval-only
+26.4
+32.2
+4.7
+Retrieval+Rerank
+18.6
+28.0
+3.1
+Table 22: System Test results with and without doc-
+ument truncation to 512 tokens. Search agent is gpt-
+oss-120B. Without truncation, the agent issues fewer
+searches and reaches lower accuracy.
+H.1.3
+Results
+Table 23 reports the 512-token capped setting with
+the gpt-oss-20B and 120B agents. Two observa-
+tions hold for both agents.
+First, compression
+alone already improves accuracy over the uncom-
+pressed retrieval-only baseline (+2.2 for 20B, +7.7
+for 120B), so the gain is not only an effect of a
+larger effective context. Second, reranking adds a
+much larger gain on top of compression (+18.1 and
++16.0), and the same ordering appears in retrieval
+recall and in calibration error. This is consistent
+with the no-cap results in the main text.
+H.1.4
+Qualitative Example
+Figure 19 shows one BrowseComp-Plus query
+with the trajectories of three configurations:
+retrieval-only
+baseline,
+Compress-only,
+and
+Rerank+Compress.
+H.2
+OfficeQA
+H.2.1
+Setup
+OfficeQA (Databricks, 2025; Opsahl-Ong et al.,
+2026) is a document-grounded numeric QA bench-
+mark over U.S. Treasury Bulletins, with a page-
+
+
+Method
+Mode
+Answer Accuracy
+Retrieval Recall
+Calibration Err.↓
+Comp.%
+Search
+20B
+120B
+20B
+120B
+20B
+120B
+20B
+120B
+20B
+120B
+Baseline
+Retrieval-only
+32.6
+40.8
+42.0
+46.0
+35.7
+38.1
+—
+—
+12.7
+9.6
+Rerank-only (BGE)
+39.6
+45.9
+46.5
+50.7
+32.2
+34.7
+—
+—
+12.4
+9.5
+Comp-H
+Compress-only
+34.8 (+2.2)
+48.5 (+7.7)
+44.9 (+2.9)
+51.0 (+5.0)
+35.6 (–0.1)
+33.2 (–4.9)
+85.3
+84.2
+15.1
+13.6
+Rerank+Compr.
+52.9 (+18.1)
+64.5 (+16.0)
+61.2 (+16.3)
+66.3 (+15.3)
+27.4 (–8.2)
+26.6 (–6.6)
+75.6
+75.6
+13.5
+11.0
+DSLR-Zerank
+Compress-only
+29.6
+34.5
+44.6
+46.3
+33.5
+37.2
+81.8
+79.9
+19.1
+14.2
+Rerank+Compr.
+41.2
+49.5
+57.8
+59.8
+31.5
+30.8
+70.7
+70.7
+18.4
+12.6
+OpenProvence
+Compress-only
+31.3
+46.0
+44.0
+49.8
+34.5
+35.1
+77.6
+75.6
+14.7
+13.0
+Rerank+Compr.
+48.3
+58.5
+57.0
+61.4
+29.4
+31.5
+63.3
+62.8
+14.5
+10.9
+Provence
+Compress-only
+27.5
+41.8
+41.4
+49.1
+36.5
+36.7
+72.8
+72.0
+15.3
+12.9
+Rerank+Compr.
+38.3
+52.9
+54.9
+61.0
+34.5
+30.8
+71.7
+70.7
+14.9
+12.3
+XProvence
+Compress-only
+26.3
+29.2
+44.2
+44.6
+29.3
+37.9
+84.4
+83.3
+18.7
+13.8
+Rerank+Compr.
+24.2
+31.1
+39.0
+42.9
+33.3
+36.6
+82.8
+80.7
+18.2
+14.1
+Semantic HL
+Compress-only
+31.0
+43.0
+44.2
+49.4
+35.9
+36.0
+81.0
+81.3
+15.6
+14.2
+Rerank+Compr.
+41.0
+51.6
+50.0
+54.0
+28.0
+32.4
+74.6
+75.0
+14.9
+12.6
+LLMLingua-2
+Compress-only
+26.5
+40.0
+39.0
+45.9
+40.6
+37.4
+6.4
+6.6
+12.1
+9.7
+Rerank+Compr.
+35.1
+44.0
+44.7
+49.2
+33.9
+34.1
+1.94
+2.2
+11.8
+9.3
+LongLLMLingua
+Compress-only
+15.2
+25.1
+35.4
+41.3
+47.9
+48.2
+4.0
+4.1
+12.2
+9.9
+Rerank+Compr.
+20.7
+25.8
+41.5
+43.6
+44.0
+48.9
+5.3
+5.7
+12.1
+9.3
+Table 23: Full BrowseComp-Plus results under a 512-token context cap, with the gpt-oss-20B and 120B agents.
+Subscripts for Comp-H show the gain of Compress-only over the retrieval-only baseline and of Rerank+Compress
+over Compress-only. Calibration Error is lower-is-better (↓). Comp.% is computed with respect to the 512-token
+context cap and is measured using the same Qwen3 tokenizer as the context cap.
+level corpus of ∼83K pages; we use the full ver-
+sion (246 queries). Retrieval uses Embed-v4: we
+load precomputed corpus embeddings, encode each
+agent query at inference time, and search a flat
+inner-product index over the ∼83K pages. As in
+Appendix H.1, each search call retrieves the top-50
+pages, reranks and compresses them, and returns
+the top-5 as agent-visible snippets. Since OfficeQA
+answers are numeric, the main text reports numeric-
+tolerance accuracy following Databricks (2025);
+Opsahl-Ong et al. (2026). In this section, we ad-
+ditionally report judge accuracy using an LLM-
+as-a-judge protocol with Qwen/Qwen3.5-35B-A3B
+as the judge model, consistent with BrowseComp-
+Plus.
+H.2.2
+Results
+Table 24 reports judge accuracy with the gpt-oss-
+120B agent. The absolute numbers are lower than
+on BrowseComp-Plus, and compression alone is
+not sufficient here. Under retriever order every sys-
+tem stays below the retrieval-only baseline (22.36),
+including ours (16.67). With reranking, Comp-H
+is the only system above the baseline (23.17) and
+DSLR-Zerank matches it (22.36). One likely rea-
+son is the numeric nature of OfficeQA: an answer
+often depends on a single cell of a long table, so
+pruning a page is riskier than in BrowseComp-Plus.
+The two token-level pruners are much weaker;
+LongLLMLingua almost never produces a correct
+answer (1.63) even though it keeps more than half
+of the tokens.
+Method
+Mode
+Acc.
+Recall
+Comp.%
+Baseline
+Retrieval-only
+22.36
+39.73
+—
+Rerank-only (BGE)
+30.08
+48.53
+—
+Comp-H
+Compress-only
+16.67 (–5.69)
+40.17 (+0.44)
+83.77
+Rerank+Compr.
+23.17 (+6.50) 59.76 (+19.59)
+84.62
+DSLR-Zerank
+Compress-only
+14.23
+39.78
+49.49
+Rerank+Compr.
+22.36
+46.67
+37.80
+OpenProvence
+Compress-only
+16.67
+39.49
+78.34
+Rerank+Compr.
+17.89
+49.92
+79.24
+Provence
+Compress-only
+15.04
+39.69
+80.08
+Rerank+Compr.
+16.26
+43.70
+81.14
+XProvence
+Compress-only
+7.32
+41.51
+94.31
+Rerank+Compr.
+7.72
+51.00
+93.51
+Semantic HL
+Compress-only
+19.92
+38.78
+44.42
+Rerank+Compr.†
+21.14
+46.58
+43.14
+LLMLingua-2
+Compress-only
+13.82
+38.79
+36.76
+Rerank+Compr.†
+13.41
+46.93
+36.56
+LongLLMLingua Compress-only
+0.81
+37.63
+42.45
+Rerank+Compr.
+1.63
+41.92
+42.50
+Table 24:
+OfficeQA with the gpt-oss-120B agent,
+graded by the LLM judge. Subscripts show the change
+of Compress-only against the retrieval-only baseline and
+of Rerank+Compress against Compress-only. Comp.%
+is the percentage of retrieved tokens removed before
+generation. †Semantic HL and LLMLingua-2 have no
+internal reranker, so their Rerank+Compress row uses
+an external BGE reranker.
+H.2.3
+Qualitative Example
+Figure 20 shows one OfficeQA query. With rerank-
+ing, our model keeps the numeric evidence needed
+for the answer while dropping most of the irrele-
+
+
+BrowseComp-Plus #922: compression makes the evidence salient; reranking verifies the timeline
+Q. A letter was written in the first half of the twentieth century from a ruler of one country to another
+and delivered by an official nicknamed after a body part. Written about six months after the author
+came to power, it mentions that the country had regained a region. What region?
+Gold. North Transylvania.
+Baseline (Retrieval-only) ✗
+no compr. • 27.9k ctx tok
+• recall 0.33 • Alsace-Lorraine
+Key observation. On the tenth search
+the correct FRUS page is retrieved, and
+the answer sentence (“regaining North
+Transylvania”) already appears at token
+384 of the 512-token chunk.
+Failure. The sentence is buried inside
+dense diplomatic prose. The agent
+continues following the nickname clue,
+invents a German official nicknamed
+“the Ear”, and answers from parametric
+knowledge instead of the retrieved
+evidence. Rerank-only makes the same
+mistake.
+Comp-H (Compress-only) ✓
+99.4% comp. (1.60M→10.1k) •
+recall 0.67 • North Transylvania
+Key observation. The top-5 pages are
+read in full and compressed from 29.8k
+tokens to 730, of which the answer page
+keeps 334—enough to leave the answer
+sentence immediately salient.
+Outcome. The agent identifies the
+correct region on its first search.
+However, it incorrectly dates King
+Michael’s accession, spends later
+searches checking the nickname clue,
+and never verifies the six-month
+constraint or cites the supporting page.
+Comp-H (Rerank+Compr.) ✓
+99.2% comp. (1.94M→14.6k)
+• recall 1.0 • Northern Transylvania
+Key observation. Reranking
+additionally surfaces the passage
+describing the 23 Aug. 1944 coup and
+retrieves the second gold page on
+Northern Transylvania.
+Outcome. The agent verifies the coup
+date, the six-month interval, and the
+regained region before answering; only
+the nickname clue remains a guess. It
+finishes in ten searches with perfect
+recall, five citations, and the highest
+confidence.
+Figure 19: Agent trajectory on BrowseComp-Plus (gpt-oss-120B). Compression makes the answer sentence
+prominent enough to identify the correct region, while reranking contributes complementary evidence that verifies
+the timeline and pins the region to both gold pages.
+vant text.
+H.2.4
+End-to-End Token Accounting in
+Agentic Systems
+Compression ratio measures only the fraction of re-
+trieved tokens removed before they reach the agent,
+not the total cost of an agentic trajectory. We there-
+fore measure consumption end to end by reporting
+search calls, retrieved tokens, reasoning tokens, and
+total tokens. Total tokens include both input and
+output tokens. Reasoning tokens are reported sepa-
+rately as a breakdown of output tokens and should
+not be added to Total.
+OfficeQA.
+As in Table 25, Comp-H removes
+84.4% of retrieved tokens but reduces total con-
+sumption by 43.5%, without substantially increas-
+ing generation cost: reasoning tokens increase by
+only 1.3% and output tokens by 3.9%, while the
+input tokens contributed by retrieved context de-
+crease by 71.0%. The gap between per-search com-
+pression and end-to-end savings is larger for other
+methods. XProvence removes 93.5% of retrieved
+tokens but reduces total consumption by 39.0%
+while nearly tripling the number of searches, and
+DSLR-Zerank removes 37.9% while reducing total
+consumption by only 0.7%. Two methods increase
+overall cost despite compression: LLMLingua-2 by
+8.5%, accompanied by a 20.3% increase in reason-
+ing tokens, and LongLLMLingua by 49.2%, driven
+by additional search rounds. Rerank-only baseline
+remains the most accurate configuration on this
+benchmark (31.0%), while Comp-H provides the
+largest reduction in end-to-end token consumption
+among the compression methods.
+BrowseComp-Plus.
+As shown in Table 26, com-
+pression is needed not only to save tokens but
+also to process these long-context queries success-
+fully. Without a document cap the uncompressed
+pipelines exhaust the context window: retrieval-
+only fails on 457 of 830 queries and rerank-only
+on 622, in every case because the accumulated con-
+text exceeds the model’s limit (Table 22). This is
+why baselines cap documents at 512 tokens. Comp-
+H, uncapped, fails on 5 of 830. Because the cap
+already removes 95.6% of retrieved tokens from
+the reference, per-search compression ratios are
+less informative on this benchmark and we com-
+pare end-to-end consumption instead. Comp-H
+obtains the best trade-off, reducing total token us-
+age by 38.4% while raising accuracy from 47.2%
+to 64.9% and leaving reasoning tokens nearly un-
+changed (+4.9%). DSLR-Zerank and LongLLM-
+
+
+multi_source OfficeQA #168: numeric aggregation needs reranking to drive recall
+Q. In the 1939 U.S. Treasury Bulletins, locate the four monthly grand totals of aggregate international
+flows of liquid banking funds for May–August 1939 and sum them.
+Gold. 566,840 (the sum of the four monthly Net Capital Movement between the United States and
+Foreign Countries grand totals).
+Comp-H (Rerank+Compr.) ✓
+comp. 82% • recall 1.00 • answer
+566,840
+Subqueries →table surfaced
+1. “...liquid banking funds ... May 1939
+grand total” →Net Capital Movement
+(through May)
+2. “... June 1939 ... grand total” →Net
+Capital Movement (through June)
+3. “Net Capital Movement July 1939”
+→Net Capital Movement (through July
+and August)
+Outcome. Reranking surfaces the same
+correct series every hop, so all four
+monthly grand totals are kept (in
+compact compressed tables) and
+summed exactly.
+DSLR (Rerank+Compr.) ✗
+comp. 6% • recall 0.25 • answer
+462,311
+Subqueries →table surfaced
+1. “... liquid banking funds May 1939”
+→Short-Term Foreign Assets (May)
+3–6. “... "Short-Term Foreign
+Liabilities" ... Total June/August” →
+Short-Term Foreign Liabilities
+(June/Aug)
+7. “July 1939 Short-Term Foreign
+Liabilities” →same wrong series
+Where it breaks. The reranker locks
+onto a lexically similar but wrong table
+family (short-term liabilities/assets) and
+never returns the Net Capital Movement
+grand totals. It barely compresses yet
+sums the wrong rows.
+Comp-H (Compress-only) ✗
+comp. 68% • recall 0.50 • answer
+413,610
+Subqueries →table surfaced
+1,3. “... liquid banking funds 1939” →
+Net Capital Movement (May, June)
+4–14. Literal “"Total June/July"” /
+“"Grand total"” searches and doc-ID
+look-ups return section-divider or empty
+pages, pruned to a title line
+15. “International flows liquid banking
+1939” →back to May/June
+Where it breaks. With the retriever’s
+ranking (no reranking) the July/August
+grand-total pages never surface; the
+agent spends 15 searches, half of them
+on empty pages, and covers only two of
+four months.
+Figure 20: Agentic trajectory on a multi-source OfficeQA query (gpt-oss-120B, #168). The task needs one
+grand-total figure from each of four monthly bulletins. Comp-H (Rerank+Compr.) reranks every search hop onto
+the correct Net Capital Movement series, so all four figures are retained even at ∼82% compression and the sum is
+exact. DSLR (Rerank+Compr.) reranks to a near-duplicate but wrong table family and, despite compressing only
+∼6%, sums the wrong rows. Comp-H (Compress-only) keeps the right format but, lacking reranking, the retriever
+never surfaces the July/August pages, so the agent burns searches on header-only pages and covers half the months.
+Lingua increase total consumption despite com-
+pressing the retrieved context, as do LLMLingua-2
+and XProvence in the low-completion block.
+I
+Model Training
+I.1
+Data Sources
+Table 28 provides an overview of the training
+datasets used.
+I.2
+Data Preparation
+We re-use the already processed and filtered train
+splits for NQ, MS MARCO, GooAQ, JaQuAD,
+JSQuAD and DuReader from Tateno (2025) and
+Zilliz (2026). For all PDF-based datasets, we parse
+documents from PDF or image to a markdown rep-
+resentation if the original source does not provide
+it. All datasets from both pools are then identically
+annotated with sequence-level relevance annota-
+tions, generated answers and rerank teacher scores.
+For sequence-level relevance annotations, we fol-
+low Chirkova et al. (2025) and prompt the LLM to
+output indices of relevant sequences given a query
+and a document with numbered sequences. As a
+final processing step, we apply three data filters: 1)
+If the positive document of a sample has no spans
+labelled as relevant, it is discarded entirely. 2) If
+an individual document has more than 80% of its
+text labelled as relevant, the document is discarded.
+3) If a document is empty or has otherwise failed
+LLM span annotation, it is also discarded.
+I.3
+Training Details
+Soft compression is trained end-to-end supervised
+on the generated target answers. Following Louis
+et al. (2026), we fine-tune the generator with LoRA
+(Hu et al., 2022). Hard compression is trained
+with the compressor only on a combined cross-
+entropy and margin-MSE (Hofstätter et al., 2020)
+loss for token relevance labeling and reranking, re-
+spectively. We use 5 hard negatives per query and
+a maximum sequence length of 2,048 tokens per
+query-document pair for training. For soft com-
+
+
+Comp.
+Search
+Retrieved
+Reason.
+Total
+∆Total
+Acc.
+(%)
+calls
+tok.
+tok.
+tok.
+(%)
+(%)
+Rerank-only (BGE)
+0.0
+3.78
+38.7K
+2,184
+136.9K
+–
+31.0
+Comp-H
+84.4
+6.52
+10.2K
+2,213
+77.3K
+−43.5
+23.4
+DSLR-Zerank
+37.9
+4.87
+28.9K
+2,263
+135.9K
+−0.7
+22.6
+Semantic HL
+43.7
+4.65
+26.1K
+2,275
+118.5K
+−13.5
+21.8
+OpenProvence
+79.1
+6.97
+13.3K
+2,408
+92.8K
+−32.2
+18.4
+Provence
+80.8
+7.96
+11.9K
+2,427
+95.3K
+−30.4
+16.7
+LLMLingua-2
+36.6
+5.09
+32.6K
+2,628
+148.5K
++8.5
+13.8
+XProvence
+93.5
+12.00
+6.5K
+2,315
+83.6K
+−39.0
+7.9
+LongLLMLingua
+42.4
+7.83
+36.6K
+1,835
+204.3K
++49.2
+1.7
+Table 25: Per-query token consumption on OfficeQA. Averaged over the 239 queries completed by every
+configuration; seven excluded queries are all context-overflow failures of the rerank-only reference. ∆Total relative
+to rerank-only.
+Complete
+Tok Reduc.
+Search
+Retrieved
+Reason.
+Total
+∆Total
+Acc.
+(%)
+(%)
+calls
+tok.
+tok.
+tok.
+(%)
+(%)
+Rerank-only (cap512)
+100.0
+95.6
+9.39
+22.2K
+1,854
+168.3K
+–
+47.2
+Comp-H
+99.4
+98.8
+10.57
+10.4K
+1,945
+103.7K
+−38.4
+64.9
+OpenProvence
+98.9
+97.4
+10.11
+17.8K
+1,922
+143.9K
+−14.5
+57.2
+Provence
+99.6
+95.7
+11.57
+13.0K
+2,108
+125.0K
+−25.7
+53.7
+Semantic HL
+95.1
+97.7
+11.37
+18.0K
+2,112
+164.6K
+−2.2
+52.5
+DSLR-Zerank
+90.1
+97.5
+11.40
+22.4K
+2,110
+196.9K
++17.0
+49.9
+LongLLMLingua
+94.7
+45.4
+7.94
+44.8K
+1,872
+251.8K
++49.6
+30.0
+Below 90% completion; reported on their own completed subsets, so accuracies are optimistically biased.
+LLMLingua-2
+37.8
+46.4
+4.68
+73.3K
+1,336
+364.5K
++116.6
+61.1
+XProvence
+78.6
+95.5
+11.92
+41.5K
+2,345
+781.6K
++364.4
+29.4
+Table 26: Per-query token consumption on BrowseComp-Plus. Rows above the final block are averaged over
+the 670 queries completed by every configuration reaching ≥90% completion, with ∆Total relative to rerank-only.
+Completion is the fraction of the 830 queries that did not fail due to context overflow. Compression ratio is measured
+against the original retrieved context before the 512-token cap. The rerank-only baseline caps documents at 512
+tokens while compressors are uncapped; therefore, token savings are conservative, and the Token Reduction column
+should be interpreted with this cap difference in mind.
+pression, we use a fixed compression ratio of 16 by
+compressing each chunk of 128 tokens to 8 memory
+tokens. All models are implemented and trained
+with HuggingFace Transformers (Wolf et al., 2020).
+A full training takes around 18 hours on two nodes
+of 8×NVIDIA H100.
+I.4
+Training Ablation
+Model
+Evidence
+Recall
+Comp.
+%
+NDCG@5
+Judge
+Score
+XProvence
+40.88
+58.90
+66.22
+0.48
+Comp-H (−PDF)
+53.03
+82.90
+78.11
+0.54
+Comp-H (−model)
+58.44
+76.44
+73.10
+0.58
+Comp-H (final)
+68.87
+73.35
+78.41
+0.63
+Table 27: Hard compression model training ablation.
+All models evaluated with threshold 0.2.
+In Table 27, we analyze the effect of the train-
+ing choices we made for our hard compression
+model. We compare against XProvence (Mohamed
+et al., 2026) as the reference multilingual hard com-
+pression and reranking model. XProvence uses
+bge-reranker-v2-m3 (Chen et al., 2024) as its
+base model and trains primarily on multilingual
+MS MARCO (Bajaj et al., 2016) data. In the first
+ablation Comp-H (−PDF), we remove all data
+from our new PDF document pool and keep only
+the web and Wikipedia training sets, but with our
+own teacher labels and the BidirLM base model. In
+the second ablation Comp-H (−model), we keep
+both the Web+Wikipedia and PDF training pools,
+but switch back to the same bge-reranker-v2-m3
+base model XProvence uses. All models are evalu-
+ated with threshold 0.2.
+We can see that both the choice of base model
+(0.54) and the addition of the PDF training pool
+(0.58) independently show significant lift over the
+baseline reference (0.48) as measured by the judge
+score. But only the combination of both results
+in the final performance (0.63). Notably, the ab-
+
+
+lation with PDF training data removed learns the
+highest compression ratio at the same score thresh-
+old. This could be attributable to the fact that
+Web+Wikipedia training queries typically can be
+answered with shorter spans than those in the PDF
+training pool.
+J
+Efficiency: Latency, Memory, and
+Generator Compute
+Setup.
+Unlike our full experiments, which share
+one generator endpoint, each system here gets a
+dedicated two-GPU node (NVIDIA B200) so that
+queueing from other jobs does not enter the la-
+tency measurements: GPU 0 serves a local gpt-oss-
+120b (max_model_len=131072, reasoning effort
+medium), GPU 1 hosts retrieval and compression.
+For the efficiency evaluation, we use the first 30 top-
+level queries from each System Test benchmark.
+Model loading, warmup, and LLM-as-a-judge scor-
+ing are excluded. Each system contributes a single
+end-to-end run under the vLLM Responses API
+defaults (temperature=1.0, top-p=1.0, top-k=0,
+no request-level seed), so controlled comparisons
+rely on replay. For replay we freeze, per bench-
+mark, those 30 queries together with their exact
+top-50 retrieved documents, and every system re-
+runs this identical input outside the agent loop: one
+warmup call per query, then three timed repeats
+synchronized with torch.cuda.synchronize().
+Compressor models are called with an identical
+chunk batch size of 32 across methods for compa-
+rability.
+Metrics.
+Agent run (s/query): per-query medi-
+ans of end-to-end wall-clock (E2E), summed gen-
+erator latency (LLM), and summed time inside
+search-tool calls (Tool).
+Directly measured re-
+trieval latency is small and stable across systems
+(0.08–0.3 s/query), so most excess Tool time re-
+flects reranking and compression. Replay (s/call):
+P50 and P95 over the 30 per-query medians, i.e.
+the cost of processing one 50-document candidate
+set at batch size 32. Memory (GiB): peak CUDA
+memory allocated during replay, in a process that
+loads only the compressor, with peak statistics
+reset after one warmup call. It covers weights
+plus peak working memory.
+Prefill (TFLOP-
+s/query):
+2 × (active parameters per token) ×
+(uncached input tokens), from the API-reported to-
+ken accounting. Since the uncached count depends
+on the serving stack’s caching policy, prefill is com-
+parable across systems rather than absolute.
+Summary.
+Table 29 shows that compression-
+only can remove most of the generator’s un-
+cached prefill while simultaneously reducing end-
+to-end latency on both OfficeQA and BrowseComp-
+Plus.
+Latency and prefill do not rank systems
+identically—the fastest compressor per call is not
+the one that removes the most generator compute—
+so we report both. Peak compressor memory sep-
+arates systems further, growing with document
+length for the sentence-level models. As expected,
+reranking generally induces additional latency to
+the tool calls and thus the full pipeline. Addi-
+tionally enabling compression partially offsets the
+reranking-induced latency increases, resulting in
+end-to-end latencies close to the baseline for some
+of the methods. Importantly, compression models
+here are not individually optimized, so these values
+do not indicate best possible latencies for every
+method.
+
+
+Dataset
+Queries Language
+Domain
+Source
+Web+Wikipedia pool
+Natural Questions
+10,168 English
+Open-domain questions; Wikipedia
+Kwiatkowski et al. (2019)
+MS MARCO
+216,963 English
+Web search
+Bajaj et al. (2016)
+GooAQ
+109,104 English
+Google-search open QA
+Khashabi et al. (2021)
+DuReader
+46,330 Chinese
+Baidu-search reading comprehension
+He et al. (2018)
+JaQuAD
+13,874 Japanese
+Wikipedia reading comprehension
+So et al. (2022)
+JSQuAD
+25,772 Japanese
+Wikipedia reading comprehension
+Kurihara et al. (2022)
+MIRACL
+26,320 18 languages Wikipedia retrieval
+Zhang et al. (2023)
+mMARCO (multilingual)
+402,128 13 languages Machine-translated web search
+Bonifacio et al. (2021)
+PDF pool
+ColPali PDFs
+43,221 English
+PDFs with synthetic LLM queries
+Faysse et al. (2025)
+TAT-DQA
+12,392 English
+Financial reports
+Zhu et al. (2022)
+VisRAG–Manuallib
+113,668 English
+Product manuals; synthetic LLM queries
+Yu et al. (2024a)
+VisRAG–NeurIPS
+27,932 English
+NeurIPS papers; synthetic LLM queries
+Yu et al. (2024a)
+VisRAG–Textbooks
+52,416 English
+College textbooks; synthetic LLM queries
+Yu et al. (2024a)
+VDR (de)
+51,663 German
+Visual document retrieval
+LlamaIndex (2024)
+VDR (en)
+46,093 English
+Visual document retrieval
+LlamaIndex (2024)
+VDR (es)
+49,902 Spanish
+Visual document retrieval
+LlamaIndex (2024)
+VDR (fr)
+49,481 French
+Visual document retrieval
+LlamaIndex (2024)
+Total
+1,297,427 —
+—
+—
+Table 28: Training data overview for our hard and soft compression models. Query counts are after filtering is
+applied.
+
+
+System
+Mode
+τ
+Agent run (s/query)
+Replay (s/call)
+Mem
+Prefill
+E2E
+LLM
+Tool
+P50
+P95
+(GiB)
+(TFLOPs/q)
+OfficeQA
+Baseline
+–
+–
+4.05
+3.66
+0.12
+–
+–
+–
+154.980
+Comp-H
+C
+0.1
+3.27
+2.88
+0.37
+0.15
+0.29
+2.23
+36.224
+SemanticHL
+C
+0.1
+2.77
+2.57
+0.24
+0.12
+0.17
+3.69
+74.103
+LLMLingua-2
+C
+0.5
+3.40
+3.16
+0.29
+0.15
+0.27
+2.63
+76.816
+Comp-H
+R
+0.1
+7.32
+5.08
+1.89
+1.41
+2.26
+2.85
+153.033
+Comp-H
+RC
+0.1
+5.29
+2.61
+2.47
+1.59
+2.50
+2.85
+45.035
+DSLR-Zerank
+RC
+0.4
+11.46
+3.67
+8.02
+7.90
+11.20
+74.89
+127.709
+OpenProvence
+RC
+0.1
+3.13
+2.20
+0.90
+0.57
+0.89
+4.88
+48.053
+Provence
+RC
+0.1
+3.44
+2.03
+1.19
+0.98
+1.80
+5.96
+40.041
+XProvence
+RC
+0.1
+6.95
+3.30
+3.46
+2.84
+6.44
+29.11
+126.220
+LongLLMLingua
+RC
+0.55
+12.93
+2.00
+11.08
+8.63
+12.83
+67.25
+96.791
+BrowseComp-Plus
+Baseline†
+–
+–
+4.40
+4.08
+0.20
+–
+–
+–
+326.425
+Comp-H
+C
+0.1
+2.97
+1.94
+0.82
+0.18
+1.38
+3.02
+9.127
+SemanticHL
+C
+0.1
+2.43
+2.07
+0.39
+0.14
+0.70
+5.79
+24.085
+LLMLingua-2†
+C
+0.5
+3.41
+2.98
+0.66
+0.20
+1.32
+2.81
+158.203
+Comp-H†
+R
+0.1
+13.02
+6.09
+5.75
+2.91
+7.47
+3.02
+448.935
+Comp-H
+RC
+0.1
+5.78
+1.95
+3.73
+2.92
+7.63
+3.02
+20.264
+DSLR-Zerank†
+RC
+0.4
+22.77
+2.41
+18.67
+32.16
+85.01
+42.76
+132.225
+OpenProvence
+RC
+0.1
+4.87
+2.26
+2.16
+1.36
+3.30
+4.89
+18.063
+Provence
+RC
+0.1
+4.61
+1.96
+2.41
+2.82
+6.88
+5.96
+19.541
+XProvence†
+RC
+0.1
+21.13
+5.58
+15.81
+12.13
+21.83
+29.12
+413.888
+LongLLMLingua
+RC
+0.55
+10.95
+2.53
+7.61
+6.37
+8.60
+67.24
+59.042
+Table 29: Efficiency on the first 30 top-level queries from each System Test benchmark, using one agent run per
+system. Modes are R=Reranking, C=Compression, RC=Reranking+Compression. Agent-run columns are per-query
+medians, and prefill is a per-query arithmetic mean; replay columns and peak memory come from controlled replay
+on an identical frozen top-50 workload. † marks systems that did not complete all 30 BrowseComp-Plus queries
+because the 131K context window was exceeded: Baseline (28/30 completed), Comp-H R (25/30), DSLR-Zerank
+RC (29/30), LLMLingua-2 (29/30), and XProvence (28/30). Their agent-run and prefill values are computed
+only over completed queries. For compressor rows marked with †, controlled replay still completed all 30 frozen
+workloads with three repeats each, so replay latency and peak memory are unaffected by the agent-side overflow.

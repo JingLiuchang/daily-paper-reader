@@ -48,17 +48,17 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-11-30</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-01</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">共 5 篇</strong>
+    <strong class="dpr-home-dashboard-count">共 23 篇</strong>
   </div>
   <dl class="dpr-home-dashboard-stats">
     <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>1 次</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>0</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>5</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>9</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>14</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-11-30 01:01:56 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-01 09:07:23 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,9 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日速读 5 篇 AI 论文，重点关注 LLM Agent 在交通场景中的安全性评测（7.0 分）。其中，最值得关注的是用依赖轨迹的评判误差和随时有效的审计，来发现 Agent 评测中的系统性风险；另一方向是借助真实到仿真环境，推动机器人智能体的规模化训练。普通读者可先看 LLM Agent 安全性评测那篇，再关注机器人仿真数据集的进展。</p>
+<p>今日共扫描 23 篇论文（精读 9 篇、速读 14 篇），重点放在 LLM 记忆存储与向量检索这两个方向。</p>
+<p>最值得看的是两项评分 9.0 的工作：RedMem-Store 在生产规模下对 LLM 用户记忆存储引擎做了刻画与优化，SURF 提出子串过滤的近似最近邻搜索；速读中“关系-向量数据库”和记忆增强智能体在移动环境中的评估也值得跟进。</p>
+<p>普通读者可先读这两篇 9.0 论文的摘要与实验部分，再结合 MemTab 的分块索引思路，判断其能否用于自己场景中的检索流程。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -78,12 +80,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">精读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">0 篇</strong>
+    <strong class="dpr-home-dashboard-count">9 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p class="dpr-home-dashboard-empty">今日暂无推荐。</p>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="RedMem-Store: Characterizing and Optimizing Storage Engine for LLM User Memory at Production Scale">RedMem-Store: Characterizing and Optimizing Storage Engine for LLM User Memory at Production Scale</span></li><li><span class="dpr-home-dashboard-paper-title" title="SURF: Substring Filtered Approximate Nearest Neighbor Search">SURF: Substring Filtered Approximate Nearest Neighbor Search</span></li><li><span class="dpr-home-dashboard-paper-title" title="SIRCA: Root Cause Attribution in LLM Agent Trajectories via Static Interventions">SIRCA: Root Cause Attribution in LLM Agent Trajectories via Static Interventions</span></li></ul>
   </div>
-
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>1</strong></span><span class="dpr-home-dashboard-tag">ann-graph <strong>1</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>1</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -91,12 +93,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">速读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">5 篇</strong>
+    <strong class="dpr-home-dashboard-count">14 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Transport-Safe Evaluation of LLM Agents: Trajectory-Dependent Judge Error and Anytime-Valid Auditing">Transport-Safe Evaluation of LLM Agents: Trajectory-Dependent Judge Error and Anytime-Valid Auditing</span></li><li><span class="dpr-home-dashboard-paper-title" title="RoboUniverse-10K: Toward the Scaling Era of Agentic Robotics via Real-to-Sim Environments">RoboUniverse-10K: Toward the Scaling Era of Agentic Robotics via Real-to-Sim Environments</span></li><li><span class="dpr-home-dashboard-paper-title" title="RecurSciBench: Benchmarking Recursive Self-Improvement in Data-Driven Scientific Research">RecurSciBench: Benchmarking Recursive Self-Improvement in Data-Driven Scientific Research</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Toward Relational-Vector Databases with Schema-Structured Embeddings">Toward Relational-Vector Databases with Schema-Structured Embeddings</span></li><li><span class="dpr-home-dashboard-paper-title" title="Recall or Recheck? Evaluating Memory-Augmented Agents in Evolving Mobile Environments">Recall or Recheck? Evaluating Memory-Augmented Agents in Evolving Mobile Environments</span></li><li><span class="dpr-home-dashboard-paper-title" title="MemTab: An Efficient Memory Chunking and Indexing Method Based on Position-Space Combinatorial Optimization">MemTab: An Efficient Memory Chunking and Indexing Method Based on Position-Space Combinatorial Optimization</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-bench <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent <strong>1</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent <strong>6</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>3</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>2</strong></span></div>
 </section>
 </div>
 

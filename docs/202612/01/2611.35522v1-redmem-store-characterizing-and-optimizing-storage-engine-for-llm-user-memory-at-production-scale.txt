@@ -1,0 +1,1776 @@
+RedMem-Store: Characterizing and Optimizing Storage Engine
+for LLM User Memory at Production Scale
+Bing Tian∗
+Huazhong University of Science and
+Technology
+Wuhan, China
+tbing@hust.edu.cn
+Xiao Chen
+Xiaohongshu Inc.
+Shanghai, China
+chenxiao4@xiaohongshu.com
+Haikun Liu✉
+Huazhong University of Science and
+Technology
+Wuhan, China
+hkliu@hust.edu.cn
+Rui Ma
+Xiaohongshu Inc.
+Shanghai, China
+marui4@xiaohongshu.com
+Yiping Sun
+Xiaohongshu Inc.
+Shanghai, China
+sunyiping@xiaohongshu.com
+Jinwei Zhang
+Xiaohongshu Inc.
+Shanghai, China
+zhangjinwei1@xiaohongshu.com
+Xiangrui Yang
+The University of Hong Kong
+Hong Kong, China
+yxr620@gmail.com
+Zhuohui Duan
+Huazhong University of Science and
+Technology
+Wuhan, China
+zhduan@hust.edu.cn
+Lipeng Liang
+Xiaohongshu Inc.
+Shanghai, China
+gaosaroma@gmail.com
+Fengjun Zhang
+Xiaohongshu Inc.
+Shanghai, China
+yuancin@163.com
+Yue Chen
+Xiaohongshu Inc.
+Shanghai, China
+chenyue14@xiaohongshu.com
+Xiaocheng Zhong
+Xiaohongshu Inc.
+Shanghai, China
+zhongxiaocheng@xiaohongshu.com
+Zhiyong Wang
+Xiaohongshu Inc.
+Beijing, China
+sunzhenghuai@xiaohongshu.com
+Xiaofei Liao
+Huazhong University of Science and
+Technology
+Wuhan, China
+xfliao@hust.edu.cn
+Abstract
+Memory systems enable LLM applications to personalize question
+answering, recommendation, and semantic search using informa-
+tion retained from previous interactions. At RedNote (a.k.a. Xiao-
+hongshu), a global social networking platform serving 400 million
+users, the workload is heavily skewed: the vast majority of users
+hold only a few memories and often remain idle. Existing memory
+frameworks store memories in general-purpose vector databases,
+posing a fundamental scalability dilemma: isolating each user in-
+curs prohibitively high storage overhead, whereas pooling all users
+into a shared index significantly increases query I/Os to the global
+corpus rather than the target user’s data.
+We present RedMem-Store, a storage engine for production-scale
+user memory that resolves this dilemma through a virtual collection
+abstraction, providing logical per-user isolation over physically
+shared storage. This design eliminates per-user fixed storage over-
+head while keeping memory usage proportional to active users and
+confining each request’s I/O to individual user data. Specifically,
+RedMem-Store incorporates three novel designs: 1) an access-aware
+∗Work done during internships at Xiaohongshu, Inc.
+Conference ’XX,
+2027.
+virtual collection layout to locate active users in memory and read
+only required disk blocks, 2) user-batched in-place updates to co-
+alesce small writes and amortize update I/Os, and 3) in-collection
+hybrid retrieval to filter vectors and search keywords over shared
+ordinals, deferring the read of texts in users’ memory to mitigate
+unnecessary I/Os. Across production-scale workloads, RedMem-
+Store preserves P99 query latency at about 1 ms regardless of the
+number of users. Compared with Qdrant and Milvus, RedMem-
+Store reduces P50 query latency by up to 25.8× and 14.8×, and
+increases write throughput by up to 11.7× and 6.8×, respectively.
+RedMem-Store has been deployed and served 400 million users
+stably for several months, significantly reducing the hardware cost
+of RedNote’s production memory service by over 90%.
+Keywords
+LLM, agent memory, storage engine, ANNS
+ACM Reference Format:
+Bing Tian, Xiao Chen, Haikun Liu, Rui Ma, Yiping Sun, Jinwei Zhang,
+Xiangrui Yang, Zhuohui Duan, Lipeng Liang, Fengjun Zhang, Yue Chen,
+Xiaocheng Zhong, Zhiyong Wang, and Xiaofei Liao. 2027. RedMem-Store:
+Characterizing and Optimizing Storage Engine for LLM User Memory at
+Production Scale. In Proceedings of the International Conference on Conference
+(Conference ’XX). ACM, New York, NY, USA, 13 pages.
+arXiv:2611.35522v1  [cs.DB]  26 Nov 2026
+
+
+Conference ’XX, 2027,
+Tian et al.
+1
+Introduction
+Large language model (LLM) applications increasingly rely on mem-
+ory systems to retain user-specific context across sessions and
+personalize responses [6, 15, 20, 33]. At RedNote, a global social
+networking platform serving 400 million users, the user memory
+system serves as a foundational building block for LLM-driven ques-
+tion answering, recommendation, and semantic search. As shown
+in Figure 1, each personalized request first retrieves the user’s most
+relevant memories and then injects them into the model prompt.
+Because this retrieval sits on the critical serving path, the under-
+lying storage engine has become the primary determinant of both
+tail latency and infrastructure cost.
+Recent memory frameworks such as Mem0 [6] and MemOS [15]
+focus on what to remember, i.e., extracting, organizing, and updat-
+ing memories from interactions. For where to store them, however,
+they rely on general-purpose vector databases such as Qdrant [23]
+and Milvus [28]. In practice, deploying these databases for multi-
+user memory forces a choice between two organizations: an isolated
+layout that allocates one dedicated collection per user, or a shared
+layout that pools all user memories into a single collection and
+scopes queries via a user-ID filter.
+Our production-scale experience demonstrates that neither orga-
+nization is cost-efficient at RedNote’s scale (§3). Under the isolated
+layout, the storage overhead scales with the total user count rather
+than the actual memory volume. For users holding at most ten
+memories, the physical footprint inflates to 8,327× the logical data
+size, and collection creation fails at roughly 10,000 users on a single
+node due to file-descriptor exhaustion (Figure 4). Conversely, the
+shared layout eliminates this per-user fixed cost, but bounds the
+query cost to the global corpus. When we expand a shared collection
+from 100,000 to 400 million users while keeping the queried users
+and their memories fixed, the average read I/O per query signifi-
+cantly increases 25.4×, from 566 KiB to 14.0 MiB. Under replayed
+production traffic, the P99 latency spikes around 500 queries per
+second (QPS) and reaches 102 ms at 800 QPS.
+These bottlenecks stem from a structural mismatch: general-
+purpose vector databases are engineered for corpus-oriented retrieval-
+augmented generation (RAG), whereas production user memory
+should be designed for ultra-scale multi-tenancy scenarios [3] with
+hundreds of millions of small, mostly-idle tenants (§3.1). Unlike
+RAG which ingests a few large corpora in bulk and searches across
+them, the user memory system often partitions data into hundreds
+of millions of tiny per-user datasets, absorbs a continuous stream
+of small user-scoped writes, and serves queries strictly within a
+single user’s footprint. Because vector databases manage storage,
+segments, and indexes at the collection level, mapping each user
+to a collection replicates corpus-scale machinery per user, while
+mapping each user to a filter forces every query to suffer from
+corpus-wide metadata and segment fragmentation. Even recent
+multi-tenancy optimizations, such as co-locating tenant records
+inside segments or hashing tenants into shared partitions [18, 22],
+still retain global segments and partitions as the fundamental units
+of storage and search.
+Drawing on our production characterization, we argue that a
+storage engine for user memory must decouple its costs from both
+Figure 1: Memory systems personalize question answering,
+recommendation, and search for RedNote’s users.
+the total user population and the global corpus size: the disk foot-
+print should scale with stored memories, the DRAM usage should be
+proportional to active users, and per-request I/O should be strictly
+confined to the queried user’s data.
+We present RedMem-Store, a storage engine designed around
+these principles through a virtual collection abstraction: each user
+views a logically private collection with its own identifier space,
+keyword statistics, and access paths, while all collections are physi-
+cally packed into shared pages and tracked via a compact resident
+directory and on-demand block maps. We propose three mecha-
+nisms to make this architecture practical at scale. 1) An access-aware
+virtual collection layout (§4.2) locates individual users via a single in-
+memory lookup, caches block maps only for active users, separates
+quantized codes, postings, metadata, and text by access paths, and
+packs small collections into shared pages. 2) To handle continuous
+small writes, user-batched in-place updates (§4.3) coalesce writes
+per user, apply each user’s batch atomically in place, and delegate
+durability to the upstream Kafka log rather than maintaining a local
+write-ahead log. 3) On the read path, in-collection hybrid retrieval
+(§4.4) evaluates metadata filters, vector similarity, and keyword rel-
+evance strictly within the target user’s collection, merges candidate
+results via shared ordinals, and materializes full text payloads only
+for the final top-𝑘records.
+RedMem-Store has been successfully deployed as RedNote’s pro-
+duction memory service for several months. We evaluate RedMem-
+Store on production memories with 400 thousand to 400 million
+users and compare to Qdrant and Milvus, each configured with its
+recommended multi-tenancy settings (§5). As the number of users
+grows by 1,000×, RedMem-Store keeps its P50 query latency within
+0.49–0.73 ms and its P99 latency within 0.91–1.12 ms. Compared
+with Qdrant and Milvus, it reduces P50 query latency by 5.1–25.8×
+and 8.0–14.8×, reduces P99 latency by 7.0–23.8× and 11–590×, and
+increases write throughput by 3.2–11.7× and 2.2–6.8×, respectively.
+Moreover, RedMem-Store significantly reduces the hardware cost
+of RedNote’s production memory service by over 90%, saving total
+12,000 CPU cores and 92 TB DRAM.
+In summary, this paper makes the following contributions:
+• Workload characterization and bottleneck analysis. We
+characterize the workload of RedNote’s 400-million user mem-
+ories and empirically identify the root causes behind why both
+isolated and shared vector-databases layouts fail to scale (§3).
+• Virtual-collection storage engine. We design and implement
+RedMem-Store, which achieves per-user cost proportionality
+
+
+RedMem-Store : Characterizing and Optimizing Storage Engine for LLM User Memory at Production Scale
+Conference ’XX, 2027,
+through an access-aware virtual collection layout, user-batched
+in-place updates, and in-collection hybrid retrieval (§4).
+• Evaluation and production lessons. We demonstrate the su-
+periority of RedMem-Store over state-of-the-art vector database—
+Qdrant and Milvus using production workloads and standard
+memory benchmarks, and distill operational lessons learned
+from deploying it at RedNote (§5–§6).
+2
+Background
+2.1
+Memory Systems for LLM Applications
+A memory system retains what an LLM application learns about
+each user and supplies relevant context at serving time [20, 33]. At
+the storage layer, a memory is a short record owned by a single
+user, consisting of raw text, an embedding vector, and metadata
+such as type (e.g., preference, fact, or event) and timestamps. The
+storage engine supports two user-scoped operations. Writes insert,
+update, or delete memories for a given user. Retrievals, denoted
+Retrieve(𝑢,𝑞, 𝐹,𝑘), take a user 𝑢, query 𝑞, and metadata filter 𝐹,
+returning the top-𝑘memories of 𝑢ranked by vector similarity
+to 𝑞and, optionally, keyword relevance such as BM25 [24]. The
+application then packs these records into the LLM prompt alongside
+the user request.
+State-of-the-art memory frameworks such as Mem0 [6] and
+MemOS [15] diverge mainly in memory management: Mem0 prompts
+an LLM to extract and reconcile candidate memories against ex-
+isting ones, while MemOS exposes memory as schedulable, ver-
+sioned MemCubes modeled on OS resources. Beneath this manage-
+ment layer, both frameworks share the same storage architecture—
+offloading persistence and retrieval to an off-the-shelf vector data-
+base, optionally paired with a graph store for entity relations. Red-
+Note’s memory service follows this same design.
+2.2
+Vector Databases
+Because memory retrieval hinges on approximate nearest-neighbor
+(ANN) search over embeddings, vector databases serve as the de-
+fault storage backend. Consider Qdrant [23], a backend supported
+by both Mem0 and MemOS. Qdrant organizes data into collec-
+tions, each partitioned into segments that maintain independent
+vector stores, payload (metadata) stores, and indexes such as HNSW
+graphs [17]. Incoming writes land in small mutable segments, which
+a background optimizer periodically merges and indexes. At scale,
+a single collection accumulates hundreds of segments. Every search
+executes across all segments in the collection and merges the per-
+segment candidates into the final top-𝑘. Milvus [28] adopts a simi-
+lar segment-oriented pipeline within a disaggregated architecture:
+writes enter growing segments that are sealed and indexed once
+full, and queries fan out across all segments before merging results.
+To restrict retrieval to a single user, vector databases rely on
+filtered search over payload fields. Given a payload index on the
+user ID, Qdrant’s query planner estimates the filter’s cardinality
+within each segment: if few points match, it scores them exactly;
+otherwise, it traverses the segment’s HNSW graph while applying
+the filter on the fly. Critically, both planning and execution operate
+at segment granularity.
+(a) Isolated  one collection per user
+user u
+user 1
+user u
+user C
+(b) Shared  one collection, user filter
+user u
+⋯
+per-collection files, index, WAL
+memories of user u
+other users' memories
+Figure 2: Two organizations for storing user memories in
+vector databases.
+2.3
+Storing Memories at Production Scale
+Serving many users from one database is a classic multi-tenancy
+problem, spanning from dedicated instances or schemas per ten-
+ant to shared tables [3]. Existing memory frameworks sit at the
+two extremes of this spectrum, as shown in Figure 2. The isolated
+organization assigns a separate collection to each user. Queries
+route directly to that user’s collection without a user-ID filter, but
+every user carries the full machinery of a collection—segments,
+indexes, a write-ahead log, and metadata configuration. Conversely,
+the shared organization pools all users into a single collection and
+isolates queries via a user-ID filter. While physical structures are
+amortized, any single user’s memories end up interleaved with
+other users’ records across the collection’s segments.
+Recent vector-database releases introduce multitenancy opti-
+mizations for the shared layout. Qdrant supports designating the
+user-ID field as a tenant index, prompting its optimizer to co-locate
+each tenant’s points within a segment, build per-tenant HNSW
+graphs, and offload heavy tenants to dedicated shards [22]. Mil-
+vus hashes a partition key into a fixed set of physical partitions
+shared across tenants [18]. These mechanisms speed up locating a
+user’s points inside a given segment or partition, yet a user’s data
+still scatter across segments or partitions whose count and size are
+governed by the entire collection.
+Both organizations work well at moderate user counts, but Red-
+Note’s production service must manage memories for 400 million
+users. Throughout this paper, we denote the total number of users
+by 𝐶, the total number of memories by 𝑁, and the number of mem-
+ories owned by user 𝑢by 𝑚𝑢. Section 3 quantifies how storage and
+retrieval costs scale with 𝐶and collection size under both organiza-
+tions.
+3
+Production Workload and Design Goals
+3.1
+Production Memory Workload
+To understand the storage demands of production-scale user mem-
+ory, we characterize RedNote’s 400-million-user memory service
+using two complementary datasets: a full snapshot of historical
+memories across all users, and a seven-day trace of production re-
+quests. The snapshot captures how memories distribute across the
+user base, while the trace reveals activity patterns, write sizes, and
+temporal locality. Figure 3 highlights four properties that directly
+constrain the storage engine.
+
+
+Conference ’XX, 2027,
+Tian et al.
+0
+1
+10
+100
+1K
+10K
+Memories per user
+0
+25
+50
+75
+100
+CDF (%)
+P90 ≈ 34
+(a) Memories per user
+Users
+Memories
+1 min
+1 hour
+1 day
+Activity window
+0.01
+0.1
+1
+10
+100
+Active users (% of all)
+0.02%
+1%
+20%
+(b) Active users
+Average
+Peak
+1K
+2K
+4K
+8K
+Bytes per write
+0
+25
+50
+75
+100
+CDF (%)
+P50 = 1222 B
+P90 = 1488 B
+Read : Write = 2.28 : 1
+(c) Write size
+0.1 s
+0.5 s
+1 s
+5 s
+Batching window
+0
+25
+50
+75
+100
+Writes (%)
+45%
+69%
+73%
+76%
+(d) Write locality
+Figure 3: Production workload characteristics. (a) Distributions of users and memories by per-user memory count. (b) Active-
+user ratios over different time windows. (c) Write-size distribution. (d) Writes that can be coalesced by user within different
+time windows.
+Heavy skew across user sizes. Although the 90th-percentile user
+holds only 34 memories, the user and memory cumulative distri-
+bution functions (CDFs) in Figure 3a diverge sharply: the top 7.5%
+of users account for 41.5% of all stored memories, with a handful
+of users holding more than 1,000 records. A storage engine cannot
+optimize for only one end of this distribution: per-user storage must
+incur minimal fixed overhead for the vast majority of small users
+while still supporting efficient retrieval for users with thousands of
+memories.
+Sparse user activity. Only 0.02%, 1%, and 20% of users are active
+within one-minute, one-hour, and one-day windows, respectively
+(Figure 3b). Because the active working set is orders of magnitude
+smaller than the total population, keeping per-user state pinned in
+memory for idle users wastes DRAM at scale.
+Read-dominated traffic with small writes. Production traffic av-
+erages 2.28 reads per write, and writes are small—1,222 B at the
+median and 1,488 B at the 90th percentile (Figure 3c). While re-
+trieval latency governs user-perceived performance, the aggregate
+write stream is high enough that paying a synchronous log flush
+and index update for every kilobyte-sized write is unsustainable.
+Short-term write locality. We count a write as coalescible if the
+same user issues another write within a given time window. As
+Figure 3d shows, the coalescible fraction jumps from 45% at 0.1 s
+to 73% at 1 s, then plateaus at 76% by 5 s. A sub-second, per-user
+batching window captures nearly all coalescing opportunities while
+keeping update visibility tight.
+3.2
+Limitations of Existing Organizations
+3.2.1
+Experimental Setup. We evaluate both the isolated and shared
+organizations on Qdrant [23] using datasets sampled from the pro-
+duction distributions above, running on the same hardware as
+our main evaluation (§5). For the shared organization, we apply
+Qdrant’s recommended multi-tenancy configuration [22]: enabling
+is_tenant=true on the user-ID payload index, disabling the global
+HNSW graph (m=0), and building per-tenant graphs via payload_m.
+3.2.2
+Isolated Collections Incur Excessive Per-User Overhead. Fig-
+ure 4a reports storage amplification, defined as the ratio of on-
+disk footprint to logical memory size. For users with at most 10
+≤10
+≤50 ≤100 ≤500 >500
+Memories per user
+1
+10
+100
+1K
+10K
+Storage amplification (×)
+8327
+1005
+370
+168
+12
+73%
+22%
+2.8%
+1.6%
+0.3%
+(a) Storage amplification
+Isolated
+Shared
+1K
+100K
+10M
+Number of users
+100
+10K
+1M
+100M
+10B
+Persistent files
+Creation fails
+7.4B files at 40M
+(extrapolated)
+567K
+(b) Files vs. users
+Isolated
+Shared
+Figure 4: Costs of the isolated and shared organizations in
+Qdrant. (a) Storage amplification across per-user memory-
+count buckets. (b) Persistent-file count as the number of users
+grows.
+memories—who make up 73% of the user base—the isolated organi-
+zation amplifies storage by 8,327×. Amplification remains 1,005×
+for users with up to 50 memories and only drops to 12× beyond
+500 memories. In contrast, the shared organization stays within
+single-digit amplification across all buckets, confirming that the
+isolated overhead stems from fixed per-collection machinery rather
+than the memory records themselves.
+File-system metadata poses an even sharper cliff (Figure 4b). On
+a single node, collection creation fails at roughly 10,000 users due
+to file-descriptor exhaustion. Extrapolating the observed per-user
+file count linearly to 40 million users yields 7.4 billion persistent
+files, versus 567,000 files measured under the shared organization
+at the same scale.
+3.2.3
+Shared Collections Compromise Query Efficiency. To isolate
+the impact of corpus scale, we build five nested shared collections
+ranging from 400 thousand to 400 million users. We sample 1,000 tar-
+get users from a fixed 400,000-user subset following the production
+size distribution and replay production queries for each user, retriev-
+ing the top-20 memories. Although the target users and their mem-
+ories remain identical across all seven collections, average bytes
+read per query climb by 25.4×, from 566 KiB at 400 thousand users
+to 14,364 KiB at 400 million users (Figure 5a). Even with Qdrant’s
+multi-tenancy optimizations enabled, query I/O grows with the
+global collection rather than staying bounded by the queried user.
+
+
+RedMem-Store : Characterizing and Optimizing Storage Engine for LLM User Memory at Production Scale
+Conference ’XX, 2027,
+400K
+4M
+40M 100M 400M
+Users in collection
+0
+5K
+10K
+15K
+Data read per query (KiB)
+566
+14364
+25.4×
+(a) Read cost
+0
+200
+400
+600
+800
+QPS
+0
+100
+200
+300
+P99 latency (ms)
+(b) Latency vs. load
+Cold
+Production
+Hot
+Figure 5: Query costs of the shared organization. (a) Average
+bytes read per query as the shared collection grows. (b) P99
+latency under hot, cold, and production request streams.
+Figure 5b shows the resulting tail latency on the 40-million-
+user collection under three request streams: hot traffic repeatedly
+queries prewarmed users, cold traffic hits an uncached user on
+every request, and production traffic replays the user sequence from
+production logs. At low to moderate load (50–500 QPS), caching
+keeps hot and production P99 latency within 4.7–6.8 ms and 6.7–
+7.8 ms, respectively, whereas cold queries expose the underlying
+I/O amplification, climbing from 16.1 ms at 300 QPS to 135.0 ms at
+400 QPS (19.8× the hot latency). Beyond 500 QPS, however, all three
+streams cross a saturation knee and rise steeply, reaching 98–319 ms
+at 800 QPS. Even when target users are cached, per-query fan-out
+across the shared collection’s segments degrades tail latency once
+concurrency increases.
+Taken together, isolation preserves user-local I/O at an unten-
+able per-user resource cost, whereas sharing amortizes storage
+structures but leaks global corpus scale into every query.
+3.3
+Design Goals
+These measurements motivate three design goals for a production
+user-memory storage engine:
+• G1: Disk footprint follows data. On-disk storage should scale
+with 𝑁plus a fixed per-user overhead of only a few tens of bytes,
+eliminating the per-collection amplification of the isolated layout
+(§3.2.2).
+• G2: Resident memory follows activity. Beyond that minimal
+per-user overhead, host-DRAM consumption should scale with
+the active working set rather than growing with all 𝐶users
+through resident metadata or file handles.
+• G3: Query work follows the queried user. Pages read and
+entries scanned by a query should depend strictly on 𝑚𝑢, the
+query, and 𝑘, remaining independent of 𝐶, 𝑁, and other users’
+data (§3.2.3).
+Two properties of our production workload (§3.1) further shape
+the design: per-user structures must stay compact for small users
+while still supporting heavy users with thousands of memories, and
+short-term write locality makes the user, rather than the individual
+record, the natural unit of update. RedMem-Store meets these goals
+through the virtual collection abstraction, decoupling logical per-
+user isolation from physically shared storage (§4).
+Memory pipeline
+      Kafka
+      LLM applications
+     Q&A, rec., search
+updates
+hash(user) → shard
+requests
+RedMem-Store shard
+§4.3 Update engine
+user-batched, in-place
+§4.4 Retrieval engine
+in-collection, hybrid
+              §4.2 
+Access-aware layout
+User directory
+fully resident
+Virtual collections
+  logically isolated
+A
+u
+B
+C
+…
+Buffer pool
+on-demand caching
+Shared data files
+Figure 6: Architecture of RedMem-Store.
+4
+RedMem-Store Design
+In this section, we present RedMem-Store, a storage engine designed
+for production-scale LLM user memory that satisfies the design
+goals in §3.3.
+4.1
+Overview
+Virtual collections. RedMem-Store gives each user a virtual collec-
+tion. Logically, a virtual collection behaves like a private collection:
+it owns a dense space of memory identifiers (ordinals), isolated
+keyword statistics, and independent access paths. Physically, it al-
+locates no per-user files or segments and maintains no corpus-wide
+index. Instead, RedMem-Store separates collection naming, per-user
+structure, and physical placement across three levels: a compact
+resident user directory (32 B per user) locates every collection, an
+on-disk block map describes each collection’s internal layout, and a
+unified block space packs all users’ blocks into shared pages.
+The abstraction mirrors virtual memory. Ordinals act as virtual
+addresses, each user’s block map serves as a page table translating
+ordinals to block locations, and shared pages form the physical
+frames. This mapping directly addresses our design goals (§3.3).
+Sub-page block allocation ties disk footprint to stored data (G1).
+On-demand paging of block maps ensures that, beyond a 32-byte
+directory entry per user, resident DRAM scales with active users
+(G2). Reading only through the target user’s block map keeps query
+work proportional to that user’s data (G3).
+Architecture. Figure 6 shows the three core components of a
+shard. The access-aware layout (§4.2) organizes virtual collections
+across a small, fixed set of shared data files through the user direc-
+tory, block maps, and a buffer pool. The update engine (§4.3) con-
+sumes writes published by RedNote’s memory pipeline to Kafka [14],
+coalesces them by user, and applies each user group in place. The
+retrieval engine (§4.4) executes hybrid search within the queried
+user’s collection. Periodically, an offline pipeline builds and pub-
+lishes an immutable base for each shard. A node loads the new base
+and replays the Kafka stream from the base build timestamp to
+catch up.
+
+
+Conference ’XX, 2027,
+Tian et al.
+(a) Locate user u
+Memory
+Disk
+User directory 32 B/user, resident
+…
+h(A)
+h(u)
+…
+1 binary search
+hash
+map ref
+min exp.
+Block-map cache
+active users
+map u
+map u
+code u
+postings u
+payload u
+Shared data files one page, many users
+2
+read map
+3
+locate blocks
+(b) Separate by access pattern
+ordinal o
+0
+1
+2
+3
+4
+…
+Codes
+fixed
+Slots
+z0
+z1
+z2
+z3
+z4
+…
+…
+scan
+Metadata
+variable
+M3
+filter
+Text
+variable
+T3
+top-k
+only
+Postings
+of w
+(0,tf)
+(3,tf)
+(4,tf)
+(6,tf)
+scan
+(c) Elastic block grow
+Ordinals
+Blocks
+Block 0
+0–127
+Full
+Block 1
+128–255
+Full
+Block 2
+256–383
+o = 261 → block 2, position 5
+Growth of Block 2
+1
+2
+4
+8
+…
+b
+never moves
+never moves
+growing
+Figure 7: Access-aware virtual collection layout: (a) locating a collection through the resident user directory and the user’s
+block map, (b) storing a user’s memories in ordinal-aligned blocks separated by access type, and (c) growing code blocks and
+packing them into shared pages.
+4.2
+Access-Aware Virtual Collection Layout
+A virtual collection pairs an on-disk block map with data blocks
+partitioned by access type (Figure 7): quantized vector codes are
+packed into contiguous code blocks, each term’s postings form a
+compact array, and metadata and raw text reside in per-memory
+blocks. All blocks are allocated from a unified block space within
+the shard. We next describe how a request locates a collection, how
+a collection stores and grows its memories, and how collections
+share pages.
+Locating a user at constant per-user resident cost. Keeping per-
+user state pinned in DRAM wastes memory at scale, since only 0.02%
+of users are active in a typical minute window (Figure 3b). RedMem-
+Store splits a user’s state into two parts (Figure 7a). The resident
+user directory maintains an array of 32-byte entries sorted by user
+hash, each recording only the location of the user’s block map
+and the earliest expiration timestamp among that user’s memories.
+Everything else needed to locate a user’s blocks remains in the
+on-disk block map until accessed. A request runs a binary search in
+the directory, fetches the block map on a cache miss, and follows
+its pointers to the required blocks. Across 400 million users, the
+resident directory occupies 32𝐶bytes (about 11.9 GiB cluster-wide),
+while locating any user takes one in-memory search and at most
+one block-map read, with I/O independent of 𝐶and 𝑁.
+Decoded block maps are cached in memory under CLOCK re-
+placement. On eviction, clean maps are dropped, whereas dirty
+maps spill to a temporary auxiliary file to reclaim DRAM and are
+discarded upon crash recovery. Once evicted, an idle user consumes
+only its 32-byte directory entry. As in the working-set model of
+virtual memory [9], resident memory beyond the directory scales
+with recent activity rather than the total user population.
+Reading only what each stage needs. Hybrid retrieval executes
+stages with different data footprints: dense search scans vector
+codes, sparse search reads postings for query terms, filtering in-
+spects selected metadata fields, and materialization fetches text for
+the top-𝑘results. Storing memories as whole records would force
+every stage to read unneeded fields. RedMem-Store instead assigns
+each memory a dense ordinal in [0,𝑚𝑢), recycling deleted ordinals,
+and separates fields by access type (Figure 7b). Fixed-size vector
+codes occupy ordinal-ordered code blocks of up to 𝑏entries, plac-
+ing ordinal 𝑜at position 𝑜mod 𝑏of block ⌊𝑜/𝑏⌋so the block map
+tracks only code blocks rather than per-memory pointers. Variable-
+size metadata and text live in per-memory blocks reached via each
+memory’s slot in the block map. Postings are indexed by term, with
+each term’s postings stored as a contiguous array of (ordinal, tf )
+pairs. Applying columnar separation [1, 2] inside a single user’s
+collection lets dense search stream over contiguous codes without
+per-record indirection and sparse search read only query-term ar-
+rays. Metadata is decoded only for ordinals reached by a retrieval
+path, and text only for the final results. Shared ordinals turn cross-
+stage combination into array lookups (§4.4), and per-user scoping
+removes both per-record user IDs and user-ID payload indexes.
+Growing each structure independently. Collections evolve con-
+tinuously across orders of magnitude in size (§3.1). Pre-allocating
+space wastes storage on small users, whereas rewriting a collec-
+tion on every insert copies existing data repeatedly. RedMem-Store
+grows each block type independently (Figure 7c). A code block
+starts with room for one code and doubles upon filling, up to a
+cap of 𝑏codes. Expansion copies only the growing block while full
+blocks remain stationary, bounding amortized copy overhead to
+one code per insert and unused space to at most one partial block
+per user. Updates overwrite existing codes in place. When a term’s
+posting array fills, RedMem-Store reallocates it to a larger block;
+within an existing block, insertions, updates, and deletions execute
+in place via an in-memory position index. Metadata and text blocks
+are immutable: an update writes a new block and frees the old one
+without shifting other memories. Collections exceeding 𝑇memo-
+ries add a Parent–Leaf tier over their codes, placing leaf partitions
+in dedicated code blocks and parent centroids in the block map.
+Ordinals remain invariant across this transition, so posting lists,
+metadata slots, and ordinal-based rank fusion stay unchanged.
+Packing collections onto shared pages. All collections in a shard
+allocate from a unified block space backed by a few data files, using
+size classes and free lists to keep internal fragmentation low even
+for blocks of a few dozen bytes. Storage scales with actual data,
+small collections share pages, and file count stays independent of 𝐶.
+To keep a user’s blocks close together, the offline build ingests input
+
+
+RedMem-Store : Characterizing and Optimizing Storage Engine for LLM User Memory at Production Scale
+Conference ’XX, 2027,
+Write stream
+C:1
+A:1
+B:1
+A:1′
+A:2
+B:1′
+C:2
+A:2′
+1 Drop applied
+none already applied in this window
+2 Keep latest
+C:1
+A:1
+B:1
+A:1′
+A:2
+B:1′
+C:2
+A:2′
+3 Group by user
+A:1′
+A:2′
+B:1′
+C:1
+C:2
+4
+Single writer
+lock user once,
+apply group in place
+searchable once applied
+Dirty pages
+Data files
+2 page writes
+async, sorted by file offset
+5
+8 input writes → 5 logical writes → 3 user groups
+Figure 8: User-batched in-place updates.
+grouped by user and finishes with a compact export that copies the
+live blocks of consecutive users in order while reclaiming space
+freed by growth and deletions. Between builds, in-place updates
+preserve this grouping except for blocks that outgrow their capacity,
+which the next base build regroups. By contrast, a shared vector
+collection scatters a user’s points across segments in insertion order.
+Because many small blocks share a page, the buffer pool caches and
+flushes fixed-size pages rather than individual blocks.
+4.3
+User-Batched In-Place Updates
+Because memory writes are small, continuous, and clustered by
+user within about a second (Figure 3c–d), RedMem-Store makes
+the user the unit of update, coalescing writes by user and applying
+each user group atomically in place (Figure 8).
+Batch formation. The update engine seals a batch once a time,
+message-count, or byte limit is reached (§4.5), while continuing to
+accept incoming writes into the next buffer. Within each batch, it
+discards messages whose Kafka offsets were already applied, retains
+only the latest operation per memory, and groups the remaining
+operations by user. Because each operation replaces or deletes an
+entire memory, keeping only the latest one preserves the final
+state while collapsing redundant update and delete sequences. In
+production, a 500 ms batch window coalesces 69% of incoming
+writes with another write for the same user.
+Pipelined per-user application. Applying a user group can touch
+uncached pages, such as pages holding old and new term postings.
+Loader threads run a few users ahead of the writer, decoding block
+maps and prefetching the pages each group will modify. Prefetching
+is bounded both per user and as a fraction of the buffer pool (§4.5),
+limiting the fraction of the pool that ingestion can displace. A
+single writer then acquires each user’s lock once and applies the
+entire group in place: reusing free ordinals, overwriting fixed-size
+codes in their slots, updating posting lists in 𝑂(1) time via an in-
+memory position index along with user-scoped keyword statistics,
+and freeing empty blocks. For Parent–Leaf collections, the writer
+routes new codes to their nearest leaf and performs local leaf splits
+or merges as leaf sizes drift, following SPFresh [30]. Concurrent
+queries see either all or none of a user group, while queries for
+other users proceed independently. Kafka offsets advance only
+after every group in the batch succeeds; if any group fails, the node
+Request
+u, q,
+W, F, k
+Locate u
++ shared
+lock
+1
+Dense
+scan
+mu ≤ T: SIMD code scan
+mu > T: Parent–Leaf
+Eligible(o): check and share
+filter
+Sparse
+scan
+W’s postings, per-user BM25
+2
+2
+Hd
+Hs
+RRF
+fusion
+3
+Materialize
+top-k, unlock
+top-k only
+4
+Blocks accessed via u’s block map
+codes + postings
+required metadata
+payloads of top-k
+other users & payloads
+skip
+Figure 9: In-collection hybrid retrieval.
+halts consumption, reloads the base, and replays the Kafka stream
+so no update is skipped.
+Write-back and flow control. Modified pages stay dirty in the
+buffer pool and are flushed asynchronously off the update path.
+Periodically, and whenever the dirty-page count exceeds a low wa-
+termark (§4.5), a background task copies dirty pages with their
+version numbers, sorts them by file offset, and writes them in se-
+quential batches. Pages modified during a flush remain dirty for the
+next round. Because each page is written at most once per round
+regardless of how many updates it absorbed, physical write vol-
+ume scales with distinct dirty pages rather than raw writes. When
+the dirty-page count exceeds a high watermark, the writer flushes
+pages directly before applying further groups, throttling ingestion
+before the pool fills.
+Log-delegated durability. Because Kafka already stores every up-
+date durably in order, RedMem-Store keeps no local write-ahead
+log (WAL) and takes no runtime checkpoints. Durable state con-
+sists of the latest base plus the Kafka stream after the base build
+timestamp. Each node modifies a writable copy of the base and
+marks it dirty upon the first write. On clean shutdown, it writes
+back all dirty pages and persists the directory alongside the applied
+offset of every Kafka partition. After a crash, the node reloads the
+clean base and replays the Kafka stream. During replay, the node
+skips already-applied records using per-memory write positions
+and per-partition offsets, while routing all updates for a memory
+through the same partition preserves ordering and avoids deletion
+tombstones. Updates become visible as soon as the writer applies
+them to the buffer pool, while Kafka guarantees persistence, avoid-
+ing the per-write synchronous flush of a local WAL. The trade-off
+is a recovery time proportional to the replay window, which is
+bounded by the base-build period, following the same design point
+as changelog-backed stream processors [19].
+4.4
+In-Collection Hybrid Retrieval
+Because most virtual collections are small and partitioned by ac-
+cess type, scanning a user’s compact structures is cheaper than
+traversing separate vector and secondary indexes. RedMem-Store
+evaluates metadata filters, quantized vector similarity, and keyword
+relevance within the queried collection (Figure 9). Algorithm 1 out-
+lines the execution path, where 𝑘𝑐is the per-path candidate budget,
+
+
+Conference ’XX, 2027,
+Tian et al.
+Algorithm 1 In-collection hybrid retrieval.
+Input: user 𝑢, query vector q, query terms 𝑊, filter 𝐹, sizes 𝑘≤𝑘𝑐
+1: lock 𝑢shared; C ←Locate(𝑢); 𝑡←now
+2: 𝐸[·] ←⊥; 𝐴[·] ←0
+⊲𝐸is shared by both paths
+3: function Eligible(𝑜)
+4:
+if 𝐸[𝑜] = ⊥then 𝐸[𝑜] ←live(𝑜) ∧exp(𝑜) > 𝑡∧𝐹(𝑜)
+5:
+return 𝐸[𝑜]
+6: end function
+7: if 𝑚𝑢≤𝑇then
+8:
+˜q ←𝑅q
+⊲rotate once
+9:
+for all code block 𝐵of C, ordinal 𝑜∈𝐵with Eligible(𝑜) do
+10:
+𝐻𝑑.Push(𝑜, 𝑠𝑜⟨z𝑜, ˜q⟩)
+⊲SIMD scan
+11:
+end for
+12: else
+13:
+𝐻𝑑←LeafSearch(C, q,𝑘𝑐, Eligible)
+⊲Parent–Leaf
+14: end if
+15: for all 𝑤∈𝑊, (𝑜, tf ) ∈C.postings[𝑤] with Eligible(𝑜) do
+16:
+𝐴[𝑜] += BM25(tf , ℓ𝑜; C.stats)
+⊲user-scoped
+17: end for
+18: 𝐻𝑠←top-𝑘𝑐ordinals with 𝐴[𝑜] > 0
+19: R ←top-𝑘of 𝐻𝑑∪𝐻𝑠by Í
+𝑝∈{𝑑,𝑠}:𝑜∈𝐻𝑝1/(𝑘rrf + rank𝑝(𝑜))
+20: M ←Materialize(R); unlock 𝑢; return M
+⊲texts of R only
+𝐸and 𝐴are ordinal-indexed eligibility and BM25 arrays, and 𝐻𝑑
+and 𝐻𝑠are size-𝑘𝑐candidate heaps.
+Ordinals as join keys. Every intermediate structure in a request
+operates directly on ordinals: the eligibility array 𝐸and BM25 accu-
+mulator 𝐴are indexed by ordinal, while the candidate heaps 𝐻𝑑and
+𝐻𝑠store bare ordinals rather than materialized records. Because
+both dense and sparse paths emit ordinals, rank fusion reduces to
+lightweight ordinal-based merging akin to late materialization in
+column stores [1]. No identifier translation or cross-index hash join
+is needed, and RedMem-Store fetches text payloads and requested
+fields only for the final 𝑘results (line 20) before releasing the shared
+user lock. Sizing 𝐸and 𝐴by 𝑚𝑢keeps per-request scratch memory
+small for typical users.
+Lazy, shared eligibility checks. Eligibility combines liveness, TTL
+expiration, and the metadata filter 𝐹, and is cached across both paths
+in 𝐸(lines 2–5). An ordinal is evaluated at most once per request,
+unreached ordinals are never checked, and only the metadata fields
+referenced by 𝐹are decoded. Unlike filtered search over corpus-
+wide proximity graphs, where selective filters can disconnect the
+graph or force per-segment fallback plans [12, 21] (§2.2), filtering
+inside a virtual collection skips ineligible ordinals during scanning
+or posting traversal, avoiding both traversal degradation and recall
+loss.
+Scoring and fusion. Embeddings are encoded as 4-bit RaBitQ
+codes [10, 11]. Because RaBitQ requires no trained codebook, each
+memory is quantized independently of other users’ data. In Algo-
+rithm 1, z𝑜and 𝑠𝑜denote the quantized code and scaling factor of
+ordinal 𝑜, and 𝑅is the query rotation matrix. For collections with
+at most 𝑇memories, RedMem-Store rotates the query once and
+runs a SIMD scan over their code blocks, reading one or two blocks
+for a typical user without traversal-induced recall loss (lines 7–10).
+For larger collections, it scans only the leaves selected by parent
+centroids (line 13). The sparse path computes BM25 [24] using
+document frequencies and average document length maintained
+for user 𝑢, isolating term weights from other users’ vocabularies
+(lines 15–18). Reciprocal rank fusion [7] with constant 𝑘rrf merges
+the two candidate lists (line 19).
+4.5
+Implementation
+RedMem-Store is implemented in roughly 7K lines of C++ as a na-
+tive index type inside RedNote’s in-house retrieval service, reusing
+its routing, RPC, and version-management infrastructure. Each
+shard’s block space spans at most 16 data files, with 16-byte aligned
+allocations rounded to 16 B multiples up to 256 B and powers of two
+above. Each full code block holds 𝑏= 128 4-bit 1,024-dimensional
+codes (64 KiB), and collections exceeding 𝑇= 5, 000 memories en-
+able the Parent–Leaf tier. The buffer pool manages 64 KiB pages un-
+der CLOCK replacement, reading data files with direct I/O through
+io_uring [4] and merging concurrent misses on the same page into
+a single read. We avoid mmap and the kernel page cache because
+their readahead and eviction policies suit this layout poorly [8].
+Distance scoring provides AVX2 and scalar kernels, while per-user
+reader-writer locks and buffer-pool page pins allow concurrent
+reads and updates across different users sharing a page. In produc-
+tion, the update engine closes a batch after 500 ms, 256 messages,
+or 4 MiB, whichever comes first; loader threads prefetch up to four
+users ahead, capped at 16 pages per user and one-eighth of the
+buffer pool.
+5
+Evaluation
+We conduct a comprehensive experimental evaluation of RedMem-
+Store to investigate the following core aspects:
+• How do the query latency and write throughput of RedMem-
+Store scale compared with Qdrant and Milvus as the number of
+users grows from 400 thousand to 400 million? (§5.2)
+• How does RedMem-Store’s resource consumption (read I/O,
+peak memory, disk footprint, and build time) compare with the
+baselines across scales? (§5.3)
+• How does RedMem-Store’s tail latency behave under increasing
+concurrent load across hot, cold, and production workloads?
+(§5.4)
+• Does replacing the storage engine with RedMem-Store preserve
+the end-to-end answer quality of an LLM memory system?
+(§5.5)
+• How much do the access-aware layout and user-batched updates
+each contribute to read and write performance? (§5.6)
+5.1
+Experimental Setup
+Testbed. All experiments run on a server equipped with a 96-core
+AMD EPYC 9654 (Genoa) processor at 2.4 GHz, 1,152 GB of DDR5
+memory (12×96 GB), and 12×3.84 TB SSDs, running Anolis OS 8.9
+(Linux kernel 5.10.134).
+Compared systems. We compare RedMem-Store against Qdrant [23]
+and Milvus [28], with each system storing all users in a single shard
+on this machine. Both baselines use their recommended multi-
+tenant configurations: Qdrant marks the user ID as a tenant in-
+dex (is_tenant=true) and builds per-tenant HNSW graphs (m=0,
+
+
+RedMem-Store : Characterizing and Optimizing Storage Engine for LLM User Memory at Production Scale
+Conference ’XX, 2027,
+400K
+4M
+40M 100M 400M
+Number of users
+1
+10
+100
+1K
+P50 latency (ms)
+(a) P50 latency
+400K
+4M
+40M 100M 400M
+Number of users
+1
+10
+100
+1K
+P95 latency (ms)
+(b) P95 latency
+400K
+4M
+40M 100M 400M
+Number of users
+1
+10
+100
+1K
+P99 latency (ms)
+(c) P99 latency
+400K
+4M
+40M 100M 400M
+Number of users
+0
+20K
+40K
+60K
+80K
+Write throughput (ops/s)
+(d) Write throughput
+Qdrant
+Milvus
+RedMem-Store
+Figure 10: Query latency of cold queries and saturated write throughput as the number of users grows.
+payload_m=16) [22], while Milvus designates the user ID as its par-
+tition key [18]. All three systems deploy the same RaBitQ technique
+to quantize vector embeddings.
+Datasets. We evaluate on production memories from RedNote
+users. The largest dataset holds the memories of 400 million users,
+and smaller datasets of 400 thousand, 4 million, 40 million, and
+100 million users are drawn from the same production corpus.
+Each memory record contains raw text, metadata, and a 1,024-
+dimensional embedding. The total number of memories across all
+users is approximately 3.6 billion.
+Workloads and metrics. Every query retrieves the top-20 mem-
+ories for a single user. Query users are sampled in proportion to
+their memory count, and we report the P50, P95, and P99 latency
+over all sampled queries. We evaluate three access patterns: cold
+queries always target uncached users, hot queries repeatedly access
+prewarmed users, and production queries replay the user sequence
+from RedNote’s production logs to preserve real temporal locality.
+Concurrent queries are issued only in §5.4 and all other latency
+measurements use single-threaded cold queries. Write throughput
+is measured by scaling client threads until throughput saturates.
+For resource efficiency, we track bytes read from storage per query,
+peak serving-process memory during queries, on-disk size of data
+and indexes, and index build time from an empty database.
+Answer quality. To assess end-to-end quality, we run the state-
+of-the-art Mem0 memory framework [6] while swapping only its
+storage backend. In our experiment, Mem0 extracts memories using
+Qwen3-30B-A3B-Instruct-2507 [31], answers each question from
+the top-20 retrieved memories, and the correctness of the answer is
+evaluated by CompassJudger-2-32B Instruct [32]. We use standard
+benchmarks for evaluating memory system effectiveness, including
+LoCoMo [16] and LongMemEval-S [29].
+5.2
+Performance Scaling
+Figure 10 reports cold-query latency and saturated write throughput
+as the user population scales by three orders of magnitude, from
+400 thousand to 400 million users. We omit Milvus at 400 million
+users because building its index at that scale exceeds ten days on
+our testbed (compared with 4 hours for RedMem-Store and 18 hours
+for Qdrant; §5.3).
+Cold-query latency. Across the entire user range, RedMem-Store
+keeps P50 latency between 0.49 and 0.73 ms and P99 latency be-
+tween 0.91 and 1.12 ms. Two properties explain this invariance.
+First, locating a user via binary search over the resident 32-byte
+user directory is purely in-memory and scales logarithmically with
+𝐶, adding negligible CPU time even at 400 million users. Second,
+once the user’s block map is fetched, retrieval reads only the pages
+containing that user’s blocks, so the I/O path never depends on
+how many other users share the shard.
+By contrast, both baselines incur substantially higher latency
+and degrade as the collection grows. Qdrant’s P50 latency spans 3.3–
+18.9 ms (5.1–25.8× slower than RedMem-Store), with P99 latency
+7.0–23.8× higher. Milvus averages 8.0–14.8× slower than RedMem-
+Store and exhibits steep tail degradation: its P99 climbs from 10.2 ms
+at 400 thousand users to 542 ms at 100 million users, 590× that of
+RedMem-Store. Even with tenant indexes or partition keys enabled,
+a shared collection accumulates more segments or partitions as 𝐶
+increases. A single user’s memories remain scattered across these
+global units, forcing each query to fan out across segments, probe
+per-segment metadata structures, and issue scattered disk reads
+that grow with the corpus rather than with the queried user.
+Saturated write throughput. Write throughput shows an equally
+clear separation across scales. RedMem-Store sustains 66.9K–68.9K
+writes per second from 400 thousand to 400 million users. Because
+typical collections hold few memories and require no graph or
+clustered index, applying a user’s coalesced batch reduces to over-
+writing fixed-size code slots in place and appending or updating
+small posting and payload blocks (§4.3). The cost of each write
+therefore depends only on the affected user and remains decoupled
+from𝐶and 𝑁. In the baselines, however, ingesting continuous small
+writes into a growing shared collection triggers heavier segment
+sealing, background compaction, and per-tenant or per-segment
+index maintenance. As a result, Qdrant’s throughput declines from
+21.6K to 5.7K writes per second and Milvus’s falls from 31.3K to
+10.1K, leaving RedMem-Store 3.2–11.7× faster than Qdrant and
+2.2–6.8× faster than Milvus.
+5.3
+Resource Efficiency
+Figure 11 breaks down read I/O, peak memory, on-disk footprint,
+and index build time across scales, directly mapping each engine’s
+resource usage onto our design goals (§3.3).
+
+
+Conference ’XX, 2027,
+Tian et al.
+400K
+4M
+40M 100M 400M
+Number of users
+100
+1K
+10K
+100K
+1M
+Read per query (KiB)
+(a) Read per query
+400K
+4M
+40M 100M 400M
+Number of users
+0.01
+0.1
+1
+10
+100
+1K
+Peak memory (GiB)
+(b) Peak memory
+400K
+4M
+40M 100M 400M
+Number of users
+1
+10
+100
+1K
+10K
+Disk usage (GiB)
+(c) Index size on disk
+400K
+4M
+40M 100M 400M
+Number of users
+0.1
+1
+10
+100
+Build time (h)
+(d) Index build time
+Qdrant
+Milvus
+RedMem-Store
+Figure 11: Resource usage as the number of users grows: bytes read per cold query, peak memory during queries, on-disk size,
+and index build time.
+0
+200
+400
+600
+800
+1000
+Offered load (QPS)
+1
+10
+100
+1K
+10K
+P99 latency (ms)
+(a) Hot
+0
+200
+400
+600
+800
+1000
+Offered load (QPS)
+1
+10
+100
+1K
+10K
+P99 latency (ms)
+(b) Cold
+0
+200
+400
+600
+800
+1000
+Offered load (QPS)
+1
+10
+100
+1K
+10K
+P99 latency (ms)
+(c) Production
+Qdrant
+Milvus
+RedMem-Store
+Figure 12: P99 latency under increasing offered load with 40 million users for the hot, cold, and production workloads.
+Bytes read per query. RedMem-Store achieves the lowest per-
+query read volume among all systems, reading only 135–145 KiB
+per cold query at every scale. Because compact export groups each
+user’s live blocks onto shared pages and retrieval touches only the
+access paths required by the query, read volume tracks the queried
+user’s data and satisfies scale independence. Both baselines violate
+this bound as the corpus expands. In Qdrant, per-query read volume
+grows 25×, from 567 KiB at 400 thousand users to 14,364 KiB at 400
+million users (99× more bytes per query than RedMem-Store at the
+largest scale), because each query must read index files whose size
+grows with the number of users. Milvus reads 27 MiB per query
+even at 400 thousand users and climbs to 392 MiB at 100 million
+users, roughly 2,900× that of RedMem-Store.
+Peak memory. Peak memory in RedMem-Store increases from
+0.018 GiB at 400 thousand users to 14 GiB at 400 million users,
+tracking the fixed resident user directory. At 400 million users, the
+32-byte directory entries consume 11.9 GiB (85% of the process foot-
+print), while the remaining 2.1 GiB holds decoded block maps for
+active users and cached buffer-pool pages. Because idle users drop
+back to their 32-byte directory entries, memory beyond the direc-
+tory follows active traffic. Qdrant requires 153.5 GiB at 400 million
+users (11× more than RedMem-Store), and Milvus requires 615 GiB
+already at 40 million users, as both systems maintain substantial
+per-segment index metadata, payload index structures, and graph
+or partition state in memory. Keeping per-user DRAM overhead
+this low directly translates to higher user density per serving node
+in production.
+Disk usage. The on-disk footprint of RedMem-Store scales lin-
+early with stored memories, growing from 3.7 GiB at 400 thousand
+users to 2,833 GiB at 400 million users. This is 12–15% smaller than
+Qdrant and 8–13× smaller than Milvus. Because both RedMem-
+Store and Qdrant store quantized vectors alongside identical mem-
+ory text and amortize global files across users, their on-disk sizes
+remain close. The modest reduction in RedMem-Store comes mainly
+from eliminating repeated per-record user IDs and payload indexes.
+Compared with shared Qdrant, the primary efficiency gains of
+RedMem-Store therefore lie in memory consumption (11× lower)
+and query read I/O (99× lower), while still satisfying the “footprint
+follows data” principle without the storage amplification of isolated
+collections.
+Index build time. RedMem-Store builds the 400-million-user base
+in 4 hours, compared with 18 hours for Qdrant, whereas Milvus
+cannot finish within a practical build window at this scale (requir-
+ing over ten days). At 100 million users, RedMem-Store builds 13×
+faster than Qdrant and 56× faster than Milvus. Two design choices
+drive this gap. First, typical collections need no graph or clustered
+vector index, avoiding costly neighbor search during ingestion.
+Second, 4-bit RaBitQ quantization requires no corpus-wide code-
+book training, allowing the offline builder to encode each user’s
+
+
+RedMem-Store : Characterizing and Optimizing Storage Engine for LLM User Memory at Production Scale
+Conference ’XX, 2027,
+Qdrant
+Milvus
+RMS
+0
+25
+50
+75
+100
+QA accuracy (%)
+87.3
+87.3
+87.3
+(a) LoCoMo
+Qdrant
+Milvus
+RMS
+0
+25
+50
+75
+100
+QA accuracy (%)
+71.4
+71.2
+72.6
+(b) LongMemEval-S
+Figure 13: QA accuracy of Mem0 with different storage en-
+gines. RMS denotes RedMem-Store.
+memories independently and write live blocks sequentially through
+compact export. Beyond saving offline compute, faster base builds
+have a direct operational benefit: they allow shorter intervals be-
+tween bases, which in turn bounds the Kafka replay window and
+crash-recovery time on serving nodes (§4.3).
+5.4
+Latency under Load
+Figure 12 evaluates P99 latency on the 40-million-user dataset as
+offered load rises from 50 to 1,000 queries per second (QPS) across
+the hot, cold, and production workloads. RedMem-Store holds P99
+latency at or below 1.13 ms across all three workloads and all tested
+QPS levels. At 1,000 QPS, its P99 is 0.71 ms for hot queries, 0.91 ms
+for production queries, and 1.07 ms for cold queries. Notably, a cold
+cache miss adds only about 0.4 ms over a hot hit. Because each
+cold query reads only a small number of pages via direct I/O with
+io_uring and acquires a per-user shared lock, concurrent requests
+neither saturate SSD bandwidth nor contend across users, keeping
+tail latency flat up to peak offered load.
+Both baselines hit sharp saturation cliffs as concurrency in-
+creases. Qdrant keeps cold P99 below 10 ms up to 200 QPS, but
+latency climbs to 135 ms at 400 QPS and reaches 319 ms at 800
+QPS, where RedMem-Store is 316× faster. Qdrant’s hot and produc-
+tion curves remain below 8 ms through 500 QPS before exceeding
+35 ms from 600 QPS onward. Milvus answers hot queries in roughly
+10 ms at low load, yet its cold P99 already reaches 563 ms at 50 QPS
+and degrades to 15.2 s at 1,000 QPS. Across all three engines, the
+production curve tracks between the hot and cold bounds. While
+temporal locality in production traffic helps reduce average latency,
+only 0.02% of users are active within any one-minute window (Fig-
+ure 3b), so cold accesses remain frequent enough to dominate the
+99th percentile. When each cold miss triggers tens to hundreds of
+times more read I/O, queuing behind cold disk reads degrades over-
+all tail latency; RedMem-Store avoids this bottleneck by making
+the cold path itself inexpensive.
+5.5
+Answer Quality
+Figure 13 verifies that replacing the storage backend preserves the
+end-to-end answer quality of an LLM memory system. Running
+the same Mem0 pipeline, extraction model, and judge across all
+three engines yields approximately 87.3% accuracy on LoCoMo
+regardless of the backend. On LongMemEval-S, Mem0 achieves
+72.6% accuracy with RedMem-Store, compared with 71.4% with
+I/O per op
+(↓ better)
+P99 latency
+(↓ better)
+0.0
+0.5
+1.0
+1.5
+2.0
+Relative to Base (×)
+4.69
+1.05 ms
+3.53
+0.56 ms
+(a) Read path
+Base
++ Access-aware layout
+I/O per op
+(↓ better)
+Throughput
+(↑ better)
+0.0
+0.5
+1.0
+1.5
+2.0
+Relative to Base (×)
+2.90
+42K/s
+1.70
+63K/s
+(b) Write path
+Base
++ User batching
+Figure 14: Effect of the access-aware layout on reads and of
+user batching on writes (40 million users, hot workload).
+Qdrant and 71.2% with Milvus. These results confirm that drop-
+ping global or per-tenant graph indexes for typical collections does
+not sacrifice retrieval effectiveness. Scanning 4-bit RaBitQ codes
+over every eligible memory in a user’s virtual collection avoids the
+traversal-induced recall loss that can occur when filtered graph
+search navigates sparse per-tenant subgraphs. In addition, main-
+taining BM25 document-frequency and length statistics per user
+isolates keyword scoring from other users’ vocabularies during
+hybrid fusion, supplying the answering LLM with context at least
+as relevant as that returned by the baselines.
+5.6
+Ablation Study
+Figure 14 isolates the individual contributions of our layout and
+update mechanisms on the 40-million-user dataset under the hot
+workload.
+Access-aware layout. On the read path, we compare RedMem-
+Store against a variant that stores each memory as a single mono-
+lithic record containing its vector code, metadata, and raw text
+together. Under the monolithic layout, dense retrieval and sparse
+retrieval must pull full records whenever they inspect a memory,
+inflating page traffic with metadata fields and text strings that are
+never needed by discarded candidates. Separating fields by access
+type (§4.2) reduces I/O operations per query by 25% (from 4.69 to
+3.53) and lowers P99 latency by 46% (from 1.05 to 0.56 ms). Because
+dense search streams over contiguous code blocks, eligibility checks
+decode only referenced metadata fields for reached ordinals, and
+text payloads are fetched only for the final top-𝑘results, both I/O
+count and tail latency drop substantially.
+User-batched updates. On the write path, we compare RedMem-
+Store against a baseline that applies every incoming write individ-
+ually in place without per-user batching. Applying writes one by
+one forces the writer to acquire the user lock, locate and decode
+the block map, and dirty shared pages separately for every small
+kilobyte-sized write. Grouping writes by user within the batching
+window (§4.3) cuts I/O operations per write by 41% (from 2.90 to
+1.70) and raises saturated write throughput by 48% (from 42.5K to
+62.9K writes per second). Two effects account for this improvement:
+collapsing multiple writes to the same memory eliminates redun-
+dant storage updates altogether, and applying the remaining writes
+for a user together amortizes block-map loads, prefetching, page
+reads, and asynchronous page write-backs across the entire user
+group.
+
+
+Conference ’XX, 2027,
+Tian et al.
+6
+Deployment Experience and Lessons
+From shared in-memory indexes to a dedicated engine. RedNote’s
+memory service went through two earlier designs before RedMem-
+Store. Lacking a mature storage backend for production-scale user
+memory, we initially stored all memories in a single in-memory
+vector collection and answered each query with a user-ID pre-
+filter. Once the corpus exceeded 10 million memories, query latency
+climbed to several hundred milliseconds, leaving too little of the
+request budget for agent planning and LLM inference. We then built
+a plugin that mapped each user ID to the user’s vector IDs, fetched
+those vectors, and scored them directly. Latency dropped back to
+tens of milliseconds, but every vector still had to remain resident
+in memory. As the corpus passed 10 billion memories and more
+products onboarded, the cluster expanded to nodes that exhausted
+DRAM while CPU utilization remained low. This imbalance be-
+tween memory and compute, even more than latency, drove us to
+build RedMem-Store.
+Organize storage around the user, not the collection. Each query
+needs only a single user’s few dozen memories, yet our first design
+forced it to pay for the entire corpus, tying latency to total corpus
+size. Per-user collections remove that scan overhead but multiply
+fixed metadata and file overhead by hundreds of millions. Although
+multi-tenant features in current vector databases narrow this gap,
+Qdrant still reads 25× more bytes per query at 400 million users
+than at 400 thousand (§5.3). Making the user the unit of physical
+organization and keeping per-user fixed state to a few tens of bytes
+proved far more effective than tuning collection-level structures.
+For small per-user datasets, scanning beats indexing. Our plu-
+gin already demonstrated that a vector index is unnecessary once
+retrieval is confined to one user: scoring that user’s vectors exhaus-
+tively cut latency from hundreds to tens of milliseconds. RedMem-
+Store takes this further by packing each user’s quantized codes
+contiguously, allowing a query to scan one or two code blocks with
+SIMD instructions. Direct scanning preserves end-to-end answer
+quality (§5.5) and keeps index maintenance off the write path. As a
+result, RedMem-Store builds its index several times faster than the
+baselines and sustains flat write throughput as the user population
+grows (§5.2, §5.3). Clustered indexing is reserved for the small tail
+of users exceeding the scan threshold (§4.4).
+Since DRAM is expensive, optimizations on the cold path become
+crucial. In our plugin-based cluster, DRAM often exhausts while
+most CPU cores remain idle. Offloading memory data to SSD re-
+lieves this bottleneck only if cold accesses remain inexpensive. Be-
+cause only a small fraction of users are active in any given minute
+(Figure 3b), most requests originate from uncached users, and no
+affordable cache capacity changes that ratio. RedMem-Store bounds
+each cold access to one lookup in the resident user directory and a
+few page reads. Under concurrent load, a cold query in RedMem-
+Store adds only about 0.4 ms over a hot hit, whereas cold P99 latency
+reaches up to 23× the hot latency in Qdrant and 428× in Milvus
+(§5.4).
+7
+Related Work
+Memory systems for LLM agents. An LLM memory system ex-
+tracts salient facts from each interaction, consolidates them with
+the user’s existing memories, and retrieves the most relevant ones
+into the prompt of later requests. Recent memory frameworks such
+as Mem0 [6] perform extraction and consolidation with LLM calls
+that add, update, or delete memories, and MemOS [15] manages
+memories of different types and lifetimes as a system resource.
+OpenViking [27] manages an agent’s memories, resources, and
+skills as a file system with a directory per user and loads context
+level by level, from directory summaries down to full content. These
+systems decide what to remember and how to supply it to the model,
+and they keep memories in general-purpose databases. RedMem-
+Store is complementary to these systems: it replaces the storage
+layer beneath them and leaves the memory pipeline unchanged.
+Vector indexes and acceleration. Approximate nearest-neighbor
+(ANN) search over large vector corpora relies on in-memory graph
+indexes such as HNSW [17] and quantization methods such as
+PQ [13] and RaBitQ [11]. To scale beyond DRAM capacity, disk-
+based indexes such as DiskANN [25] and SPANN [5] pair compact
+in-memory navigation structures with on-disk storage. Recent sys-
+tems also accelerate large-scale vector search across heterogeneous
+hardware [26]. All of these techniques target a single large corpus
+and aim for fast search over millions to billions of vectors. In con-
+trast, production user memory consists of hundreds of millions of
+small, independent datasets, where direct scanning is more efficient
+than graph traversal. RedMem-Store defaults to SIMD scanning
+over 4-bit RaBitQ codes for each user and builds a dedicated clus-
+tered index only for large users whose collections exceed the scan
+threshold (§4.4).
+Vector databases and multi-tenancy. General-purpose open-source
+vector databases have introduced multi-tenant features to serve
+many users. Qdrant [23] allows designating the user ID as a ten-
+ant index, which co-locates each tenant’s points within segments,
+builds per-tenant HNSW graphs, and offloads heavy tenants to dedi-
+cated shards [22]. Milvus [28] hashes a partition key into a fixed set
+of physical partitions shared across tenants so that queries probe
+only the matching partition [18]. Although these optimizations
+speed up locating a tenant’s points inside a segment or partition,
+storage layout, indexing, and search execution remain tied to seg-
+ment granularity. As the shared collection grows, a user’s memories
+still scatter across global segments, causing query I/O and mem-
+ory overhead to scale with the corpus (§5). RedMem-Store breaks
+this coupling by making the per-user virtual collection the unit of
+physical organization, keeping both resident state and query work
+independent of the total user count and corpus size.
+8
+Conclusion
+We presented RedMem-Store, a virtual-collection storage engine for
+production-scale LLM user memory. Combining an access-aware
+layout, user-batched in-place updates, and in-collection hybrid re-
+trieval over physically shared storage, RedMem-Store eliminates
+per-user fixed overhead while confining query work to the queried
+user. Across workloads up to 400 million users, RedMem-Store sus-
+tains 1 ms P99 latency, outperforms Qdrant and Milvus by up to
+25.8× in query latency and 11.7× in write throughput, and reduces
+production hardware costs at RedNote by over 90%.
+
+
+RedMem-Store : Characterizing and Optimizing Storage Engine for LLM User Memory at Production Scale
+Conference ’XX, 2027,
+References
+[1] Daniel J. Abadi, Daniel S. Myers, David J. DeWitt, and Samuel R. Madden. 2007.
+Materialization Strategies in a Column-Oriented DBMS. In Proceedings of the
+23rd International Conference on Data Engineering (ICDE). 466–475.
+[2] Anastassia Ailamaki, David J. DeWitt, Mark D. Hill, and Marios Skounakis. 2001.
+Weaving Relations for Cache Performance. In Proceedings of the 27th International
+Conference on Very Large Data Bases (VLDB). 169–180.
+[3] Stefan Aulbach, Torsten Grust, Dean Jacobs, Alfons Kemper, and Jan Rittinger.
+2008. Multi-Tenant Databases for Software as a Service: Schema-Mapping Tech-
+niques. In Proceedings of the 2008 ACM SIGMOD International Conference on
+Management of Data. 1195–1206.
+[4] Jens Axboe. 2019. Efficient IO with io_uring. https://kernel.dk/io_uring.pdf.
+[5] Qi Chen, Bing Zhao, Haidong Wang, Mingqin Li, Chuanjie Liu, Zengzhong Li,
+Mao Yang, and Jingdong Wang. 2021. SPANN: Highly-efficient Billion-scale Ap-
+proximate Nearest Neighbor Search. In Proceedings of the International Conference
+on Neural Information Processing Systems (NeurIPS). 5199–5212.
+[6] Prateek Chhikara, Dev Khant, Saket Aryan, Taranjeet Singh, and Deshraj Yadav.
+2025. Mem0: Building Production-Ready AI Agents with Scalable Long-Term
+Memory. arXiv:2504.19413 doi:10.48550/arXiv.2504.19413
+[7] Gordon V. Cormack, Charles L. A. Clarke, and Stefan Büttcher. 2009. Reciprocal
+Rank Fusion Outperforms Condorcet and Individual Rank Learning Methods.
+In Proceedings of the 32nd International ACM SIGIR Conference on Research and
+Development in Information Retrieval. Association for Computing Machinery,
+758–759. doi:10.1145/1571941.1572114
+[8] Andrew Crotty, Viktor Leis, and Andrew Pavlo. 2022. Are You Sure You Want to
+Use MMAP in Your Database Management System?. In Conference on Innovative
+Data Systems Research (CIDR).
+[9] Peter J. Denning. 1968. The Working Set Model for Program Behavior. Commun.
+ACM 11, 5 (1968), 323–333.
+[10] Jianyang Gao, Yutong Gou, Yuexuan Xu, Yongyi Yang, Cheng Long, and Raymond
+Chi-Wing Wong. 2025. Practical and Asymptotically Optimal Quantization of
+High-Dimensional Vectors in Euclidean Space for Approximate Nearest Neighbor
+Search. Proceedings of the ACM on Management of Data 3, 3, Article 202 (2025),
+26 pages. doi:10.1145/3725413
+[11] Jianyang Gao and Cheng Long. 2024. RaBitQ: Quantizing High-Dimensional
+Vectors with a Theoretical Error Bound for Approximate Nearest Neighbor Search.
+Proceedings of the ACM on Management of Data 2, 3, Article 167 (2024), 27 pages.
+doi:10.1145/3654970
+[12] Siddharth Gollapudi, Neel Karia, Varun Sivashankar, Ravishankar Krishnaswamy,
+Nikit Begwani, Swapnil Raz, Yiyong Lin, Yin Zhang, Neelam Mahapatro, Premku-
+mar Srinivasan, Amit Singh, and Harsha Vardhan Simhadri. 2023. Filtered-
+DiskANN: Graph Algorithms for Approximate Nearest Neighbor Search with
+Filters. In Proceedings of the ACM Web Conference 2023. ACM, 3406–3416.
+doi:10.1145/3543507.3583552
+[13] Hervé Jégou, Matthijs Douze, and Cordelia Schmid. 2011. Product Quantization
+for Nearest Neighbor Search. IEEE Transactions on Pattern Analysis and Machine
+Intelligence 33, 1 (2011), 117–128. doi:10.1109/TPAMI.2010.57
+[14] Jay Kreps, Neha Narkhede, and Jun Rao. 2011. Kafka: A Distributed Messaging
+System for Log Processing. In Proceedings of the NetDB Workshop.
+[15] Zhiyu Li, Chenyang Xi, Chunyu Li, Ding Chen, Boyu Chen, Shichao Song, Simin
+Niu, Hanyu Wang, Jiawei Yang, Chen Tang, Qingchen Yu, Jihao Zhao, Yezhaohui
+Wang, Peng Liu, Zehao Lin, Pengyuan Wang, Jiahao Huo, Tianyi Chen, Kai Chen,
+Kehang Li, Zhen Tao, Huayi Lai, Hao Wu, Bo Tang, Zhengren Wang, Zhaoxin
+Fan, Ningyu Zhang, Linfeng Zhang, Junchi Yan, Mingchuan Yang, Tong Xu, Wei
+Xu, Huajun Chen, Haofen Wang, Hongkang Yang, Wentao Zhang, Zhi-Qin John
+Xu, Siheng Chen, and Feiyu Xiong. 2025. MemOS: A Memory OS for AI System.
+arXiv:2507.03724 doi:10.48550/arXiv.2507.03724
+[16] Adyasha Maharana, Dong-Ho Lee, Sergey Tulyakov, Mohit Bansal, Francesco Bar-
+bieri, and Yuwei Fang. 2024. Evaluating Very Long-Term Conversational Memory
+of LLM Agents. In Proceedings of the 62nd Annual Meeting of the Association for
+Computational Linguistics (Volume 1: Long Papers). Association for Computational
+Linguistics, Bangkok, Thailand, 13851–13870. doi:10.18653/v1/2024.acl-long.747
+[17] Yu A. Malkov and Dmitry A. Yashunin. 2020. Efficient and Robust Approximate
+Nearest Neighbor Search Using Hierarchical Navigable Small World Graphs. IEEE
+Transactions on Pattern Analysis and Machine Intelligence 42, 4 (2020), 824–836.
+doi:10.1109/TPAMI.2018.2889473
+[18] Milvus. 2026. Milvus Documentation: Implement Multi-tenancy. https://milvus.
+io/docs/multi_tenancy.md. Accessed November 2026.
+[19] Shadi A. Noghabi, Kartik Paramasivam, Yi Pan, Navina Ramesh, Jon Bringhurst,
+Indranil Gupta, and Roy H. Campbell. 2017. Samza: Stateful Scalable Stream
+Processing at LinkedIn. Proceedings of the VLDB Endowment 10, 12 (2017), 1634–
+1645.
+[20] Charles Packer, Sarah Wooders, Kevin Lin, Vivian Fang, Shishir G. Patil, Ion
+Stoica, and Joseph E. Gonzalez. 2023. MemGPT: Towards LLMs as Operating
+Systems. arXiv:2310.08560 doi:10.48550/arXiv.2310.08560
+[21] Liana Patel, Peter Kraft, Carlos Guestrin, and Matei Zaharia. 2024. ACORN:
+Performant and Predicate-Agnostic Search Over Vector Embeddings and Struc-
+tured Data. Proceedings of the ACM on Management of Data 2, 3 (2024), 1–27.
+doi:10.1145/3654923
+[22] Qdrant. 2026. Qdrant Documentation: Configure Multitenancy. https://qdrant.
+tech/documentation/manage-data/multitenancy/.
+Tenant index (is_tenant,
+v1.11) and tiered multitenancy (v1.16). Accessed November 2026.
+[23] Qdrant. 2026. Qdrant: Vector Search Engine. https://qdrant.tech. Accessed
+October 2026.
+[24] Stephen Robertson and Hugo Zaragoza. 2009. The Probabilistic Relevance Frame-
+work: BM25 and Beyond. Foundations and Trends in Information Retrieval 3, 4
+(2009), 333–389.
+[25] Suhas Jayaram Subramanya, Fnu Devvrit, Rohan Kadekodi, Ravishankar Kr-
+ishnaswamy, and Harsha Vardhan Simhadri. 2019. DiskANN: Fast Accurate
+Billion-Point Nearest Neighbor Search on a Single Node. In Advances in Neural
+Information Processing Systems, Vol. 32. 13748–13758.
+[26] Bing Tian, Haikun Liu, Yuhang Tang, Shihai Xiao, Zhuohui Duan, Xiaofei Liao,
+Hai Jin, Xuecang Zhang, Junhua Zhu, and Yu Zhang. 2025. Towards High-
+throughput and Low-latency Billion-scale Vector Search via CPU/GPU Col-
+laborative Filtering and Re-ranking. In 23rd USENIX Conference on File and
+Storage Technologies (FAST 25). USENIX Association, Santa Clara, CA, 171–185.
+https://www.usenix.org/conference/fast25/presentation/tian-bing
+[27] Volcengine Viking Team. 2026. OpenViking: The Context Database for AI Agents.
+Software and documentation. Accessed November 23, 2026. https://github.com/
+volcengine/OpenViking
+[28] Jianguo Wang, Xiaomeng Yi, Rentong Guo, Hai Jin, Peng Xu, Shengjun Li, Xi-
+angyu Wang, Xiangzhou Guo, Chengming Li, Xiaohai Xu, Kun Yu, Yuxing Yuan,
+Yinghao Zou, Jiquan Long, Yudong Cai, Zhenxiang Li, Zhifeng Zhang, Yihua Mo,
+Jun Gu, Ruiyi Jiang, Yi Wei, and Charles Xie. 2021. Milvus: A Purpose-Built Vector
+Data Management System. In Proceedings of the 2021 International Conference on
+Management of Data (SIGMOD). 2614–2627. doi:10.1145/3448016.3457550
+[29] Di Wu, Hongwei Wang, Wenhao Yu, Yuwei Zhang, Kai-Wei Chang, and Dong
+Yu. 2025. LongMemEval: Benchmarking Chat Assistants on Long-Term Interac-
+tive Memory. In Proceedings of the Thirteenth International Conference on Learn-
+ing Representations.
+https://proceedings.iclr.cc/paper_files/paper/2025/hash/
+d813d324dbf0598bbdc9c8e79740ed01-Abstract-Conference.html
+[30] Yuming Xu, Hengyu Liang, Jin Li, Shuotao Xu, Qi Chen, Qianxi Zhang, Cheng Li,
+Ziyue Yang, Fan Yang, Yuqing Yang, Peng Cheng, and Mao Yang. 2023. SPFresh:
+Incremental In-Place Update for Billion-Scale Vector Search. In Proceedings of
+the 29th Symposium on Operating Systems Principles. ACM, 545–561. doi:10.1145/
+3600006.3613166
+[31] An Yang, Anfeng Li, Baosong Yang, Beichen Zhang, Binyuan Hui, Bo Zheng,
+Bowen Yu, Chang Gao, Chengen Huang, Chenxu Lv, Chujie Zheng, Dayiheng
+Liu, Fan Zhou, Fei Huang, Feng Hu, Hao Ge, Haoran Wei, Huan Lin, Jialong
+Tang, Jian Yang, Jianhong Tu, Jianwei Zhang, Jianxin Yang, Jiaxi Yang, Jing Zhou,
+Jingren Zhou, Junyang Lin, Kai Dang, Keqin Bao, Kexin Yang, Le Yu, Lianghao
+Deng, Mei Li, Mingfeng Xue, Mingze Li, Pei Zhang, Peng Wang, Qin Zhu, Rui
+Men, Ruize Gao, Shixuan Liu, Shuang Luo, Tianhao Li, Tianyi Tang, Wenbiao Yin,
+Xingzhang Ren, Xinyu Wang, Xinyu Zhang, Xuancheng Ren, Yang Fan, Yang Su,
+Yichang Zhang, Yinger Zhang, Yu Wan, Yuqiong Liu, Zekun Wang, Zeyu Cui,
+Zhenru Zhang, Zhipeng Zhou, and Zihan Qiu. 2025. Qwen3 Technical Report.
+arXiv:2505.09388 [cs.CL] doi:10.48550/arXiv.2505.09388
+[32] Taolin Zhang, Maosong Cao, Alexander Lam, Songyang Zhang, and Kai Chen.
+2025. CompassJudger-2: Towards Generalist Judge Model via Verifiable Rewards.
+arXiv:2507.09104 [cs.CL] doi:10.48550/arXiv.2507.09104
+[33] Zeyu Zhang, Xiaohe Bo, Chen Ma, Rui Li, Xu Chen, Quanyu Dai, Jieming Zhu,
+Zhenhua Dong, and Ji-Rong Wen. 2024. A Survey on the Memory Mechanism of
+Large Language Model based Agents. arXiv:2404.13501 doi:10.48550/arXiv.2404.
+13501
