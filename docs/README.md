@@ -48,7 +48,7 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-01</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-02</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
     <strong class="dpr-home-dashboard-count">共 23 篇</strong>
@@ -58,7 +58,7 @@
     <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>9</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>14</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-01 09:07:23 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-02 15:38:55 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,9 +69,7 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日共扫描 23 篇论文（精读 9 篇、速读 14 篇），重点放在 LLM 记忆存储与向量检索这两个方向。</p>
-<p>最值得看的是两项评分 9.0 的工作：RedMem-Store 在生产规模下对 LLM 用户记忆存储引擎做了刻画与优化，SURF 提出子串过滤的近似最近邻搜索；速读中“关系-向量数据库”和记忆增强智能体在移动环境中的评估也值得跟进。</p>
-<p>普通读者可先读这两篇 9.0 论文的摘要与实验部分，再结合 MemTab 的分块索引思路，判断其能否用于自己场景中的检索流程。</p>
+<p>今日筛选 23 篇 AI 智能体论文，其中 9 篇精读、14 篇速读，重点集中在基准评测与记忆系统。最值得看的是《AGIBenchmark》（9.0 分）对动态有状态环境的评测，以及《Memory Matters, but Retrieval Is Not Enough》对“检索不等于记忆”的实证提醒。普通读者可优先读这两篇摘要，再关注物理设计、业务上下文与个人助手三类新基准的评测思路。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -83,9 +81,9 @@
     <strong class="dpr-home-dashboard-count">9 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="RedMem-Store: Characterizing and Optimizing Storage Engine for LLM User Memory at Production Scale">RedMem-Store: Characterizing and Optimizing Storage Engine for LLM User Memory at Production Scale</span></li><li><span class="dpr-home-dashboard-paper-title" title="SURF: Substring Filtered Approximate Nearest Neighbor Search">SURF: Substring Filtered Approximate Nearest Neighbor Search</span></li><li><span class="dpr-home-dashboard-paper-title" title="SIRCA: Root Cause Attribution in LLM Agent Trajectories via Static Interventions">SIRCA: Root Cause Attribution in LLM Agent Trajectories via Static Interventions</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="AGIBenchmark: Evaluating General-Purpose AI Agents in Dynamic Stateful Environments">AGIBenchmark: Evaluating General-Purpose AI Agents in Dynamic Stateful Environments</span></li><li><span class="dpr-home-dashboard-paper-title" title="Memory Matters, but Retrieval Is Not Enough: An Empirical Study of Memory Systems">Memory Matters, but Retrieval Is Not Enough: An Empirical Study of Memory Systems</span></li><li><span class="dpr-home-dashboard-paper-title" title="Situated Memory for Future Agent Decisions: Roles, Value, and Feedback">Situated Memory for Future Agent Decisions: Roles, Value, and Feedback</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>1</strong></span><span class="dpr-home-dashboard-tag">ann-graph <strong>1</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>2</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>1</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -96,9 +94,9 @@
     <strong class="dpr-home-dashboard-count">14 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Toward Relational-Vector Databases with Schema-Structured Embeddings">Toward Relational-Vector Databases with Schema-Structured Embeddings</span></li><li><span class="dpr-home-dashboard-paper-title" title="Recall or Recheck? Evaluating Memory-Augmented Agents in Evolving Mobile Environments">Recall or Recheck? Evaluating Memory-Augmented Agents in Evolving Mobile Environments</span></li><li><span class="dpr-home-dashboard-paper-title" title="MemTab: An Efficient Memory Chunking and Indexing Method Based on Position-Space Combinatorial Optimization">MemTab: An Efficient Memory Chunking and Indexing Method Based on Position-Space Combinatorial Optimization</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="PhysDesignBench: Can AI Agents Perform Real-World Physics Engineering Design?">PhysDesignBench: Can AI Agents Perform Real-World Physics Engineering Design?</span></li><li><span class="dpr-home-dashboard-paper-title" title="Context2Agent Bench: Can an AI Agent Learn and Adapt to Changing Business Context?">Context2Agent Bench: Can an AI Agent Learn and Adapt to Changing Business Context?</span></li><li><span class="dpr-home-dashboard-paper-title" title="JARVIS-Bench: Benchmarking Personal Intelligence Agents on Long-Horizon Real-User Daily Traces">JARVIS-Bench: Benchmarking Personal Intelligence Agents on Long-Horizon Real-User Daily Traces</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent <strong>6</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>3</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>2</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-bench <strong>8</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>4</strong></span><span class="dpr-home-dashboard-tag">agent <strong>1</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>1</strong></span></div>
 </section>
 </div>
 
