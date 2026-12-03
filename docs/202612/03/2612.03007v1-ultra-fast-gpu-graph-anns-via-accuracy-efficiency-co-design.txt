@@ -1,0 +1,865 @@
+Title: Ultra-fast GPU Graph ANNS via Accuracy-Efficiency Co-design
+
+URL Source: https://arxiv.org/pdf/2612.03007v1
+
+Published Time: Thu, 03 Dec 2026 01:51:51 GMT
+
+Number of Pages: 14
+
+Markdown Content:
+# Ultra-fast GPU Graph ANNS via Accuracy-Efficiency Co-design 
+
+# ZeAi Sun 
+
+Michigan State University sunzeai@msu.edu 
+
+# Xuhao Chen 
+
+Michigan State University cxh@msu.edu 
+
+## ABSTRACT 
+
+GPUs have been used to accelerate approximate nearest neighbor search (ANNS). While recent quantized graph ANNS has made significant progress on CPU, we find that directly porting CPU-side methods to GPU is ineffective. This is because using quantized distances to rank the beam perturbs traversal paths, increases search hops, and can offset the savings from cheaper distance computation. We present fastGANN, an accuracy- and hardware-aware GPU graph-ANNS method, to adaptively find the best accuracy-work balance and enhance GPU hardware utilization. fastGANN adopts a hybrid-precision search strategy. It preserves exact distances for precision-critical decisions, including beam ranking and expander selection, while using quantized estimates only for error-tolerant neighbor pruning. This reduces exact vector accesses without de-grading convergence speed. However, pruning alone does not fully unlock the GPU; it leaves bandwidth underutilized. We thus intro-duce hardware-aware speculative expansion to explore multiple beam nodes per iteration, so that the work/bandwidth saved by pruning is converted into more parallelism. We also introduce a bounded phase-adaptive controller that adjusts pruning online from search progress and derives the speculation degree analytically from GPU bandwidth and occupancy, avoiding manual tuning. On an L40S GPU, across six datasets, fastGANN improves QPS at 95% recall@100 on average (geomean) by 6.5× over CAGRA, 5.2× over PathWeaver, and 4.6× over Jasper. We consistently observe signif-icant speedups across various GPU models, graph types/degrees, recall targets, and quantizers. fastGANN scales to multi-GPU and outperforms cuVS by 3.4× on four H200 GPUs at billion scale. 
+
+PVLDB Reference Format: 
+
+ZeAi Sun and Xuhao Chen. Ultra-fast GPU Graph ANNS via Accuracy-Efficiency Co-design. PVLDB, 20(1): XXX-XXX, 2027. doi:XX.XX/XXX.XX 
+
+PVLDB Artifact Availability: 
+
+The source code, data, and/or other artifacts have been made available at https://github.com/bass-research-group/fastGANN. 
+
+## 1 INTRODUCTION 
+
+Vector search [39, 43] has become a core primitive in modern data systems, powering applications such as retrieval-augmented gen-eration (RAG), semantic search, and recommendation. Since exact search is too expensive at scale, production systems rely on approxi-mate nearest neighbor search (ANNS), which trades a small amount   
+
+> This work is licensed under the Creative Commons BY-NC-ND 4.0 International License. Visit https://creativecommons.org/licenses/by-nc-nd/4.0/ to view a copy of this license. For any use beyond those covered by this license, obtain permission by emailing info@vldb.org. Copyright is held by the owner/author(s). Publication rights licensed to the VLDB Endowment. Proceedings of the VLDB Endowment, Vol. 20, No. 1 ISSN 2150-8097. doi:XX.XX/XXX.XX CPU GPU
+> 010 20 30 40 50 60 70
+> Queries/sec (10³)  ParlayANN / CAGRA PathWeaver SymphonyQG / Jasper
+> CPU GPU
+> 01000 2000 3000 4000 5000 6000 7000
+> # of distance computations (10⁶)  Exact distance Quantized distance
+
+Figure 1: QPS (left) on turing at 95% recall@100, higher is better, and corresponding distance computation counts (right). SymphonyQG, Jasper, and PathWeaver are quantized. We parallelized SymphonyQG for fair comparison with ParlayANN on multicore. 
+
+of accuracy for much higher throughput. Among ANNS methods, graph indexes are widely used as they provide strong recall–latency trade-offs. GPU systems, e.g., CAGRA [33], have thus been built to exploit massive hardware parallelism to accelerate graph-ANNS. However, CAGRA leaves large performance opportunities un-used: recent algorithmic advances from CPU-based ANNS, such as quantized graph search in SymphonyQG [12], can greatly reduce distance-computation cost. Jasper thus enhances CAGRA by incor-porating CPU-side optimizations to GPU graph search. However, it can yield only modest improvement or even hurt performance. Fig. 1 compares the throughput (left) and distance computation counts (right) of non-quantized vs. quantized methods on the CPU and GPU. Quantized search leads to a speedup on CPU but a slow-down on GPU, against non-quantized baselines. Our study in §3 reveals the reason: CPU and GPU graph search have fundamentally different performance bottlenecks. On CPUs, exact distance com-putation is often the dominant cost, so aggressively replacing exact distances with quantized estimates can produce large speedups even if the search performs more iterations. On GPUs, however, ex-act distance computation is already highly parallelized, while queue management, candidate merging, etc., become much more visible. As a result, the performance gain from faster estimated distance is less significant on GPUs. Meanwhile, as quantized distances are used to rank the beam, the resulting ordering errors can perturb the traversal path, increase the number of expansions (Fig. 4), and offset the savings from cheaper distance computation. This observation reveals a broader problem: existing optimiza-tions for graph-ANNS treat approximate scores as a drop-in re-placement for exact distances, without considering where accuracy is actually needed in the search or how the hardware differences impact the accuracy-work tradeoff. For example, Jasper [30] uses quantized estimates to rank the beam. This is effective on CPUs, but on GPUs the reduced per-distance cost may not compensate for the slower convergence caused by approximate beam ordering. PathWeaver [23] uses a lightweight score to prune candidates, re-quiring a manual sweep of sensitive pruning aggressiveness. Both methods have limited awareness of hardware efficiency: they use quantized codes to reduce computation and accesses to the heavy raw vectors, which may leave GPU bandwidth underutilized. arXiv:2612.03007v1 [cs.DB] 2 Dec 2026 We propose fastGANN, an accuracy- and hardware-aware GPU graph-ANNS method, to find the best accuracy-work balance and maximize hardware utilization. We observe that different decisions in graph search have different precision requirements. Beam rank-ing and expander selection are precision-critical : they determine the future traversal path, so small ordering errors can accumulate over iterations and slow convergence. In contrast, neighbor pruning is more error-tolerant : it locally filters obviously unpromising candi-dates before exact evaluation. Therefore, given smaller gains on the GPU, approximate distances should not replace exact distances everywhere. Instead, they should be used only where their errors are less likely to disrupt the global search trajectory. Following this principle, fastGANN uses a hybrid-precision search strategy §4.1. It preserves exact distances for beam main-tenance and expander selection, ensuring that the search follows nearly the same high-quality traversal path as exact GPU graph search. At the same time, it uses quantized distances only as pruning scores during neighbor expansion. This design reduces the number of expensive exact vector accesses and distance computations, while avoiding the convergence degradation caused by quantized beam ranking. We further propose adaptive code lengths and coalesced code loads to enhance performance. Hybrid-precision pruning alone, however, does not fully unlock GPU performance. Once pruning removes many exact vector ac-cesses, the search may expose unused memory bandwidth and parallelism. We thus introduce pruning- and hardware-aware spec-ulative expansion §4.2. Instead of expanding a single best beam node in each iteration, it can expand multiple promising nodes. This increases memory-level parallelism and reduces the number of sequential expansion rounds. Note that speculation alone does not improve GPU performance, as CAGRA may already fully utilize the GPU bandwidth. Crucially, speculation restores parallelism and is made work-efficient by pruning: pruning limits the number of candidates that survive speculative expansion, preventing the beam and candidate buffers from being flooded with low-value work. However, naively combining pruning with speculation is subopti-mal : the best pruning and speculation aggressiveness is not fixed, but depends on the dataset, GPU hardware capability, recall target, graph degree, and even the different phases (i.e., navigating phase and harvesting phase) of a single query search. To handle this, fast-GANN includes a lightweight bounded , phase-adaptive controller §4.3. The controller uses cheap online signals, including distance progress and beam-head updates, to adjust the pruning ratio 𝜌 and speculation degree 𝜃 during the search. Both 𝜌 and 𝜃 are bounded to avoid accuracy collapse and excessive candidate-buffer pressure. We set the 𝜃 bound from an analytical model of GPU bandwidth and occupancy, so it adapts across GPU models without tuning. We extend fastGANN with multi-GPU and out-of-core sup-port, and introduce pruning-aware caching and fetch to reduce data transfer overhead §4.4. We evaluate fastGANN across various datasets, GPU models, recall targets, graph types/degrees, and quan-tizers. Results show that fastGANN consistently and significantly improves the recall-QPS tradeoff. On an L40S (H200) GPU, at 95% recall@100, fastGANN on average (geomean) improves QPS by 6.5 × (4.4 ×) over CAGRA/cuVS, 5.2 × (5.5 ×) over PathWeaver, and 4.6 × (11.0 ×) over Jasper. fastGANN uses 35%–58% less memory than PathWeaver, and only 3%–37% more memory than CAGRA. fastGANN scales to 1B datasets with multi-GPU and out-of-core support: e.g., it achieves 1.5M and 1.6M QPS for sift1B and deep1B 
+
+at 95% recall@100, and outperforms cuVS by 3.4 × on 4 ×H200 GPUs. This paper makes the following contributions: 
+
+• Characterization of failed CPU-to-GPU transfers. We show that directly applying CPU-style quantized beam ranking to GPU graph ANNS can hurt performance because approximate beam ordering slows convergence and increases search iterations. We also find that existing lightweight pruning is parameter-sensitive and non-robust, and naive speculation is ineffective. 
+
+• Hybrid-precision graph search. We introduce an accuracy-aware search strategy that uses exact distances for precision-critical beam ranking and expander selection, while using quan-tized distances only for error-tolerant neighbor pruning. This reduces exact distance work without perturbing traversal path. 
+
+• Pruning- and hardware-aware speculative expansion. We propose to couple hardware-aware speculation with quantized pruning. Pruning creates bandwidth and candidate-buffer slack, while speculation uses this slack to increase GPU parallelism. 
+
+• GPU-aware speculation model and bounded autotuning. 
+
+We derive an analytical model that predicts the optimal specu-lation degree from GPU bandwidth, occupancy, and beam size. Combined with progress-driven pruning control and aggressive-ness bounds, this eliminates per-workload and per-GPU tuning. 
+
+• Scalable GPU system implementation and evaluation. We implement fastGANN with multi-GPU and out-of-core support, and evaluate it against CAGRA/cuVS, PathWeaver, and Jasper. Across diverse datasets, GPUs, graph types, and quantizers, fast-GANN delivers a substantially better throughput–recall tradeoff. 
+
+## 2 BACKGROUND 
+
+Approximate Nearest Neighbor Search (ANNS) in vector databases uses an index [17] to navigate online search and collect candidates. 
+
+IVF index groups nearby data points into clusters [50], and keeps a mapping from cluster centroids to data points. The index is space-efficient and works well in lower-dimensional spaces. However, its performance tends to decline in higher-dimensional spaces, with decreased recall or increased search work. During the search, a query is first compared to cluster centroids , to find the nearest or most relevant clusters. Then, only the relevant clusters are fully searched, and the closest points from these clusters are returned. 
+
+Graph index constructs a proximity graph where data points are vertices, and pairs of vertices can be connected if they are close in some distance metric. Beam search [29] is usually used to traverse this graph, with a priority queue to keep the top-𝑀 vertices ( 𝑀 is the beam size) ranked by their distances to the query. 𝑀 is a key parameter that influences the accuracy of the search, and a larger capacity gives higher recall. Hence, 𝑀 is often varied to meet a required recall. As the geometry of the points is abstracted as edges in the graph, this approach is less sensitive to the dimension of the data. HNSW [28] and Vamana [17] are popular graph indices. 
+
+## 2.1 Quantization and Quantized ANN Search 
+
+Quantization improves both search performance and memory foot-print by storing the data in a compressed, encoded form. Many quantization schemes [1, 3, 11, 16, 19, 46] have been proposed for 
+
+> 2
+
+ANNS. Product quantization (PQ) [19] splits each vector into sev-eral disjoint sub-vectors and independently quantizes each sub-vector using a small codebook learned via k-means. This enables fast distance estimation through precomputed lookup tables (LUT) between the query sub-vectors and codebook centroids. RaBitQ [11] is a more recent quantization method that encodes each (normalized) vector as a binary string by randomly rotating it and taking the signs of its coordinates relative to a set of carefully constructed bi-valued reference vectors, achieving extreme com-pression (roughly 1 bit per dimension). Its key advantage over PQ is that it provides an unbiased estimator of the distance/inner product with rigorous error bounds, along with efficient bitwise distance computation. This combination of theoretical guarantees and high accuracy at low bit-rates has made RaBitQ (and its variants) an increasingly attractive alternative to PQ for large-scale ANNS. Tur-boQuant [52] is another recent quantization method that achieves similar compression ratio and accuracy behavior as RaBitQ. 
+
+Quantized search methods leverage quantization to accelerate distance computations. By replacing full-precision distance evalua-tions with cheap table lookups or bitwise operations over compact codes, these methods can process far more candidates per unit time. BANG [41] applies product quantization (PQ) on the GPU, exploit-ing massive parallelism to accelerate PQ-based distance lookups for large-scale search. SymphonyQG [12] instead adopts RaBitQ for graph-based ANNS on the CPU, combining RaBitQ’s low-bit codes and rigorous distance estimates with the high recall of graph traversal. IVF-RaBitQ [36] brings RaBitQ to IVF-based ANNS on the GPU, using the inverted index to restrict the search to a few clusters while RaBitQ’s efficient bitwise distance computation and unbiased estimator further speed up and tighten the candidate scoring. To-gether, these methods illustrate how the choice of quantizer (PQ vs. RaBitQ), index structure (graph vs. IVF), and hardware target (CPU vs. GPU) can be composed in different ways to accelerate ANNS. 
+
+## 2.2 Parallel ANNS on CPU and GPU 
+
+ParlayANN [29] exploits fine-grained task parallelism and lock-free (deterministic) primitives to parallelize both ANNS index construc-tion and search across CPU cores/threads. SymphonyQG [12] in-stead focuses on accelerating quantized search on the CPU: it tightly couples a graph index with RaBitQ quantization and optimizes the quantized distance computation using AVX SIMD instructions (fast-scan) together with a customized data layout that stores neighbor codes contiguously, improving cache locality and enabling batched, vectorized distance evaluation during graph traversal. On the GPU side, there also exist ANNS solutions using a sin-gle GPU [4, 13, 21, 33, 57], out-of-core GPU [41, 58], and multi-GPU [23]. The state-of-the-art graph-based single-GPU solution is CAGRA [33], which redesigns graph-based ANNS around the GPU execution model: it builds a fixed-degree proximity graph well-suited to coalesced memory access and performs search with static pruning  dynamic pruning 
+
+> query
+> pruned
+> edge
+
+Figure 2: Static (query-agnostic) vs. dynamic (query-aware) pruning 
+
+a warp/thread-block-parallel traversal that processes many candi-dates and neighbors simultaneously, hiding memory latency through massive parallelism. We use it as one of our baselines in this paper. Our techniques apply to out-of-core and multi-GPU scenarios too. 
+
+## 2.3 Static and Dynamic Pruning in ANNS 
+
+Pruning reduces search space by eliminating unnecessary search paths. In graph-ANNS, neighbors are not equally important at each node expansion [23, 47], and thus the traversal is faster if we prune the less important neighbors, without compromising accuracy. Existing works [23, 42, 47, 53] have explored pruning for ANNS. As shown in Fig. 2, we classify them into static pruning , i.e., edges get pruned before the query time, and dynamic pruning , i.e., edges or neighbors are selected on-the-fly depending on their importance. 
+
+Static pruning . GraSP [53] identifies and removes redundant edges in similarity graphs. By utilizing an Annealable Similarity Graph (ASG) probabilistic model, GraSP learns which edges are critical for search queries and safely prunes the rest to reduce search la-tency without sacrificing accuracy. LEANN [47] implements a high-degree-preserving graph pruning strategy that retains critical hub nodes while removing redundant edges to significantly reduce index storage. This method facilitates a sparse, compressed representation for navigation and reconstructs vectors on-the-fly during search. 
+
+Dynamic pruning . PathWeaver [23] proposes a data-filtering tech-nique called direction-guided selection (DGS) to prune irrelevant search points, avoiding unnecessary memory accesses and expen-sive distance calculations. Instead of computing distances to all neighboring points of a current candidate, it uses lightweight di-rectional vectors to prune unpromising paths. More specifically, it calculates the directional relationship between the query and the current node, and compares this query-to-node direction against a direction table by counting the matching sign bits, a.k.a., matching score , for all neighbors. Neighbors with the highest score—meaning they are positioned logically in the direction of the target nearest neighbor—are selected. Nodes unaligned with the query’s direction relative to the current node are discarded from the candidate pool. 
+
+## 3 LIMITATIONS OF EXISTING GPU METHODS 
+
+While CAGRA [33] does not leverage quantized search as SymQG [12] does on CPU, directly applying quantized search for GPU, as Jasper and PathWeaver did, brings limited gain or even hurts GPU per-formance, as shown in Fig. 1. In this section, we identify the cause: less gain but a larger penalty from approximation, due to differ-ences between GPU and CPU architectures. Existing methods thus inevitably fall short because they have limited awareness of the hardware architecture §3.1 and the accuracy-work tradeoff §3.2. 
+
+## 3.1 Lack of Hardware Architecture Awareness 
+
+SymQG accelerates search on CPU using RaBitQ [11]. It estimates distances with quantized vectors and ranks beam entries using these estimates; exact distances are computed only when nodes are expanded. We refer to this method of leveraging quantization as 
+
+Q-rank (vs. our method Q-prune ; Q means Quantized ). Although 
+
+Q-rank reduces the cost of distance computation (DC) and brings speedups (1.5–4.5× reported) on CPUs, it is not effective on GPUs: In Fig. 1, the GPU implementation of Q-rank , i.e., Jasper, performs       
+
+> 3CPU RTX 4000 Ada L40S H200
+> 025 50 75 100
+> DRAM bandwidth utilization (%)  Peak DRAM bandwidth CPU RTX 4000 Ada L40S H200 57.6 GB/s 360 GB/s 864 GB/s 4.8 TB/s
+> ParlayANN SymphonyQG CAGRA Jasper
+
+Figure 3: DRAM bandwidth utilization for sift at 95% recall@100. 
+
+worse than the exact-distance GPU baseline, CAGRA. The reason is two-fold: (1) less gain and (2) a larger penalty for convergence, on GPUs than on CPUs. Let us first explain the reduced gain, and delay the discussion on the penalty to §3.2. First, the GPU implementation does not inherit the full per-distance benefit observed on CPUs . SymQG is optimized around CPU-specific mechanisms: FastScan-style SIMD execution, cache-friendly neigh-bor layouts, and efficient lookup-based accumulation. On GPUs, exact DC already maps well to the hardware through many parallel threads, coalesced vector loads, and fused arithmetic operations. Quantization reduces the amount of vector data and arithmetic, but it is not free: it requires accessing compressed codes and auxiliary factors, performing lookup or bit-level operations, and accumulat-ing the estimated score. These operations may not utilize GPU lanes and memory bandwidth as efficiently as dense exact DC. Therefore, although quantized DC is still cheaper than exact DC, the relative per-candidate saving on GPUs is not necessarily as large as on CPUs, and cannot by itself guarantee an end-to-end speedup. Second, distance computation accounts for a smaller fraction of GPU search time than CPU search time . Beam search consists mainly of distance computation and beam management. GPUs accelerate vector distance computation well through massive thread-level parallelism and wide memory bandwidth. In contrast, beam opera-tions such as sorting, merging, and candidate management are less GPU-friendly. As a result, replacing exact distances with cheaper estimates has a smaller end-to-end impact on GPUs than on CPUs, as also reflected by the profiling breakdown in Fig. 15. Except for the reduced gain on GPU, we find that Jasper’s method also yields GPU hardware underutilization. As shown in Fig. 3, ParlayANN and SymQG have similar CPU bandwidth utilization, as CPU bandwidth is relatively small and easy to saturate. On GPU, however, Jasper achieves very low bandwidth utilization: 18%, 5% and 5% on RTX 4000 Ada, L40S and H200 GPUs, respectively. This is because quantization reduces the amount of exact vector access and candidate work per expansion. Existing methods use fixed search strategies and are fundamentally unable to adapt to different GPUs. Lastly, a specific limitation in PathWeaver is its tremendous space overhead due to the use of sign-bits. The sign-bits are used to check how much the direction between the parent (i.e., expander) node 𝑢 
+
+and its child (i.e., neighbor) aligns with the direction between 𝑢 and the query 𝑞 . Thus, this method requires storing the sign-bits for every edge in the graph, i.e., the space overhead is 𝑂 (| 𝐸 |) . Table 4 shows its prohibitive index sizes, and Fig. 12 shows that it often runs out of memory for large datasets. 
+
+Takeaway. A CPU-oriented accuracy-work tradeoff does not work directly on GPU. Existing methods overlook the difference between GPU and CPU, and the difference across various GPU models. This leaves GPU hardware underutilized and hurts performance. Base PathWeaver Jasper Q-prune Q-prune-spec   
+
+> 015 30 45 60
+> # of distance computations ( 10 6) exact distance quantized distance # iterations
+> 060 120 180 240
+> # iterations / query
+
+Figure 4: Distance computations on sift at 95% recall@100. Base is CAGRA. Q-prune and Q-prune -spec are our proposed methods. 
+
+## 3.2 Suboptimal Accuracy-Work Balance 
+
+Quantized search is not free. In particular, we find that quantized beam ranking can significantly slow convergence . Beam ordering determines which node is expanded next. When quantized distances perturb this ordering, the search may follow a suboptimal traversal path and require more iterations to reach the same recall. Fig. 4 shows this effect with the number of exact and quantized distance computations (DCs) and the number of iterations: Jasper (using 
+
+Q-rank ) reduces exact DCs, but it performs many more quantized DCs and requires more iterations. Fig. 5a further details this behavior: Q-rank converges much more slowly than the exact-distance Base method when measured by search iterations. Each additional iteration also incurs beam-management work, since the candidate buffer must be sorted and merged back into the beam. On CPUs, the much cheaper quan-tized DC can compensate for these extra iterations, as shown in Fig. 5b. On GPUs, the smaller per-distance saving and higher beam-management overhead can outweigh the benefit. PathWeaver [23] scores the candidate neighbors and prunes low-score candidates before exact distance computation. It computes a sign-bit matching score that estimates whether a neighbor lies in the direction from the current node toward the query, as illustrated in Fig. 2. It also introduces a cool-down phase at the end of the search, where pruning is disabled in certain percent of iterations to maintain accuracy. This method can reduce work in ‘easy’ settings, such as low top-𝑘 (10) targets or high-degree (64) graphs. However, it performs poorly for the ‘hard’, e.g., high-recall settings. Fig. 6 reports PathWeaver’s QPS under different pruning config-urations collected from a parameter sweep. First, PathWeaver’s per-formance is very sensitive to pruning configurations: gist reaches its highest QPS at 75% prune ratio and 10% cooldown, while turing 
+
+peaks at 37.5% prune ratio and 70% cooldown. The QPS gap be-tween the best and worst configuration is 1 .9× for gist and 9 .6× for 
+
+turing . The best combination varies greatly across workloads, and 0 50 100 150 200 250 
+
+> Iteration
+> 025 50 75 100
+> Recall@100 (%)
+> ParlayANN Q-rank Q-prune
+
+(a) Convergence speed 90 95 100  
+
+> Recall@100 (%)
+> 310 30
+> QPS (10 3)
+> ParlayANN Q-rank Q-prune
+
+(b) QPS–recall on CPU 
+
+Figure 5: The accuracy-work tradeoff on deep at 95%. (a) Q-rank 
+
+slows convergence due to quantized beam ranking; (b) Q-rank is faster than Q-prune on CPU because CPUs can absorb slower conver-gence through much cheaper distance estimates, but GPUs cannot.              
+
+> 437.5% 50% 62.5% 75% 87.5%
+> Prune ratio
+> 810 12 14 16
+> QPS (10 3) gist
+> 37.5% 50% 62.5% 75% 87.5%
+> Prune ratio
+> 10 20 30 40
+> QPS (10 3) turing
+> Cooldown 10% 30% 70% CAGRA Optimal config
+
+Figure 6: PathWeaver QPS on gist and turing at 95% recall@100, degree △ = 32 , under different pruning configurations. 
+
+a sub-optimal configuration may yield large QPS loss. PathWeaver thus requires a parameter sweep to find the best combination for every workload, which is impractical. Moreover, this method is non-robust. Even with the best configuration, PathWeaver still can-not always outperform CAGRA (star in Fig. 6). As the reliability of its scoring varies across workloads, for turing , it has to prune conservatively and enable a long cooldown phase; otherwise a high prune ratio would significantly perturb the accuracy. It thus barely reduces distance computations, while still paying the overhead of computing scores, which is also a poor accuracy-work balance. 
+
+Takeaway. Quantization remains useful on GPUs, but using it to steer the beam or for low-rank scoring is risky. Existing methods fail to balance accuracy and work in the search. 
+
+## 4 BALANCING ACCURACY AND EFFICIENCY 
+
+We first introduce an accuracy-aware hybrid-precision search strat-egy in §4.1 using exact distances in the beam and estimates only for pruning. As pruning leaves bandwidth underutilized, we introduce pruning-aware speculation in §4.2. Naively combining pruning and speculation leads to suboptimal performance (see Fig. 9). We thus develop adaptive autotuning in §4.3 that adjusts search online. 
+
+## 4.1 Accuracy-aware Hybrid-precision Search 
+
+Q-rank uses quantized distance to rank the beam, so approximation errors can disorder candidates and lead the search along suboptimal paths (Fig. 5a). This is less harmful on CPUs, where quantized dis-tance is much cheaper and can compensate for extra iterations. On GPUs, the per-distance benefit is smaller, and beam-management overhead is more visible, so slower convergence can offset the sav-ings from quantization. Thus, we propose the Q-prune method: 
+
+approximation filters, while exact distances navigate . Beam ranking and expander selection are precision-critical since ordering errors can redirect the traversal. Neighbor pruning is more error-tolerant because it only filters local candidates before exact evaluation. Fig. 7 summarizes the design of fastGANN. Each search iter-ation has four components. First, ❶ it speculatively expands up to 𝜃 promising beam nodes to expose sufficient GPU parallelism. Second, ❷ it uses quantized estimates as an approximate filter to prune unlikely neighbors. Third, ❸ it computes exact distances only for surviving candidates and uses them to update and rank the beam. Finally, ❹ a Phase-adaptive controller adjusts the pruning ratio 𝜌 and speculation degree 𝜃 online. fastGANN separates the precision requirements of different search stages. During neighbor selection ❷, it uses quantized estimates only as pruning scores. Dur-ing beam update and expander selection ❸, it uses exact distances. This hybrid-precision strategy avoids using approximate scores to steer the traversal, while still reducing exact distance computations. As shown in Fig. 5a, unlike Q-rank , Q-prune preserves nearly the same iteration-level convergence as the baseline ParlayANN. As shown in Fig. 4, this design occupies a different point in the work–accuracy trade-off from prior methods. CAGRA-style search computes exact distances for every candidate, preserving accuracy but paying the full scoring cost. PathWeaver uses a very cheap sign-bit score for pruning, but the score can falsely discard useful candidates. Q-rank uses quantized distances for beam ranking, re-ducing exact work but perturbing traversal decisions. fastGANN (Q-prune ) keeps the beam exact and uses quant-code only for prun-ing, reducing exact work without sacrificing traversal quality. 
+
+The same trade-off is not necessarily optimal on CPUs . As shown in Fig. 5b, both Q-rank and Q-prune outperform the CPU baseline, but Q-rank is faster. This is because CPUs benefit more from re-placing exact distances with quantized estimates: the quantized distance path in SymphonyQG is heavily optimized with FastScan-style SIMD execution. Thus, on CPUs it is often worthwhile to use quantized distances more aggressively, even if doing so drastically increases the number of iterations. On GPUs, the more performant and robust strategy is to keep exact distances for traversal-control decisions and use quantization only for pruning. 
+
+Adaptive quant-code . To avoid the large space overhead suffered by PathWeaver, we use per-node, instead of per-edge, quant-code, similar to IVF-RaBitQ [36] and Jasper [30]. Unlike them, which use a fixed number of bits 𝑁 𝐵 across datasets, we develop an adaptive rule: For a dataset with dimension D, we use the smallest 𝑁 𝐵 that minimizes its inner-product estimation error, and pick 𝑁 𝐵 ∈ { 1, 2, 4}
+
+to pack the quantized code evenly into 32-bit words. We adopt the empirical error formula of extended RaBitQ [9]: with more than 99.9% probability the absolute error of the estimated inner product satisfies 𝜖 < 𝑐 𝜖 · 2−𝐵 /√D, where 𝑐 𝜖 = 5.75. We set 𝜖 = 0.1, where accuracy does not degrade for low-dim data while not wasting bits on high-dim data. Based on this model, the best value of 𝑁 𝐵 = 1for D ≥ 827, 𝑁 𝐵 = 2 for 207 ≤ D < 827, and 𝑁 𝐵 = 4 for D < 207, which aligns with our observed best 𝑁 𝐵 from exhaustive sweeps. 
+
+Coalescing adaptive quant-code. Accesses to the per-node quan-tized code are randomly spread across the whole codebook, due to the random graph traversal. To coalesce the accesses on the GPU for our adaptive quant-code, fastGANN divides the warp into sub-warps of 𝐿 ∈ { 1, 2, 4, 8} lanes, chosen according to the code length, and assigns one neighbor’s code to each sub-warp. The lanes of a sub-warp load consecutive 16-byte chunks of the same neighbor’s quantized code, so each neighbor’s load is coalesced within the sub-warp. fastGANN issues 4–8 × fewer code load instructions than Jasper’s fixed 8-lane sub-warps with 4-byte loads and avoids having idle lanes when a neighbor’s code is smaller than 32-byte. To control pruning aggressiveness, fastGANN uses a pruning ratio 𝜌 , which specifies the fraction of neighbors filtered before exact evaluation. The best 𝜌 changes across datasets, recall targets, and search phases. §4.3 describes how to adjust 𝜌 online. 
+
+## 4.2 Hardware- and Pruning-aware Speculation 
+
+§3.1 shows GPU underutilized with pruning. Speculative expansion 
+
+can be used to increase parallelism and GPU utilization. Standard   
+
+> 5query expander candidate quantized code quantized distance raw vector exact distance search path current step
+> Speculative expansion 1Quantized candidate pruning 2Exact distance computation and beam ranking 3
+> Phase 1 Phase 2 Phase-adaptive controller 4
+
+Figure 7: fastGANN overview. ❷ quantized estimates (e.g., RaBitQ, TurboQuant) prune neighbors; ❸ exact distances rank the beam and select future expanders. ❶ Speculation consumes the parallelism exposed by pruning, and ❹ a Phase-adaptive controller tunes 𝜌 and 𝜃 online. 
+
+beam search expands the best unexpanded beam node at each itera-tion. This greedy strategy gives a fast traversal path, but it serializes node expansion. Speculation [24] relaxes this order by expanding multiple promising beam nodes at once. We denote the number of expanded nodes per iteration by the speculation degree 𝜃 .Prior work on CPU [35] shows performance gains using specula-tion for small-batch search, where a single query does not saturate hardware resources. In large-batch GPU search, however, specula-tion alone is ineffective since large-batch search already exposes substantial inter-query parallelism and is bandwidth-bound. In Fig. 8a, increasing 𝜃 from 1 to 8 monotonically reduces QPS. Fig. 8b explains why: the GPU is already bandwidth-bound, so additional expansion parallelism does no help. On larger 𝜃 , speculation gen-erates many candidates, increasing on-chip buffer pressure and beam-management overhead. The search then spends more time processing candidates rather than making useful traversal progress. Our hybrid-precision pruning changes this balance. By filter-ing candidates before exact vector access, Q-prune reduces mem-ory traffic and exact distance work, creating spare bandwidth and candidate-buffer capacity. fastGANN uses this opportunity to en-able speculative expansion. Pruning and speculation compensate for each other’s limitations. Pruning alone reduces work but may leave GPU resources underutilized. Speculation alone increases parallelism but can flood the candidate buffer with low-value work. Combining them makes speculation work-efficient: pruning limits the candidates generated by each speculative expander, while spec-ulation uses the saved bandwidth to expand multiple promising beam nodes per iteration. Thus, it reduces unnecessary distance computations and also the number of sequential expansion rounds. Our speculation (Fig. 7 ❶) is also aware of hardware architectures to better leverage bandwidth offered in various GPU models. In Fig. 3, we see that Jasper is oblivious to the peak bandwidth offered by different GPU architectures, thus causing even lower utilization on higher-bandwidth GPUs like H200. To address this, our adaptive 96 97 98         
+
+> Recall@100 (%)
+> 1.75 22.25 2.5 2.75
+> QPS (10⁵)
+> θ= 1
+> θ= 2
+> θ= 3
+> θ= 4
+> θ= 5
+> θ= 6
+> θ= 7
+> θ= 8
+
+(a) Recall–QPS as 𝜃 from 1 to 8. 1 2 3 4 5 6 7 8  
+
+> Speculation degree θ
+> 20 30 40 50 60 70 80 90 100
+> Utilization (%)
+> DRAM throughput SM throughput
+
+(b) DRAM and SM utilization vs. 𝜃 .
+
+Figure 8: Speculation alone provides no benefit on GPU: under band-width saturation, a larger speculation degree 𝜃 adds redundant work and beam-management pressure without creating useful parallelism. 
+
+control in §4.3 takes hardware capability into consideration and adjusts the speculation degree 𝜃 accordingly without tuning. Algorithm 1 shows the search algorithm. It starts from a seed node 𝑠 , computes its exact distance to the query, and inserts it into the beam 𝑄 (Lines 3–5). The beam has capacity 𝑀 and is always ranked by exact distance. At each iteration, the controller selects the speculation degree 𝜃 and pruning ratio 𝜌 (Line 8). It then selects up to the top-𝜃 unexpanded beam nodes as expanders (Line 10). Each expander is processed in two stages. First, fastGANN collects unvisited neighbors and computes quantized distances for them (Lines 14–17). It keeps only the top 𝑚 = ⌈( 1 − 𝜌 )Δ⌉ neighbors (Line 12) according to the estimated distances (Line 17). When the beam is already full, it also applies a lightweight threshold filter: candidates whose estimated distance is worse than the beam tail are unlikely to enter the bounded beam and can be skipped (Line 19). This second-level pruning further reduces exact distance work with negligible recall impact in our experiments. Second, fastGANN computes exact distances for the surviving candidates (Lines 21–23), 
+
+Algorithm 1 Hybrid-precision, Parallelism-aware Vector Search  
+
+> 1:
+
+Input: query 𝑞 , embeddings 𝐸 , graph 𝐺 of degree Δ, beam size 𝑀  
+
+> 2:
+
+Output: Approximate 𝑘 nearest neighbors of 𝑞  
+
+> 3:
+
+Select a seed node 𝑠 from 𝐺 as the start point  
+
+> 4:
+
+𝑄 ← ∅ ⊲beam of capacity 𝑀 ≥ 𝑘 , sorted by distance to 𝑞  
+
+> 5:
+
+mark 𝑠 as visited; 𝑑 𝑠 ← Dist( 𝐸 [𝑠 ], 𝑞 ); 𝑄 .insert( 𝑠, 𝑑 𝑠 ) ⊲insert seed  
+
+> 6:
+
+𝜌 ← 𝜌 0; d 0 ← d1 ← 𝑑 𝑠 ; 𝑆 ← false ⊲𝑆 indicates Phase 1 or 2  
+
+> 7:
+
+while exists unexpanded nodes in 𝑄 do  
+
+> 8:
+
+𝜃 , 𝜌 ← UpdateParam( 𝑄 , 𝑆 , 𝜌 , d 0, d 1, 𝑑 𝑠 ) ⊲Algorithm 2  
+
+> 9:
+
+𝐶 ← ∅ ⊲candidate set  
+
+> 10:
+
+𝑊 ← { 𝑤 ∈ 𝑄 | 𝑤 is unexpanded }𝜃 ⊲up to top-𝜃 expanders  
+
+> 11:
+
+parallel for each vertex 𝑤 ∈ 𝑊 do ⊲speculation  
+
+> 12:
+
+𝑚 ← ⌈ ( 1 − 𝜌 )Δ⌉ ⊲# candidates after pruning  
+
+> 13:
+
+mark 𝑤 as expanded  
+
+> 14:
+
+𝑈 ← { 𝑣 ∈ N (w) | 𝑣 is unvisited } ⊲collect candidates  
+
+> 15:
+
+if |𝑈 | > 𝑚 then  
+
+> 16:
+
+for each 𝑣 ∈ 𝑈 do  
+
+> 17:
+
+ˆ𝑑 𝑣 ← QuantDist (𝑞, 𝑣 ) ⊲quantized distance  
+
+> 18:
+
+if 𝑄 .tail != NULL then  
+
+> 19:
+
+𝑚 ← max(1, min( 𝑚 , | {𝑣 ∈ 𝑈 | ˆ𝑑 𝑣 < 𝑄 [𝑘 ].𝑑 }|))  
+
+> 20:
+
+𝑈 ← Top 𝑚 (𝑈 ) by ˆ𝑑 ⊲candidate pruning  
+
+> 21:
+
+for each 𝑢 ∈ 𝑈 do  
+
+> 22:
+
+mark 𝑢 as visited ⊲deduplicate using atomics  
+
+> 23:
+
+𝑑 𝑢 ← Dist (𝐸 [𝑢 ], 𝑞 ) ⊲exact distance  
+
+> 24:
+
+𝐶 𝑤 ← 𝑈 ⊲local candidate buffer  
+
+> 25:
+
+𝐶 ← Ð𝑤 ∈𝑊 𝐶 𝑤 , sort 𝐶 by 𝑑 𝑢  
+
+> 26:
+
+merge 𝐶 with 𝑄 , and 𝑄 keeps the closest 𝑀 nodes  
+
+> 27:
+
+d0 ← d1, d 1 ← d( 𝑄 .head) ⊲update distance progress  
+
+> 28:
+
+return first 𝑘 nodes in 𝑄           
+
+> 696 97 98 99 100
+> Recall@100 (%)
+> 23
+> QPS ( 10 6)
+> (a) Sift, L40S
+> 94 95 96 97 98 99
+> Recall@100 (%)
+> 235
+> QPS ( 10 5)
+> (b) Turing, H200
+> Static θ=8 Static θ=32
+
+Figure 9: Static setting comparison between 𝜃 = 8 and 𝜃 = 32 . Neither setting always performs the best across various datasets and GPUs. 
+
+merges them into the beam, and keeps only the closest 𝑀 nodes (Line 26). The beam-head distance is then recorded as the online progress signal for autotuning (Line 27). 
+
+## 4.3 Adaptive Parameter Tuning 
+
+By coupling pruning and speculation, fastGANN exposes two runtime knobs: pruning ratio 𝜌 and speculation degree 𝜃 . The best values vary across datasets, recall targets, GPU models, and search phases, motivating an adaptive controller. As shown in Fig. 9, the best 𝜃 is 8 for sift on L40S GPU, while 32 is the best for turing 
+
+on H200 GPU. Fixing 𝜃 =32 causes a 28% slowdown on the left, while setting 𝜃 =8 loses 24% performance on the right. This means a naive combination of pruning with speculation is insufficient: any fixed combination of 𝜌 and 𝜃 that works best for one workload and hardware configuration may perform poorly in another. Here is the tradeoff. Increasing 𝜌 reduces exact-distance work, but if pruning becomes too aggressive, useful candidates are re-moved and more expansions are needed. Increasing 𝜃 reduces se-quential beam-management rounds, but once GPU bandwidth or candidate-buffer capacity is saturated, more parallelism is not ben-eficial, while redundant work and queue overhead increase. There-fore, for each workload and search phase, there is a balance among pruning ratio, speculation, and hardware capability. We propose a bounded phase-adaptive controller (Fig. 7 ❹) to determine 𝜌 and 𝜃 without sweep-tuning used in PathWeaver. Our design has two features. First, it is phase-adaptive , based on the two-phase behavior 1 observed in prior work [54]. Second, it is bounded by safety guards, ˆ 𝜌 and ˆ𝜃 , to avoid overly aggressive search. From our extensive experiments, we observe that accuracy is sensitive in Phase-1, as aggressive pruning may perturb the path; speculation may delay progress by expanding lower-priority nodes. In Phase-2, more aggressive pruning and speculation are beneficial because many candidates are locally redundant. Thus, the controller starts with a conservative 𝜌 and 𝜃 =1 to preserve traversal quality, gradually increases pruning, and enables speculation when stepping into Phase-2. This avoids per-workload tuning while preventing overly aggressive pruning or speculation from hurting recall. For pruning, the controller uses a simple progress-based confi-dence model. At the beginning of the search, the seed node is far from the query, so the controller has low confidence that pruning a neighbor will not remove a useful path toward the query. As the beam head moves closer to the query, the search becomes more localized, and pruning becomes safer. We therefore treat distance progress as a proxy for confidence: larger reductions in the beam-head distance allow the controller to increase the pruning ratio  
+
+> 1In Phase-1, the traversal navigates from the seed toward the query’s neighborhood; In Phase-2, the search focuses on collecting candidates in the query neighborhood. dnew
+> dold
+> dseed
+> query
+> seed
+> ρ0
+> ρold
+> ρnew
+> ρmax
+> ρmax - ρ0
+> ρδin one step
+> ... ρ-stepping
+> algorithm
+
+Figure 10: 𝜌 -stepping (left) is driven by distance progress (right). 
+
+more aggressively. Let d 𝑜𝑙𝑑 and d 𝑛𝑒𝑤 be the beam-head distances in two consecutive iterations, and let d 𝑠𝑒𝑒𝑑 be the initial seed distance. Since the beam is ranked by exact distance, beam-head progress is a reliable signal. We update 𝜌 𝑛𝑒𝑤 = 𝜌 𝑜𝑙𝑑 + ( ˆ𝜌 −𝜌 0) · ( d𝑜𝑙𝑑 −d𝑛𝑒𝑤 )/ d𝑠𝑒𝑒𝑑 
+
+clipped by ˆ 𝜌 . Once the search enters Phase-2, it directly uses ˆ 𝜌 .With this design, we can simply pick insensitive 𝜌 0=1- 16  
+
+> Δ
+
+and 
+
+𝜃 0=1, as confirmed by our sensitivity study in Fig. 16. We also observe that ˆ 𝜌 =1- 4 
+
+> Δ
+
+always works optimally or near-optimally, thus avoiding tuning. The next question is how to determine ˆ𝜃 . For this, we build the following model to predict it before the search starts: ˆ𝜃 = S( 𝑀, Δ) = arg min 
+
+ 𝛼 𝜃 · 𝑄 res (𝜃 ) +
+
+
+
+1 + 𝜃 𝑀 
+
+ 𝛽 𝐵 
+
+
+
+(1) where 𝛼 is an empirical constant 2 for the fixed cost of one itera-tion, 𝑄 res (𝜃 ) = min (𝑁 SM 𝑛 CTA (𝜃 ), 𝑁 𝑞 ) is the number of concurrent resident queries on the GPU, evaluated from the number of SMs 
+
+𝑁 SM , the resident thread blocks per SM 𝑛 CTA (𝜃 ) at the given 𝜃 , and the batch size 𝑁 𝑞 . 𝑀 is the beam size. 𝛽 is the number of DRAM bytes one expander reads: the quantized codes for all Δ neighbors, and the raw vectors for only (1 − ˆ𝜌 )Δ pruning survivors. 𝐵 is the GPU’s peak DRAM bandwidth. arg min evaluates the cost of each candidate 𝜃 at its own residency 𝑄 res (𝜃 ) and keeps the cheapest. Our model is derived by balancing the two effects of speculation: expanding 𝜃 parents per iteration cuts the number of iterations, but some of those expansions are redundant and incur extra cost. 
+
+Iteration Counts Drop. Let 𝐸 be the number of node expan-sions that Phase-2 needs with 𝜃 = 1, which also takes 𝐸 iterations. Expanding 𝜃 parents per iteration makes roughly 𝜃 /𝑀 fraction 3 of expansions redundant, which increases the total number of node expansions in Phase-2 to about 𝐸 (1 + 𝜃 /𝑀 ), while the number of iterations drops from 𝐸 to 𝐸 (1 + 𝜃 /𝑀 )/ 𝜃 .
+
+Time Per Iteration Grows. Each iteration costs a fixed constant 
+
+𝛼 plus the cost of its 𝜃 expanders. Since compute overlaps with memory access and all 𝑄 res (𝜃 ) resident queries share the GPU memory bandwidth 𝐵 , expansion time is dominated by its memory access, and each expander costs a query 𝑇 var (𝜃 ) = 𝑄 res (𝜃 ) 𝛽 /𝐵 . An iteration thus takes 𝛼 + 𝜃 𝑇 var (𝜃 ).
+
+Balance Both Sides. The Phase-2 search time is the number of Phase-2 iterations times the time per iteration: 
+
+𝐸 (1 + 𝜃 /𝑀 )
+
+𝜃 (𝛼 + 𝜃 𝑇 var (𝜃 )) = 𝐸 
+
+ 𝛼 𝜃 + 𝛼 𝑀 +
+
+
+
+1 + 𝜃 𝑀 
+
+
+
+𝑇 var (𝜃 )
+
+
+
+.
+
+This approximates the serial cost of one query at a given 𝜃 . As GPU offers high inter-query parallelism, 𝑄 res number of queries can stay resident across SMs simultaneously, and the average cost per query is therefore the serial cost divided by 𝑄 res . 𝐸 and 𝛼 /𝑀 can be            
+
+> 2𝛼 captures sort, merge overheads in a search iteration that is independent of expander count. We find 𝛼 =2𝜇 s works well empirically.
+> 3𝜃 >1 may expand nodes that 𝜃 =1 would never pick, which incurs wasted work. The waste grows with 𝜃 as more suboptimal expanders are picked, and drops with 𝑀 as a larger beam can retain more nodes and is less likely to kick out unexpanded nodes.
+> 7
+
+Algorithm 2 Bounded Phase-adaptive Parameter Tuning  
+
+> 1:
+
+ˆ𝜃 ← S ( 𝑀, Δ) ⊲input- & hardware-aware selection, Eq. (1)  
+
+> 2:
+
+𝜌 0 ← 1 − 16  
+
+> Δ
+
+, 𝜃 0 ← 1, ˆ 𝜌 ← 1 − 4 
+
+> Δ
+
+⊲insensitive parameters  
+
+> 3:
+
+procedure UpdateParam( 𝑄 , ref 𝑆 , 𝜌 ′, dist 𝑜𝑙𝑑 , dist 𝑛𝑒𝑤 , dist 𝑠𝑒𝑒𝑑 ) 
+
+> 4:
+
+if 𝑆 = true then ⊲Phase 2  
+
+> 5:
+
+𝜃 ← ˆ𝜃 ⊲speculation enabled  
+
+> 6:
+
+𝜌 ← ˆ𝜌  
+
+> 7:
+
+else ⊲Phase 1  
+
+> 8:
+
+𝑆 ← PhaseChanged( 𝑄 ) 
+
+> 9:
+
+𝜃 ← 𝜃 0 ⊲speculation disabled  
+
+> 10:
+
+𝜌 ← min 
+
+
+
+ˆ𝜌, 𝜌 ′ + ( ˆ𝜌 − 𝜌 0 ) · dist old −dist new 
+
+> dist seed
+
+
+
+⊲𝜌 -stepping  
+
+> 11:
+
+return 𝜃 , 𝜌  
+
+> 12:
+
+procedure PhaseChanged( 𝑄 ) ⊲𝐼 𝑚𝑎𝑥 =4, empirical and insensitive  
+
+> 13:
+
+if 𝑄 .head unchanged for 𝐼 𝑚𝑎𝑥 iterations then return true  
+
+> 14:
+
+else return false 
+
+dropped as 𝜃 -independent constants: 𝛼 𝜃 ·𝑄 res (𝜃 ) +
+
+
+
+1 + 𝜃 𝑀 
+
+ 𝛽 𝐵 ; so the model captures two 𝜃 -dependent terms of the query cost, using only quantities known before launch: the per-iteration fixed work, which can be amortized over 𝜃 expanders and 𝑄 res concurrent queries, and the memory traffic, which grows with 𝜃 due to redundant expansions. We select the 𝜃 as Eq. (1) with the lowest average cost. In our implementation, given a thread block size, we assume 𝑊 
+
+is the number of warps in the block. To balance the workload across warps, we choose only 𝜃 that is a multiple of 𝑊 , and empirically, 
+
+𝜃 ∈ [𝑊 , 8𝑊 ] always covers the optimal option. Across 108 (6 GPU 
+
+× 3 degree × 6 dataset) workloads, our ˆ𝜃 predicted by Eq. (1) picks the best or second-best 𝜃 (obtained from exhaustive sweeps) for 93% of the cases, and has at most 11.6% QPS loss relative to the best 
+
+𝜃 ’s QPS, while fixed 𝜃 suffers from 17.8% to 41.3% in the worst case. In summary, 𝜃 0=1 is insensitive (Fig. 16). Our 𝜌 stepping design makes 𝜌 0 and ˆ 𝜌 insensitive, thus we pick 𝜌 0=1- 16  
+
+> Δ
+
+and ˆ 𝜌 =1- 4 
+
+> Δ
+
+. We determine ˆ𝜃 using Eq. (1). Algorithm 2 shows the controller details. 
+
+## 4.4 Scalability support 
+
+Multi-GPU support . We extend fastGANN to support multi-GPU. For fairness, we use the same partitioning method as in cuVS: given 
+
+𝑛 GPUs, the dataset is randomly partitioned into 𝑛 equally sized shards. A graph is then constructed for each shard and loaded into a GPU’s memory. At query time, all queries are copied to all GPUs, and independent searches are performed in parallel. Once done, the results from all shards are merged to generate the final results. 
+
+Out-of-core support . We extend fastGANN to out-of-core GPU setting by adding on-demand CPU-to-GPU fetch support. We in-troduce two optimizations to reduce PCIe data transfer overhead. 
+
+(1) Pruning-aware caching : The GPU memory is used as a cache of the CPU memory. In addition to search states, we allocate GPU 
+
+Table 1: Comparing node scoring methods for out-of-core caching on RTX4000 Ada, at 95% recall@100. SVF: SVFusion; 𝛿 𝑖𝑛 : in-degree.                           
+
+> sift100M deep100M spacev100M turing100M
+> SVF 𝛿 𝑖𝑛 Ours SVF 𝛿 𝑖𝑛 Ours SVF 𝛿 𝑖𝑛 Ours SVF 𝛿 𝑖𝑛 Ours hit rate (%) 62.0 66.4 76.8 44.2 46.6 59.0 69.7 74.1 85.1 39.8 41.6 43.3
+
+memory to statically cache partial input data, in this priority order: quantized code, hot vectors (nodes) and their neighbor lists, cold vectors and their neighbor lists. Except for entry nodes and high in-degree nodes, hot nodes are identified using pruning-aware scoring: let p𝑣 be the number of incoming 2-hop paths ending at 𝑣 , in which each hop is among the top-𝑥 (𝑥 set to Δ/2 empirically) out-edges of its parent node. The more such paths lead to 𝑣 , the more likely 𝑣 will be visited, and we cache nodes in decreasing order of p𝑣 . We choose 2-hop so that the parent on the path itself is also reachable after pruning, which provides a better estimate than 1-hop only. More than 2-hop brings no further gain. As shown in Table 1, across the 100M datasets on RTX4000 Ada (20GB GDDR6) GPU, our scoring method improves the cache hit rate by 3–15% over SVFusion’s method, and improves fastGANN QPS by 1 .25 × on average. 
+
+(2) Pruning-aware fetch : We first introduce coupled vector-list fetch , i.e., when a neighbor node 𝑣 survives pruning and misses in the cache, we fetch its raw vector, along with its neighbor list (i.e., prefetched and buffered). This hides the latency when the list is needed later. For even more PCIe-bound cases (cache is too small), a survivor node 𝑣 that misses in the cache is inserted into the beam with key ˆ𝑑 − 𝜖 ( ˆ𝑑 is the quantized distance, 𝜖 is the error bound), flagged as ‘estimated’, and we fetch nothing yet. Its raw vector and neighbor list is only fetched when 𝑣 is selected as an expander. Across all 1B datasets, this saves 30%-40% of the DRAM reads. 
+
+## 5 EVALUATION 
+
+Table 2 summarizes the datasets used in our evaluation. By default, we use SymphonyQG graph [12] with degree Δ=32, top-𝑘 =100, and RaBitQ. Index sizes are detailed in Table 4. We include a sensitivity study for various quantizers in Table 7, graph types in Fig. 16a, Δ
+
+and 𝑘 in Table 8. We evaluate on various NVIDIA GPUs in Table 3. CPU results are collected on an AMD Ryzen 7 9700X 8-core pro-cessor with 186 GB system memory. We report search quality as recall (the fraction of ground-truth nearest neighbors returned) and performance/throughput as queries per second (QPS). 
+
+Baselines. We compare against CAGRA [33], PathWeaver [23] and Jasper [30] on the GPU. We use default configurations for CAGRA and Jasper. PathWeaver requires parameter sweeps, and we report the best configuration per dataset. Our reported QPS covers the GPU-side search, including query quantization and LUT preparation. Base vectors and the index are loaded once at startup and amortized across all queries, while query and result transfer times are negligible (1%) with respect to end-to-end time and are overlappable with computation; these costs are identical for all GPU-resident baselines and therefore do not affect the relative comparison. We compare end-to-end performance in §5.1 and index sizes in §5.2. We explain performance attribution via ablation study in §5.3, and include a detailed analysis and sensitivity study in §5.4. 
+
+Table 2: Input datasets from [37]. Dataset #Base 𝑁 Dim D #Query DType Distance                                 
+
+> sift 1M, 100M, 1B 128 10K, 100K, 100K float, uint8, uint8 L2
+> deep 1M, 100M, 1B 256, 96, 96 1K, 100K, 100K float L2
+> turing 1M, 100M, 1B 100 100K float L2
+> spacev 1M, 100M, 1B 100 29K, 88K, 88K float, int8, int8 L2
+> t2i 1M, 100M, 1B 200 100K float IP
+> gist 1M 960 1K float L2
+> 890 95 100 10 5
+> 10 6
+> L40S QPS
+
+sift   
+
+> 90 95 100 10 5
+> 10 6
+
+deep   
+
+> 90 95 100 10 4
+> 10 5
+> 10 6
+
+turing   
+
+> 90 95 100 10 5
+> 10 6
+
+spacev   
+
+> 90 95 100 10 5
+> 10 6
+
+t2i   
+
+> 90 95 100 10 4
+> 10 5
+
+gist             
+
+> 90 95 100 10 5
+> 10 6
+> H200 QPS
+> 90 95 100 10 5
+> 10 6
+> 90 95 100 10 4
+> 10 5
+> 10 6
+> 90 95 100 10 4
+> 10 5
+> 10 6
+> 90 95 100 10 4
+> 10 5
+> 10 6
+> 90 95 100 10 4
+> 10 5
+> 10 6
+
+Recall@100 (%) CAGRA PathWeaver IVF-RaBitQ Jasper FastGANN Figure 11: Recall-QPS comparison of fastGANN against GPU baselines ( 𝑘 =100, degree Δ = 32 , Jasper uses per-node 4-bit RaBitQ). 
+
+## 5.1 End-to-end Search Performance 
+
+Fig. 11 compares fastGANN with baselines across 6 datasets. fast-GANN consistently achieves the best recall-QPS trade-off across all datasets and GPU models. At 95% recall@100, on L40S, fastGANN improves throughput over CAGRA by 5.0–9.1 × (geomean 6.5 ×), over the best-tuned PathWeaver configuration by 3.0–7.6 × (ge-omean 5.2 ×), over IVF-RaBitQ [36] by 7.3–25.3 × (geomean 12.8 ×), and over Jasper (4-bit RaBitQ by default) by 2.0–23.9 × (geomean 4.6 ×). On H200, fastGANN is on average 4.4 ×, 5.5 ×, 23.7 ×, and 11.0 × faster than CAGRA, PathWeaver, IVF-RaBitQ, and Jasper. IVF-RaBitQ is the fastest IVF-based solution. But since it is the only non-graph solution here, it is expected that its performance is the worst among all solutions. PathWeaver barely improves perfor-mance over CAGRA, because the 𝑘 =100 and degree Δ = 32 setting here is more challenging for accuracy preservation than the setting (𝑘 =10, Δ = 64) tested in the PathWeaver paper [23]. Please see Table 8 for various Δ and 𝑘 results. Other than performance, we find that manual tuning is a big burden for PathWeaver users. Across datasets and GPU models, Jasper exhibits unstable rela-tive performance against CAGRA. For high-dimensional datasets like gist , Jasper improves performance over CAGRA, due to the reduction in distance computations; it is still slower than fast-GANN, which achieves a better work-accuracy balance, plus, our speculation further boosts performance. On H200, Jasper is con-sistently slower than CAGRA. This is because H200 offers much higher bandwidth than other GPUs, while Jasper is oblivious to this and has extremely low bandwidth utilization. Note that Jasper is significantly slower on turing , which is a hard dataset where all methods need a large beam size (about 700) to reach 95% recall; for Jasper, a large beam size means high control overhead: every iteration they need a full sorting and deduplication on the whole beam. This cost grows dramatically as the beam size increases. 
+
+Table 3: fastGANN QPS speedup on various GPUs at 95% recall @100, averaged (geomean) across six 1M datasets. *Ada generation. RTX2K* RTX4K* A40 L40S A100 H200 
+
+vs. CAGRA 3.93 × 4.68 × 3.67 × 6.45 × 4.71 × 4.42 ×
+
+vs. PathW 3.65 × 3.82 × 2.80 × 5.17 × 4.42 × 5.45 ×
+
+vs. Jasper 4.38 × 4.24 × 3.37 × 4.62 × 13.72 × 10.96 ×1xA100 2xA100 4xA100 012    
+
+> QPS (10 6)
+> PathWeaver OOM  sift-100M
+> 2xA100 4xA100 01234567
+> QPS (10 5)
+> PathWeaver OOM
+> turing-100M
+> CAGRA PathWeaver Jasper FastGANN
+
+Figure 12: QPS on large datasets ( Δ=32, recall@100=95%). Jasper does not support multi-GPU. Each A100 GPU has 40G memory. 
+
+Table 3 shows the average (geomean) speedup across six 1M datasets on six different GPU models. We consistently observe sig-nificant speedups across GPU architectures. Note that fastGANN is 13.7 × and 11.0 × faster than Jasper on high-bandwidth GPUs, A100 and H200, thanks to our hardware-aware speculation. 
+
+## 5.2 Memory Usage and Large Datasets 
+
+Table 4 compares the memory consumption against baselines. CA-GRA is the baseline without quantized code. PathWeaver uses sign-bit code per-edge, which causes a significant index inflation over 
+
+Table 4: Index size (GiB), Δ=32. In addition to CAGRA’s base vectors and graph, PathWeaver adds (per-edge) 1-sign-bit code, Jasper uses 4-bit RaBitQ code, and ours adds variable-bit 1,2,4 RaBitQ code.                                                                                                                                                          
+
+> CAGRA PathWeaver Jasper fastGANN Dataset Base Graph Total Codes Total Codes Total Codes Total
+> sift 0.48 0.12 0.60 0.48 1.07 0.07 0.66 0.07 40.66
+> deep 0.95 0.12 1.07 0.95 2.03 0.13 1.20 0.07 21.14
+> turing 0.37 0.12 0.49 0.48 0.97 0.07 0.56 0.07 40.56
+> spacev 0.37 0.12 0.49 0.48 0.97 0.07 0.56 0.07 40.56
+> t2i 0.75 0.12 0.86 0.83 1.70 0.10 0.96 0.13 40.99
+> gist 3.58 0.12 3.70 3.58 7.27 0.45 4.15 0.13 13.82
+> sift100M 11.92 11.92 23.84 47.68 71.53 6.71 30.55 6.71 430.55
+> deep100M 35.76 11.92 47.68 35.76 83.45 5.22 52.90 6.71 454.39
+> turing100M 37.25 11.92 49.17 47.68 96.86 5.59 54.76 6.71 455.88
+> spacev100M 9.31 11.92 21.23 47.68 68.92 5.59 26.82 6.71 427.94
+> t2i100M 74.51 11.92 86.43 83.45 169.87 10.06 96.49 12.67 499.09
+> sift1B 119.21 119.21 238.42 476.84 715.26 67.06 305.47 67.06 4305.47
+> deep1B 357.63 119.21 476.84 357.63 834.47 52.15 528.99 67.06 4543.89
+> turing1B 372.53 119.21 491.74 476.84 968.58 55.88 547.62 67.06 4558.79
+> spacev1B 93.13 119.21 212.34 476.84 689.18 55.88 268.22 67.06 4279.40
+> t2i1B 745.06 119.21 864.27 834.47 1698.73 100.58 964.85 126.66 4990.93
+> 9
+
+CAGRA, e.g., 3 × for sift100M . Jasper and fastGANN use per-node RaBitQ code, and thus result in much smaller space overhead, e.g., 28% for sift100M and 14% for deep100M over CAGRA. Note that fastGANN varies the number of RaBitQ bits based on each dataset’s dimensionality, and thus can save space against Jasper on high-dimensional datasets like gist . Overall, fastGANN uses 35%– 58% less memory than PathWeaver, and only 3%–37% more mem-ory than CAGRA. On 100M datasets, fastGANN’s quant-codes are slightly ( ≤ 28%) larger than Jasper’s. fastGANN adopts the same Walsh–Hadamard rotation method from SymphonyQG, which pads the code dimension to a power of two with 16-byte alignment. In comparison, Jasper applies a dense 𝑑 × 𝑑 rotation at the raw di-mension and packs codes at 4-byte alignment. Using Jasper’s dense rotation and 4-byte-aligned codes lowers QPS by about 10%. On single L40S GPU, CAGRA graph construction takes 6263s for sift100M and 4947s for deep100M , while fastGANN codebook construction takes only 89s and 74s, about 1.5% of the graph con-struction time, so the codebook construction overhead is negligible. Fig. 12 shows performance on two 100M datasets (the other datasets are similar in trend). PathWeaver runs out of memory for sift100M with one A100 and for turing100M with two A100s, due to its excessive edge-wise code sizes. Jasper does not support multi-GPU and thus can not run turing100M . For both datasets, fastGANN achieves significant speedups over all baselines. For example, on sift100M , it outperforms Jasper by 11 .96 × on a sin-gle A100; it is 2.35 ×, 2.31 × and 2.17 × faster than CAGRA on 1, 2, and 4 GPUs, respectively; it outperforms PathWeaver by 2.16 ×
+
+and 2.36 × on 2 and 4 GPUs. On turing100M , fastGANN is 3.71 ×
+
+and 3.77 × faster than CAGRA on 2 and 4 GPUs, and 3 .24 × faster than PathWeaver on 4 GPUs. fastGANN also scales with GPUs: it achieves 0.84M, 1.33M, and 2.08M QPS for sift100M using 1, 2, and 4 GPUs. Note that for turing100M , CAGRA runs out of memory (OoM) with one A100, so we omit it. With 2×A100, across four 100M datasets ( t2i100M OoM for CAGRA), fastGANN is on av-erage (geomean) 2.92 × faster than CAGRA. With 4×A100, across all five 100M datasets, fastGANN is on average 3.02 × and 2.52 ×
+
+faster than CAGRA and PathWeaver. Our speedups over CAGRA on 100M datasets are slightly smaller than those on 1M datasets, because sift100M switches to uint8 from sift ’s float type, and 
+
+deep100M shrinks to 96 dim from deep ’s 256. We compare to out-of-core solutions in Table 5. In our evalu-ation, GustANN always outperforms the other out-of-core solu-tions [22, 41, 56], which we omit from reporting. We test on two GPU models, A100 (40G) and RTX4000 Ada (20G). We omit t2i100M 
+
+as GustANN does not support IP distances. Both fastGANN and GustANN are much faster than SVFusion because SVFusion does not leverage quantization. fastGANN is consistently faster than GustANN: 9.2 × and 3.2 × speedup on A100 and RTX4000 Ada, re-spectively. The speedups are smaller on RTX4000 Ada because 
+
+Table 5: QPS speedup of fastGANN over GustANN [20] and SVFu-sion [34] at 95% recall@100 over 100M datasets. 
+
+vs. GPU sift deep spacev turing Geomean GustANN A100 16 .73 × 10 .53 × 13 .28 × 3.07 × 9.21 ×
+
+RTX4000 3.00 × 3.43 × 2.81 × 3.72 × 3.22 ×
+
+SVFusion A100 34 .45 × 45 .89 × 67 .26 × 20 .61 × 38 .48 ×
+
+RTX4000 23 .15 × 31 .60 × 45 .37 × 17 .26 × 27 .51 ×
+
+Table 6: QPS at 95% recall@100 over 1B datasets on H200. CAGRA runs out of memory for t2i ; GustANN does not support IP distance. 
+
+sift deep spacev turing t2i 
+
+fastGANN 4 ×H200 1.47M 1.62M 0.90M 0.57M 16.2K vs. CAGRA 2.95 × 3.88 × 3.79 × 3.22 × OOM fastGANN 1 ×H200 71.3K 35.1K 16.9K 33.3K 5.7K vs. GustANN 2.35 × 2.00 × 1.52 × 1.28 × N/A 
+
+caching is not effective due to the limited GPU memory capacity. Nevertheless, we are still faster because GustANN uses PQ to rank the beam and thus converges much slower than our pruning. fastGANN scales to billion-scale datasets. Table 6 shows the QPS and speedups over CAGRA on 4 ×H200, and over GustANN on 1 ×H200. To the best of our knowledge, fastGANN is the first to achieve above 1M QPS for sift1B and deep1B at high recall. On average, fastGANN is 3.4 × faster than CAGRA on 4 GPUs and 1.7 × faster than GustANN on a single GPU. 
+
+## 5.3 Ablation Study 
+
+To attribute fastGANN’s improvement to its components, we include an ablation study. Upon Base which performs the same as CAGRA, we add either technique, Q-rank or Q-prune . Upon each of them, we further apply speculation to it. In Fig. 13 (a), dashed curves represent those that apply speculation on their non-speculative counterparts, e.g., red-solid is Base and red-dashed is Base +speculation. For all variants that require parameter tun-ing, we use their best hand-tuned configurations, and leave our autotuning ablation to Fig. 13 (b). First, Fig. 13 (a) shows that specu-lation is not effective for Base , because Base is already bandwidth-bound, and adding speculation would not gain. For both Q-rank 
+
+and Q-prune , however, speculation improves performance, while 
+
+Q-prune benefits more from it. This is expected as they both employ quantization, which reduces the accesses to the raw vectors, while 
+
+Q-prune prunes unpromising candidates, further reducing mem-ory accesses. These reductions thus provide spare bandwidth for speculation. Meanwhile, pruning alone can improve performance over Base , while Q-prune -speculate (green-dashed) further boosts it. This confirms that the combined design is robust: pruning controls the work introduced by speculation, while speculation restores the parallelism that pruning alone may remove. Fig. 13 (b) shows the ablation for parameter tuning strategies. We use the static-oracle (black-dashed) as the baseline, which manually 90 92 94 96 98 100      
+
+> Recall@100 (%)
+> 10 5
+> 10 6
+> QPS
+> (a) Search strategies
+> 90 92 94 96 98 100
+> Recall@100 (%)
+> 10 5
+> 10 6
+> QPS
+> (b) Tuning strategies
+> Base Q-rank Q-prune Base-speculation Q-rank-speculation Q-prune-speculation Static oracle Dynamic no-phasing + no ρ bound Dynamic phasing + no ρ bound Dynamic phasing + ρ bound
+
+Figure 13: Ablation of (a) search & (b) tuning strategies using sift .     
+
+> 10 0500 1000 1500
+> Mem throughput (GB/s)
+> 020 40 60 80 SM busy (%)
+> CAGRA PathWeaver Jasper FastGANN w/o spec FastGANN
+
+Figure 14: H200 GPU utilization for sift at 95% recall@100. 
+
+tunes all the combinations of the pruning ratio 𝜌 and the speculation degree 𝜃 , and picks the best. This baseline is apparently impractical, but it is only used here to show the benefit of our dynamic tuning strategies. Our online tuning strategy in §4.3 involves two key components: bounding and phase-adaptive. So the ablation first removes both and then adds them back one at a time. The naive dynamic strategy (brown curve) performs poorly as it has no phase awareness or bounding protection. The yellow curve adds back the phase awareness with adaptive control on 𝜃 and 𝜌 , which is lifted up close to static-oracle. Lastly, adding the bounds for 𝜃 and 𝜌 further improves performance since the bounds can protect accuracy from collapsing and avoid unnecessary extra work. 
+
+## 5.4 Detailed Profiling and Sensitivity Analysis 
+
+Fig. 14 shows GPU hardware utilization, collected from NSight pro-filer. First, we see that CAGRA is bandwidth-bound. Jasper improves SM utilization over CAGRA, but the DRAM bandwidth is highly underutilized. Also, applying speculation on Jasper (not shown) does not help much, because the convergence is still perturbed by the quantized beam ranking. fastGANN w/o spec (i.e., Q-prune )already improves memory throughput compared to Jasper. fast-GANN adds hardware-aware speculation on Q-prune , and further boosts it. This is expected as pruning can avoid accessing the raw vectors of those unpromising candidates, and thus more effectively leverage the DRAM bandwidth for loading really useful data. Fur-thermore, speculation helps better leverage the available bandwidth to simultaneously explore multiple expanders in Phase-2. On the right, we observe that Q-prune also improves the SM utilization compared to Jasper (i.e., Q-rank ), thanks to the better balanced computational work and memory accesses through pruning. Note that PathWeaver shows both high memory and compute throughput. Due to the poor estimation of its sign-bit, it has to prune very conservatively to achieve high recall, which requires lots of raw vector loading, and is eventually similar to CAGRA. Fig. 15 shows the search time breakdown on RTX4K and H200. We split the execution time into three parts: exact distance com-putation, quantized distance computation, and control/other (e.g., CAGRA PathWeaver Jasper FastGANN     
+
+> 01234
+> Search time (μs)
+> RTX 4000 Ada
+> CAGRA PathWeaver Jasper FastGANN
+> 0.0 0.5 1.0 1.5
+> H200
+> Exact computation Quantized estimation Control & other
+
+Figure 15: GPU search time breakdown over sift at 95% recall@100. 
+
+Table 7: Quantizer sensitivity of fastGANN on RTX4000 Ada: QPS speedup over baselines at 95% recall@100 on sift , Δ=32. Jasper uses per-node 4-bit RaBitQ; PathW uses per-edge single sign-bit. 
+
+RaBitQ TurboQuant 2-bit 4-bit 6-bit 2-bit 4-bit 6-bit vs. CAGRA 2.75 × 4.13 × 3.63 × 1.20 × 2.98 × 3.56 ×
+
+vs. PathWeaver 2.62 × 3.95 × 3.47 × 1.14 × 2.85 × 3.40 ×
+
+vs. Jasper 2.07 × 3.11 × 2.74 × 0.90 × 2.25 × 2.68 ×
+
+Codebook (GiB) 0.04 0.07 0.10 0.04 0.07 0.10 
+
+beam management). On both GPUs, PathWeaver is slower than CA-GRA because it saves limited exact-distance work and yields extra estimation cost or more control overhead. Jasper almost eliminates all exact-distance work, but the estimation cost is non-trivial due to more iterations, and control cost is high as discussed in §5.1. 
+
+Sensitivity to quantizers . Table 7 shows fastGANN performance using different quantizers, RaBitQ and TurboQuant (MSE version), with various bits. We find that 4-bit RaBitQ performs the best across all configurations. TurboQuant performs equally to RaBitQ at 6-bit, but it is worse than RaBitQ when using fewer bits. We find that TurboQuant is unable to match RaBitQ’s accuracy at the same bit-width (2-bit or 4-bit), and this is more noticeable at 2-bit where accuracy is the most vulnerable. The accuracy difference between RaBitQ and TurboQuant has also been confirmed in prior work [8]: to meet an error bound with confidence 1 −𝛿 , the number of bits 𝑁 𝑏 
+
+must grow with 1/ 𝛿 ; RaBitQ is proven to have log log (1/𝛿 ), while TurboQuant has log (1/𝛿 ), exponentially worse than RaBitQ. 
+
+Sensitivity to degree Δ and recall target 𝑘 . Table 8 shows our speedups over baselines under various Δ and 𝑘 . Compared to CA-GRA, fastGANN achieves higher speedups on larger Δ for both 
+
+𝑘 =10 and 100, because our hardware-aware pruning+speculation can effectively reduce more work under higher graph degrees. The trend is reversed when compared to Jasper, because low-degree graphs are more vulnerable to estimation error and Jasper’s accuracy-work tradeoff is even less efficient. Compared to PathWeaver, we achieve higher speedups for 𝑘 =100, which is the ‘harder’ setting than 𝑘 =10; PathWeaver has to prune more conservatively for 𝑘 =100. 
+
+Sensitivity to Phase-1 speculation 𝜃 0. As discussed in §4.3, spec-ulation in Phase-1 is not beneficial because early search aims to navigate quickly toward the query’s neighborhood, and specula-tion at this point can delay that transition. We further investigated this pattern in Fig. 16b, where we explored different 𝜃 0 in Phase-1, with 𝜌 0=0.5 fixed. We keep the total number of survived candidates per iteration within the candidate buffer’s fast-sorting bound. This ensures that the throughput is not impacted by increasing beam-management pressure. Overall, increasing 𝜃 0 decreases the overall 
+
+Table 8: Varying graph degree Δ and top-𝑘 : geomean QPS speedup of fastGANN across six 1M datasets on RTX 4000 Ada at 95% recall. 
+
+top-10 top-100 
+
+Δ=16 Δ=32 Δ=64 Δ=16 Δ=32 Δ=64 vs. CAGRA 3.07 × 4.98 × 6.61 × 3.22 × 4.68 × 5.91 ×
+
+vs. PathWeaver 4.10 × 3.03 × 3.53 × 4.61 × 3.82 × 3.40 ×
+
+vs. Jasper 7.52 × 2.74 × 2.39 × 13.19 × 4.24 × 2.63 ×                        
+
+> 11 90 92 94 96 98 100
+> Recall@100 (%)
+> 10 5
+> 10 6
+> QPS
+> CAGRA Jasper FastGANN SymQG graph CAGRA graph Vamana graph (a) Varying graph structures for sift ,Δ=32. 96 97 98 99
+> Recall@100 (%)
+> 678910
+> QPS (10 5)
+> θ0=1
+> θ0=2
+> θ0=4
+> θ0=8 (b) Phase-1 speculation degree 𝜃 0on sift .95.0 95.5 96.0 96.5 97.0
+> Recall@100 (%)
+> 678910 11
+> QPS (10 5)
+> ρ0=0
+> ρ0=0.25
+> ρ0=0.5
+> ρ0=0.75
+> ρ0=0.875
+> ρ0=0.9375 (c) Varying 𝜌 0on sift .
+
+Figure 16: Sensitivity studies by varying (a) graph structures; (b) initial speculation degree 𝜃 0; and (c) initial pruning ratio 𝜌 0.
+
+performance. We observe the same trend for all other tested cases. This confirms that 𝜃 0=1 is constantly the best configuration, and no hand tuning is needed for it. 
+
+Sensitivity to initial pruning ratio 𝜌 0. In Fig. 16c, we evaluate the sensitivity to different 𝜌 0 values at the search Phase-1. We observe that the performance is not sensitive to 𝜌 0 unless it is too aggressive: the curves remain overlapped across a broad range (0.5–0.875) of 𝜌 0
+
+values, with the only exceptions below 0.3 or above 0.9. When 𝜌 0
+
+is set too high, the early-stage pruning would be overly aggressive and start to noticeably hurt the recall-QPS tradeoff. When 𝜌 0 is too low, it increases unnecessary work and slows down the search. This justifies the 𝜌 -stepping design in our controller: we pick a safe value, 𝜌 0=0.5, between (0.3, 0.9), and gradually increase it to the bound, which balances the work and accuracy well. 
+
+Sensitivity to query batch size. On RTX 4000 Ada at 95% Re-call@100, fastGANN processes the 10K sift queries in batches of 1K, 2K, 5K, and 10K, which yields speedups of 3 .26 ×, 3 .35 ×, 3 .43 ×,and 3 .54 × over CAGRA, respectively. 
+
+## 6 RELATED WORK 
+
+GPU graph ANNS . Faiss and cuVS/CAGRA [6, 32, 33] optimize graph search around GPU execution. These systems are effective at exposing parallelism, but they largely rely on exact-distance evalu-ation during search. fastGANN is complementary: it keeps exact distances for beam maintenance, where accuracy is critical, but uses quantized estimates to prune candidates before exact evaluation. Thus, our focus is not only GPU mapping, but also deciding where approximation can be safely introduced in GPU graph traversal. 
+
+Quantized and pruned search . SymphonyQG [12] integrates Ra-BitQ [11] with graph search on CPUs by using quantized distances to rank the beam. Jasper leverages RaBitQ for beam ranking in GPU ANNS. Our characterization shows that this strategy does not transfer well to GPUs, because approximate beam ordering can slow convergence and increase queue-management work. fastGANN instead uses quantized distances only for error-tolerant neighbor pruning, while keeping beam ranking exact. This also differs from PathWeaver [23], which uses sign-bit pruning scores that weakly correlate with exact distance. Moreover, fastGANN couples prun-ing with speculation to better leverage GPU bandwidth. 
+
+Parallel and speculative traversal. Prior CPU systems exploit parallelism across queries or within a query [29, 35], and specula-tive execution has been studied for ordered graph problems such as shortest paths [18, 24, 31, 44]. In batched GPU ANNS, however, inter-query parallelism already provides substantial bandwidth uti-lization, so speculation alone can introduce redundant work without improving throughput. fastGANN makes speculation effective by coupling it with pruning: pruning reduces work and creates band-width slack, while speculation uses this slack to recover parallelism. 
+
+Early termination & early-break. Early termination reduces work by stopping the search as soon as possible; the key challenge is how to predict whether the target recall has been achieved [2, 7, 25, 54]. Early-break techniques reduce distance-computation work by stopping a partial distance computation once it is guaranteed not to affect the result [5, 10, 26, 27, 38, 51]. These techniques are orthogonal to fastGANN: they reduce when or how much distance work is performed, while fastGANN controls where approximation and parallelism are used during graph traversal. Incorporating them into fastGANN is an interesting direction for future work. 
+
+Scale-out ANNS . Multi-GPU [23, 32], out-of-core [20, 22, 34, 40, 41, 55, 56] and disk-based solutions [14, 15, 45, 48–50] also exist to scale out computation beyond GPU memory. Specifically, GustANN [20] and BANG [41] store PQ codes in the GPU memory which avoids most of the accesses to the raw vectors. GustANN also overlaps the CPU and GPU work, and thus outperforms BANG. SVFusion [34] uses GPU memory to cache data vectors. FlowANN [56] decom-poses step-level dependencies, exploiting the discovery–expansion window to overlap data transfer with GPU computation. Many tech-niques are complementary to fastGANN’s out-of-core mode, such as SVFusion’s caching and GustANN and FlowANN’s compute and data transfer overlapping. On the other hand, adopting our GPU search method in the existing multi-GPU and out-of-core systems would also improve their performance. 
+
+## 7 CONCLUSION 
+
+This paper presents fastGANN, a new GPU graph-ANNS method that adaptively balances accuracy and work. We show that directly porting CPU-style quantized search to GPUs can hurt convergence speed and leave bandwidth underutilized. These results motivate a hybrid-precision design that preserves exact distances for precision-critical beam ranking and expander selection, while using high-correlation quantized estimates only for error-tolerant neighbor pruning. fastGANN further employs hardware-aware speculative expansion so that the work saved by pruning is converted into use-ful GPU parallelism, and uses a bounded phase-adaptive controller to adjust pruning and speculation online. Across diverse datasets, fastGANN consistently improves the recall–throughput trade-off over strong GPU baselines, including CAGRA/cuVS, PathWeaver, and Jasper. These results show that high-recall GPU graph search requires co-optimizing accuracy, work efficiency, and hardware parallelism rather than optimizing any one of them in isolation. 
+
+> 12
+
+## REFERENCES 
+
+[1] Cecilia Aguerrebere, Ishwar Singh Bhati, Mark Hildebrand, Mariano Tepper, and Theodore Willke. 2023. Similarity Search in the Blink of an Eye with Compressed Indices. Proc. VLDB Endow. 16, 11 (7 2023), 3433–3446. doi:10.14778/3611479. 3611537 [2] Manos Chatzakis, Yannis Papakonstantinou, and Themis Palpanas. 2025. Darth: Declarative recall through early termination for approximate nearest neighbor search. Proceedings of the ACM on Management of Data 3, 4 (2025), 1–26. [3] Patrick Chen, Wei-Cheng Chang, Jyun-Yu Jiang, Hsiang-Fu Yu, Inderjit Dhillon, and Cho-Jui Hsieh. 2023. FINGER: Fast Inference for Graph-based Approximate Nearest Neighbor Search. In Proceedings of the ACM Web Conference 2023 (Austin, TX, USA) (WWW ’23) . Association for Computing Machinery, New York, NY, USA, 3225–3235. doi:10.1145/3543507.3583318 [4] Wei Chen, Jincai Chen, Fuhao Zou, Yuan-Fang Li, Ping Lu, and Wei Zhao. 2019. RobustiQ: A Robust ANN Search Method for Billion-scale Similarity Search on GPUs. In Proceedings of the 2019 on International Conference on Multimedia Retrieval (Ottawa ON, Canada) (ICMR ’19) . Association for Computing Machinery, New York, NY, USA, 132–140. doi:10.1145/3323873.3325018 [5] Liwei Deng, Penghao Chen, Ximu Zeng, Tianfu Wang, Yan Zhao, and Kai Zheng. 2024. Efficient Data-Aware Distance Comparison Operations for High-Dimensional Approximate Nearest Neighbor Search. Proc. VLDB Endow. 18, 3 (Nov. 2024), 812–821. doi:10.14778/3712221.3712244 [6] Matthijs Douze, Alexandr Guzhva, Chengqi Deng, Jeff Johnson, Gergely Szilvasy, Pierre-Emmanuel Mazaré, Maria Lomeli, Lucas Hosseini, and Hervé Jégou. 2026. The Faiss Library. IEEE Transactions on Big Data 12, 2 (2026), 346–361. doi:10. 1109/TBDATA.2025.3618474 [7] Karima Echihabi, Theophanis Tsandilas, Anna Gogolou, Anastasia Bezerianos, and Themis Palpanas. 2022. ProS: data series progressive k-NN similarity search and classification with probabilistic quality guarantees. The VLDB Journal 32, 4 (Nov. 2022), 763–789. doi:10.1007/s00778-022-00771-z [8] Jianyang Gao, Yutong Gou, Yuexuan Xu, Jifan Shi, Yongyi Yang, Shuolin Li, Raymond Chi-Wing Wong, and Cheng Long. 2026. Revisiting RaBitQ and TurboQuant: A Symmetric Comparison of Methods, Theory, and Experiments. In The 2nd Workshop on Vector Databases . https://openreview.net/forum?id= 7Kdsoa3fTn [9] Jianyang Gao, Yutong Gou, Yuexuan Xu, Yongyi Yang, Cheng Long, and Raymond Chi-Wing Wong. 2025. Practical and Asymptotically Optimal Quantization of High-Dimensional Vectors in Euclidean Space for Approximate Nearest Neighbor Search. 3, 3 (2025). doi:10.1145/3725413 [10] Jianyang Gao and Cheng Long. 2023. High-Dimensional Approximate Nearest Neighbor Search: with Reliable and Efficient Distance Comparison Operations. 
+
+Proc. ACM Manag. Data 1, 2, Article 137 (June 2023), 27 pages. doi:10.1145/3589282 [11] Jianyang Gao and Cheng Long. 2024. RaBitQ: Quantizing High-Dimensional Vectors with a Theoretical Error Bound for Approximate Nearest Neighbor Search. Proceedings of the ACM on Management of Data 2, 3 (2024), 1–27. [12] Yutong Gou, Jianyang Gao, Yuexuan Xu, and Cheng Long. 2025. SymphonyQG: Towards Symphonious Integration of Quantization and Graph for Approximate Nearest Neighbor Search. Proc. ACM Manag. Data 3, 1, Article 80 (Feb. 2025), 26 pages. doi:10.1145/3709730 [13] Fabian Groh, Lukas Ruppert, Patrick Wieschollek, and Hendrik P. A. Lensch. 2023. GGNN: Graph-Based GPU Nearest Neighbor Search. IEEE Transactions on Big Data 9, 1 (2023), 267–279. doi:10.1109/TBDATA.2022.3161156 [14] Hao Guo and Youyou Lu. 2026. Achieving low-latency graph-based vector search via aligning best-first search algorithm with SSD. ACM Transactions on Storage 
+
+22, 2 (2026), 1–30. [15] Hao Guo and Youyou Lu. 2026. {OdinANN }: Direct Insert for Consistently Stable Performance in {Billion-Scale } { Graph-Based } Vector Search. In 24th USENIX Conference on File and Storage Technologies (FAST 26) . 133–147. [16] Ruiqi Guo, Philip Sun, Erik Lindgren, Quan Geng, David Simcha, Felix Chern, and Sanjiv Kumar. 2020. Accelerating Large-Scale Inference with Anisotropic Vector Quantization. In Proceedings of the 37th International Conference on Machine Learning (ICML’20) . JMLR.org, Vienna, Austria, Article 364, 10 pages. https: //arxiv.org/abs/1908.10396 [17] Suhas Jayaram Subramanya, Fnu Devvrit, Harsha Vardhan Simhadri, Ravishankar Krishnawamy, and Rohan Kadekodi. 2019. DiskANN: Fast accurate billion-point nearest neighbor search on a single node. Advances in Neural Information Processing Systems 32 (2019). [18] Mark C. Jeffrey, Suvinay Subramanian, Cong Yan, Joel Emer, and Daniel Sanchez. 2015. A scalable architecture for ordered parallelism. In Proceedings of the 48th International Symposium on Microarchitecture (Waikiki, Hawaii) (MICRO-48) .Association for Computing Machinery, New York, NY, USA, 228–241. doi:10. 1145/2830772.2830777 [19] Herve Jegou, Matthijs Douze, and Cordelia Schmid. 2010. Product quantization for nearest neighbor search. IEEE transactions on pattern analysis and machine intelligence 33, 1 (2010), 117–128. [20] Haodi Jiang, Hao Guo, Minhui Xie, Jiwu Shu, and Youyou Lu. 2025. High-Throughput, Cost-Effective Billion-Scale Vector Search with a Single GPU. Pro-ceedings of the ACM on Management of Data 3, 6 (2025), 1–27. [21] Jeff Johnson, Matthijs Douze, and Hervé Jégou. 2019. Billion-scale similarity search with GPUs. IEEE Transactions on Big Data 7, 3 (2019), 535–547. [22] Minho Kim, Houxiang Ji, Hwanjun Lee, Jaeyoung Kang, Sungju Kim, Hyunkyun Shin, et al. 2026. AMG: AMX–GPU Cooperative Acceleration of Billion-Scale ANNS via GEMM Reformulation. In Proceedings of the 59th IEEE/ACM Interna-tional Symposium on Microarchitecture (MICRO) .[23] Sukjin Kim, Seongyeon Park, Si Ung Noh, Junguk Hong, Taehee Kwon, Hunseong Lim, and Jinho Lee. 2025. PathWeaver: A High-Throughput Multi-GPU System for Graph-Based Approximate Nearest Neighbor Search. In 2025 USENIX Annual Technical Conference (USENIX ATC 25) . USENIX Association, Boston, MA, 1501– 1517. https://www.usenix.org/conference/atc25/presentation/kim [24] Milind Kulkarni, Keshav Pingali, Bruce Walter, Ganesh Ramanarayanan, Kavita Bala, and L. Paul Chew. 2007. Optimistic parallelism requires abstractions. In 
+
+Proceedings of the 28th ACM SIGPLAN Conference on Programming Language Design and Implementation (San Diego, California, USA) (PLDI ’07) . Association for Computing Machinery, New York, NY, USA, 211–222. doi:10.1145/1250734. 1250759 [25] Conglong Li, Minjia Zhang, David G. Andersen, and Yuxiong He. 2020. Im-proving Approximate Nearest Neighbor Search through Learned Adaptive Early Termination. In Proceedings of the 2020 ACM SIGMOD International Conference on Management of Data (Portland, OR, USA) (SIGMOD ’20) . Association for Com-puting Machinery, New York, NY, USA, 2539–2554. doi:10.1145/3318464.3380600 [26] Yiwei Li, Yuxin Jin, Boyu Tian, Huanchen Zhang, and Mingyu Gao. 2025. ANS-MET: Approximate Nearest Neighbor Search with Near-Memory Processing and Hybrid Early Termination. In Proceedings of the 52nd Annual International Symposium on Computer Architecture (ISCA ’25) . Association for Computing Machinery, New York, NY, USA, 1093–1107. doi:10.1145/3695053.3731013 [27] Kejing Lu, Chuan Xiao, and Yoshiharu Ishikawa. 2024. Probabilistic routing for graph-based approximate nearest neighbor search. In Proceedings of the 41st International Conference on Machine Learning (Vienna, Austria) (ICML’24) .JMLR.org, Vienna, Austria, Article 1347, 19 pages. [28] Yu A. Malkov and D. A. Yashunin. 2020. Efficient and Robust Approximate Nearest Neighbor Search Using Hierarchical Navigable Small World Graphs. 
+
+IEEE Trans. Pattern Anal. Mach. Intell. 42, 4 (April 2020), 824–836. doi:10.1109/ TPAMI.2018.2889473 [29] Magdalen Dobson Manohar, Zheqi Shen, Guy Blelloch, Laxman Dhulipala, Yan Gu, Harsha Vardhan Simhadri, and Yihan Sun. 2024. ParlayANN: Scalable and Deterministic Parallel Graph-Based Approximate Nearest Neighbor Search Algorithms. In Proceedings of the 29th ACM SIGPLAN Annual Symposium on Principles and Practice of Parallel Programming (Edinburgh, United Kingdom) 
+
+(PPoPP ’24) . Association for Computing Machinery, New York, NY, USA, 270–285. doi:10.1145/3627535.3638475 [30] Hunter McCoy, Zikun Wang, and Prashant Pandey. 2026. GPU-Accelerated ANNS: Quantized for Speed, Built for Change. Proc. VLDB Endow. 19, 11 (Sept. 2026), 3413–3426. doi:10.14778/3836663.3836698 [31] Ulrich Meyer and Peter Sanders. 2003. Δ-stepping: a parallelizable shortest path algorithm. Journal of Algorithms 49, 1 (2003), 114–152. [32] NVIDIA. 2025. cuVS. https://github.com/rapidsai/cuvs. Accessed: 2025-06-02. [33] Hiroyuki Ootomo, Akira Naruse, Corey Nolet, Ray Wang, Tamas Feher, and Yong Wang. 2024. CAGRA: Highly Parallel Graph Construction and Approximate Nearest Neighbor Search for GPUs . In 2024 IEEE 40th International Conference on Data Engineering (ICDE) . IEEE Computer Society, Los Alamitos, CA, USA, 4236–4247. doi:10.1109/ICDE60146.2024.00323 [34] Yuchen Peng, Dingyu Yang, Zhongle Xie, Ji Sun, Lidan Shou, Ke Chen, and Gang Chen. 2026. SVFusion: A CPU-GPU Co-Processing Architecture for Large-Scale Real-Time Vector Search. Proc. VLDB Endow. 19, 5 (May 2026), 1074–1087. doi:10.14778/3796195.3796216 [35] Zhen Peng, Minjia Zhang, Kai Li, Ruoming Jin, and Bin Ren. 2023. iQAN: Fast and Accurate Vector Search with Efficient Intra-Query Parallelism on Multi-Core Architectures. In Proceedings of the 28th ACM SIGPLAN Annual Symposium on Principles and Practice of Parallel Programming (Montreal, QC, Canada) (PPoPP ’23) . Association for Computing Machinery, New York, NY, USA, 313–328. doi:10. 1145/3572848.3577527 [36] Jifan Shi, Jianyang Gao, James Xia, Tamás Béla Fehér, and Cheng Long. 2026. GPU-Native Approximate Nearest Neighbor Search with IVF-RaBitQ: Fast Index Build and Search. arXiv preprint arXiv:2602.23999 1, 1 (2026), 1–13. [37] Harsha Simhadri, Martin Aumüller, and etc. 2023. NeurIPS’23 Competition Track: Big-ANN. https://big-ann-benchmarks.com/neurips23.html. [38] Ziwen Song, Bin Wang, and Xiaochun Yang. 2025. Accelerating High-Dimensional ANN Search via Skipping Redundant Distance Computations. Pro-ceedings of the ACM on Management of Data 3, 6 (2025), 1–29. [39] Pinecone Systems. 2026. Pinecone Product Overview. https://www.pinecone.io/. 
+
+> 13
+
+[40] Bing Tian, Haikun Liu, Yuhang Tang, Shihai Xiao, Zhuohui Duan, Xiaofei Liao, Hai Jin, Xuecang Zhang, Junhua Zhu, and Yu Zhang. 2025. Towards high-throughput and low-latency billion-scale vector search via {CPU/GPU } collabo-rative filtering and re-ranking. In 23rd USENIX Conference on File and Storage Technologies (FAST 25) . 171–185. [41] Karthik Venkatasubba, Saim Khan, Somesh Singh, Harsha Vardhan Simhadri, and Jyothi Vedurada. 2025. BANG: Billion-Scale Approximate Nearest Neighbour Search Using a Single GPU . IEEE Transactions on Big Data 11, 06 (Dec. 2025), 3142–3157. doi:10.1109/TBDATA.2025.3581085 [42] Gang Wang, Xingxing Ke, Jian Hu, Qianling Li, Minghao Shao, and Jianfeng Fan. 2022. Learning to Prune: General and Efficient Approximate Nearest Neigh-bor Search with Direction Navigating Graph. In Proceedings of the 2022 5th International Conference on Data Storage and Data Engineering (Sanya, China) 
+
+(DSDE ’22) . Association for Computing Machinery, New York, NY, USA, 50–58. doi:10.1145/3528114.3528123 [43] Jianguo Wang, Xiaomeng Yi, Rentong Guo, Hai Jin, Peng Xu, Shengjun Li, Xi-angyu Wang, Xiangzhou Guo, Chengming Li, Xiaohai Xu, Kun Yu, Yuxing Yuan, Yinghao Zou, Jiquan Long, Yudong Cai, Zhenxiang Li, Zhifeng Zhang, Yihua Mo, Jun Gu, Ruiyi Jiang, Yi Wei, and Charles Xie. 2021. Milvus: A Purpose-Built Vector Data Management System. In Proceedings of the 2021 International Conference on Management of Data (Virtual Event, China) (SIGMOD ’21) . Association for Com-puting Machinery, New York, NY, USA, 2614–2627. doi:10.1145/3448016.3457550 [44] Kai Wang, Don Fussell, and Calvin Lin. 2021. A fast work-efficient sssp algorithm for gpus. In Proceedings of the 26th ACM SIGPLAN Symposium on Principles and Practice of Parallel Programming . 133–146. [45] Mengzhao Wang, Weizhi Xu, Xiaomeng Yi, Songlin Wu, Zhangyang Peng, Xi-angyu Ke, Yunjun Gao, Xiaoliang Xu, Rentong Guo, and Charles Xie. 2024. Starling: An I/O-Efficient Disk-Resident Graph Index Framework for High-Dimensional Vector Similarity Search on Data Segment. Proc. ACM Manag. Data 2, 1, Article 14 (mar 2024), 27 pages. doi:10.1145/3639269 [46] Runhui Wang and Dong Deng. 2020. DeltaPQ: lossless product quantization code compression for high dimensional similarity search. Proceedings of the VLDB Endowment 13, 13 (2020), 3603–3616. [47] Yichuan Wang, Shu Liu, Zhifei Li, Yongji Wu, Ziming Mao, Yilong Zhao, Xiao Yan, Zhiying Xu, Yang Zhou, Ion Stoica, Sewon Min, Matei Zaharia, and Joseph E. Gonzalez. 2025. LEANN: A Low-Storage Vector Index for Personal Devices. In The 1st Workshop on Vector Databases . https://openreview.net/forum?id= iVYBpQWGhq [48] Yang Xiao, Mo Sun, Ziyu Song, Bing Tian, Jie Sun, Jie Zhang, Zeke Wang, Zonghui Wang, Wenzhi Chen, and Fei Wu. 2026. FlashANNS: GPU-Driven Asynchronous I/O Pipelining for Eliminating Storage-Compute Bottlenecks in Billion-Scale Similarity Search. Proceedings of the ACM on Management of Data 4, 1 (SIGMOD (2026), 1–27. https://dl.acm.org/doi/pdf/10.1145/3786652 [49] Yuexuan Xu, Jianyang Gao, Michael Norris, Alibek Zhakubayev, Pankaj Singh, Junjie Qi, Matthijs Douze, and Cheng Long. 2026. RaBitQ-SSD: Split Codes and Pipelined I/O for SSD-Resident Vector Search. arXiv preprint arXiv:2610.02652 
+
+(2026). doi:10.48550/arXiv.2610.02652 [50] Yuming Xu, Hengyu Liang, Jin Li, Shuotao Xu, Qi Chen, Qianxi Zhang, Cheng Li, Ziyue Yang, Fan Yang, Yuqing Yang, et al. 2023. SPFresh: Incremental In-Place Update for Billion-Scale Vector Search. In Proceedings of the 29th Symposium on Operating Systems Principles . 545–561. [51] Mingyu Yang, Wentao Li, Jiabao Jin, Xiaoyao Zhong, Xiangyu Wang, Zhitao Shen, Wei Jia, and Wei Wang. 2025. Effective and General Distance Computation for Approximate Nearest Neighbor Search. In 2025 IEEE 41st International Conference on Data Engineering (ICDE) . IEEE Computer Society, Los Alamitos, CA, USA, 1098–1110. doi:10.1109/ICDE65448.2025.00087 [52] Amir Zandieh, Majid Daliri, Majid Hadian, and Vahab Mirrokni. 2026. Turbo-quant: Online vector quantization with near-optimal distortion rate. In Interna-tional Conference on Learning Representations , Vol. 2026. 56418–56439. [53] Minjia Zhang, Wenhan Wang, and Yuxiong He. 2022. GraSP: Optimizing Graph-based Nearest Neighbor Search with Subgraph Sampling and Pruning. In Proceed-ings of the Fifteenth ACM International Conference on Web Search and Data Mining 
+
+(Virtual Event, AZ, USA) (WSDM ’22) . Association for Computing Machinery, New York, NY, USA, 1395–1405. doi:10.1145/3488560.3498425 [54] Qianxi Zhang, Shuotao Xu, Qi Chen, Guoxin Sui, Jiadong Xie, Zhizhen Cai, Yaoqi Chen, Yinxuan He, Yuqing Yang, Fan Yang, Mao Yang, and Lidong Zhou. 2023. VBASE: Unifying Online Vector Similarity Search and Relational Queries via Relaxed Monotonicity. In 17th USENIX Symposium on Operating Systems Design and Implementation (OSDI 23) . USENIX Association, Boston, MA, 377–395. https://www.usenix.org/conference/osdi23/presentation/zhang-qianxi [55] Zili Zhang, Fangyue Liu, Gang Huang, Xuanzhe Liu, and Xin Jin. 2024. Fast vector query processing for large datasets beyond {GPU } memory with re-ordered pipelining. In 21st USENIX Symposium on Networked Systems Design and Implementation (NSDI 24) . 23–40. [56] Haoru Zhao, Jingkai He, Jingyao Zeng, Mingkai Dong, and Dong Du. 2026. Disen-tangling Graph Dependencies for Efficient {Billion-Scale } { GPU } Vector Search. In 20th USENIX Symposium on Operating Systems Design and Implementation (OSDI 26) . 1563–1584. [57] Weijie Zhao, Shulong Tan, and Ping Li. 2020. SONG: Approximate Nearest Neighbor Search on GPU. In 2020 IEEE 36th International Conference on Data Engineering (ICDE) . IEEE Computer Society, Los Alamitos, CA, USA, 1033–1044. doi:10.1109/ICDE48307.2020.00094 [58] Qihui Zhou, Changji Li, Guanxian Jiang, Chenhao Ma, Xiao Yan, Yu Mao, Ming-Chang Yang, and James Cheng. 2026. Hitcher: Efficient GPU-based Vector Search via Cluster-Centric Kernel and Hitch-Ride Ordering. In Proceedings of the 32nd ACM SIGKDD Conference on Knowledge Discovery and Data Mining V.1 (Republic of Korea) (KDD ’26) . Association for Computing Machinery, New York, NY, USA, 2066–2075. doi:10.1145/3770854.3780212

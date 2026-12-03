@@ -1,0 +1,1272 @@
+Title: ColPiPNN: Lifting Partition-Based Graph Construction for Scalable Multi-Vector Retrieval
+
+URL Source: https://arxiv.org/pdf/2612.02602v1
+
+Published Time: Thu, 03 Dec 2026 01:07:32 GMT
+
+Number of Pages: 19
+
+Markdown Content:
+# ColPiPNN: Lifting Partition-Based Graph Construction for Scalable Multi-Vector Retrieval 
+
+# Kishen N Gowda 
+
+University of Maryland College Park, Maryland, USA kishen19@umd.edu 
+
+# Laxman Dhulipala 
+
+University of Maryland College Park, Maryland, USA laxman@umd.edu 
+
+# Lars Gottesbüren 
+
+Google Research Zürich, Switzerland gottesbueren@google.com 
+
+# Rajesh Jayaram 
+
+Google Research New York City, New York, USA rkjayaram@google.com 
+
+# Tobias Rubel 
+
+University of Maryland College Park, Maryland, USA trubel@umd.edu 
+
+# Richard Wen 
+
+University of Maryland College Park, Maryland, USA rwen@umd.edu 
+
+## Abstract 
+
+Multi-vector models such as ColBERT represent queries and docu-ments as sets of token vectors, scored by the Chamfer similarity, and achieve excellent accuracy on retrieval tasks. Existing multi-vector retrieval systems like PLAID and WARP rely on token-level inverted indexes (IVF). In single-vector search, by contrast, proximity graphs are the standard because they reach high recall while comparing far fewer candidates than IVF. Fewer comparisons matter even more under Chamfer similarity, which scores thousands of token pairs per comparison. However, building a search graph on multi-vectors with methods like Vamana is very slow due to insertions searching the partial graph using costly Chamfer comparisons. Similarly, at query time, although graphs score far fewer documents than IVF, scoring with Chamfer still makes naive graph search slow. We present ColPiPNN, a native multi-vector graph index. To build the graph without document-level search, ColPiPNN ex-tends PiPNN by partitioning all token embeddings into overlapping leaves, aggregating (lifting) within-leaf matches into a candidate shortlist per document, and pruning each shortlist with full-token Chamfer scores. At query time, it navigates on 1-bit codes of token-pooled documents with a coarse summary filter and reranks only the final candidates with high-precision Chamfer similarity. We evaluate ColPiPNN on 12 datasets against eight baseline methods. To isolate our algorithmic contribution, we re-engineered the baselines, averaging over 17 × faster builds and 13 × faster queries across optimized methods. Against these strengthened baselines, which exceed the current state-of-the-art, ColPiPNN still builds 2.2 × faster than the fastest competitor on average and achieves 4.5 × higher query throughput at 90% recall. On MS MARCO v2 (7.95 billion tokens), which no unmodified baseline can index within our memory and 12-hour limits, ColPiPNN builds in just 18.6 minutes on one machine and serves 7,500 queries per second at 90% recall. ColPiPNN shows that native proximity graphs are a scalable foundation for billion-token multi-vector retrieval. 
+
+## 1 Introduction 
+
+Multi-vector embeddings are widely used in modern retrieval, from web passage search to visual document retrieval. Models such as ColBERT [19, 33] and ColPali [13] represent a query 𝑄 and a docu-ment 𝐷 as sets of token vectors. They score relevance with Chamfer similarity (also called MaxSim), the sum over the query tokens of each token’s maximum inner product with the tokens of 𝐷 . This 
+
+late-interaction design [19] approximates the token-level matching of a cross-encoder while still encoding documents offline. This fine-grained matching yields strong retrieval accuracy but is far more expensive than single-vector scoring, because each evaluation com-putes |𝑄 | · | 𝐷 | inner products, roughly two thousand for a 32-token query and a typical MS MARCO passage. We study multi-vector retrieval : nearest neighbor search over sets of vectors under Cham-fer similarity, returning the 𝑘 documents with the largest Chamfer scores for a query. Practical multi-vector retrieval relies on approximate nearest neighbor search (ANNS), yet existing indexes remain slow to build, slow to query at high recall, or both. Most systems reduce the prob-lem to well-studied single-vector ANNS indexes in one of two ways. Token-level systems follow what prior work [10, 16] calls the single-vector heuristic : they index individual tokens with centroid-based inverted lists, hash tables, or token graphs [5, 6, 11, 22, 26, 27, 29, 32, 34] and aggregate (“lift”) token matches into candidate documents at query time. Because a document with a high Chamfer score need not rank near the top for any single query token, these systems must retrieve and lift many token matches to reach high recall. For example, at 90% recall on MS MARCO v1 (8.8M passages, 597M tokens), the widely used token-level index PLAID [32] answers only 177 queries per second on 88 cores (Figure 1b). Reduction methods like MUVERA [10] instead encode each document as one fixed-dimensional vector, but need thousands of dimensions to ap-proximate Chamfer closely. Both approaches therefore retrieve far more candidates than they return and rely on expensive reranking to recover recall. In the more mature single-vector setting, by contrast, proxim-ity graphs such as HNSW [24] and Vamana [36] are the standard for high-recall, low-latency retrieval, answering queries with beam search over a neighborhood graph rather than scanning large candi-date lists. Native multi-vector graphs [16, 38] apply this idea directly to documents and bypass the single-vector heuristic, yet face two severe bottlenecks at scale. First, incremental construction inserts each document with a beam search over the partial graph; this 
+
+search bottleneck [30] already stretches large single-vector builds to hours and compounds under Chamfer similarity, where each search step computes thousands of inner products between token pairs (Figure 1a). Even after we re-engineer MV-Vamana with our own Chamfer kernels (our strengthened baselines are marked “+” arXiv:2612.02602v1 [cs.IR] 1 Dec 2026 10 0 10 1 10 2 10 3                 
+
+> index build time (minutes, log) ColPiPNN MUVERA+ MV-IVF+ SVH+ MV-Vamana+ PLAID 4-bit IGP PLAID 2-bit WARP GEM+
+> 1.5 min 3.9 min 6.9 min 14 min 23 min 51 min 65 min 67 min 69 min
+> >2 h (OOT)
+> 2 h limit
+> (a) Build, MS MARCO v1 (8.8M docs)
+> 0.6 0.7 0.8 0.9 1.0 10@10 recall 10 1
+> 10 2
+> 10 3
+> 10 4
+> 10 5
+> QPS (88 cores, log)
+> (b) Search, MS MARCO v1
+> 0.7 0.8 0.9 10@10 recall 10 1
+> 10 2
+> 10 3
+> 10 4
+> build: ColPiPNN 18.6 min MUVERA+ 51 min MV-IVF+ 3.6 h MV-Vamana+ 4.5 h PLAID 2-bit 11.8 h PLAID 4-bit, WARP >12 h
+> (c) Search, MS MARCO v2 (138M docs)
+> ColPiPNN MUVERA+ MV-IVF+ SVH+ MV-Vamana+ PLAID 4-bit PLAID 2-bit WARP IGP
+
+Figure 1: (a) MS MARCO v1 build time, with search codes (OOT: > 2 h). “+” marks strengthened baselines, and PLAID, WARP, and IGP use accelerated 𝑘 -means (Section 5.1). (b, c) Query throughput (88 cores) vs. 10@10 recall on MS MARCO v1 and v2 (138M docs, 7.95B tokens). 
+
+throughout the paper), MV-Vamana+ still takes 23 minutes to in-dex MS MARCO v1 (down from timing out after 2 hours) and 4.5 hours for MS MARCO v2. The second bottleneck is query time: even though graph traversal visits far fewer documents than an inverted index, evaluating full-token Chamfer scores on thousands of visited neighbors still leaves beam search slow. This raises the following open question: 
+
+Can we efficiently build and query native proximity graphs for multi-vector data at billion-token scale? 
+
+In this paper, we answer this question in the affirmative by intro-ducing ColPiPNN (pronounced “Col-Pippin”), a native proximity graph index for multi-vector retrieval. To build the graph, we in-troduce build-time lifting , which aggregates token matches into candidate neighbors for each document. It builds on PiPNN [30], a recently developed single-vector graph builder that avoids the search bottleneck by partitioning the points into small overlapping leaves and connecting near neighbors within each leaf. Specifically, ColPiPNN (1) partitions all token embeddings into overlapping leaves, (2) lifts each document’s token matches across all leaves into scores for its candidate neighbors, and (3) evaluates a shortlist of the best candidates with full-token Chamfer similarity and prunes it into the document’s neighbors. Because ColPiPNN eliminates document-level search from con-struction altogether, it avoids the compounded search bottleneck. Instead, almost all of its build time is spent on cache-friendly dense matrix multiplications (GEMMs) that map directly onto modern matrix hardware, both for within-leaf token comparisons and for Chamfer scoring over each document’s shortlisted candidates. Eliminating document-level search also produces more navigable graphs. Under the same search implementation, ColPiPNN’s graphs require 1.6–4.1 × fewer Chamfer comparisons than MV-Vamana+’s to reach 95% recall. They also reach higher recall levels, beyond the point at which MV-Vamana+ plateaus. Our ablations (Section 5.3) trace this advantage to the fact that ColPiPNN’s lifting avoids the hub concentration of incremental insertion and yields more diverse, evenly connected neighborhoods than even exact Chamfer candidate selection. On the search side, graph traversal only needs scores that are good enough to keep the true nearest documents in the beam. Coarse document representations therefore suffice for navigation, and high-precision scoring is needed only to rerank the final candi-dates. ColPiPNN’s multi-stage search builds on this observation and runs 7–15 × faster than full-token Chamfer beam search on both ColPiPNN’s and MV-Vamana+’s graphs. These gains compound with those of the better graph. We make the following main contributions: (1) Build-time lifting (Section 3). We introduce build-time lifting to construct native multi-vector proximity graphs from over-lapping token partitions, bypassing the document-level search bottleneck. Because candidate shortlists are known up front, scoring reduces to batched matrix multiplications and scales to billions of tokens on one machine. The resulting graphs need 1.6–4.1 × fewer Chamfer comparisons than MV-Vamana+ at 95% recall. (2) Multi-stage Chamfer graph search (Section 4). We design a multi-stage beam search of increasing fidelity: (1) an optional coarse filter on short 1-bit document summaries, (2) graph navigation on token-pooled documents (1-bit on text, 8-bit on image pages), and (3) full-token quantized reranking of only the final candidates. It runs 7–15 × faster than full-token beam search on both ColPiPNN and MV-Vamana+ graphs. (3) Strengthened baselines and experimental evaluation (Sec-tion 5). We evaluate ColPiPNN on twelve text and document-image datasets against eight baseline methods. To isolate our al-gorithmic contribution, we re-engineer prior approaches with-out altering their algorithms or accuracy, averaging over 17 ×
+
+faster builds and 13 × faster queries across optimized meth-ods (geometric mean). Against these strengthened baselines, which exceed the unmodified state of the art, ColPiPNN still builds 2.2 × faster on average than the fastest competitor on each dataset (and 10.8 × faster than MV-Vamana+ with the same Chamfer kernels). It also achieves the highest query throughput on every dataset at every recall level reached by a competitor: 4.5 × higher at 90% recall and 6.0 × at 95% on average (Figure 1). Of the eight unmodified baselines, four already exceed our 2-hour build limit on FiQA (where ColPiPNN builds 50 × faster on average than the four that finish), and six time out on MS MARCO v1. On MS MARCO v2 (138M passages, 7.95B tokens), 
+
+> 2
+
+which no unmodified baseline can index within our memory and 12-hour time limits, ColPiPNN builds in 18.6 minutes on one machine and serves 7,500 queries per second at 90% recall. 
+
+## 2 Preliminaries 
+
+Multi-vector retrieval. Let P = {𝑃 1, . . . , 𝑃 𝑛 } be a collection of documents, where each 𝑃 𝑖 is a nonempty set of vectors in R𝑑 (called 
+
+tokens ), and let 𝑀 = Í𝑛 𝑖 =1 |𝑃 𝑖 | be the total number of tokens. A query 𝑄 is a set of tokens in the same space. Definition 1 (Chamfer similarity). For sets of vectors 𝐴, 𝐵 ⊂
+
+R𝑑 , the Chamfer similarity (also called MaxSim ) is 
+
+Chamfer (𝐴, 𝐵 ) :=∑︁ 
+
+> 𝑎 ∈𝐴
+
+max   
+
+> 𝑏 ∈𝐵
+
+⟨𝑎, 𝑏 ⟩.
+
+One evaluation, which we call a Chamfer comparison , computes 
+
+|𝐴 | · | 𝐵 | inner products. Chamfer similarity is asymmetric. When we compare two documents during index construction, the tokens of the source document 𝐴 play the role of query tokens. Given a query 
+
+𝑄 , multi-vector retrieval asks for the set K of the 𝑘 documents with the largest Chamfer (𝑄, 𝑃 𝑖 ). An approximate method returns a set 
+
+K′ of 𝑘 ′ documents, and its 𝑘 @𝑘 ′ recall is |K ∩ K ′ |/ 𝑘 , averaged over the queries. We report 10@10 recall throughout. 
+
+Token-to-document lifting. Most multi-vector retrieval systems retrieve tokens rather than documents (colloquially referred to as the single-vector heuristic [10, 16]). For each query token, they find document tokens with large inner products, using inverted lists over token centroids (PLAID [32]), locality-sensitive hashing (DESSERT [11]), or a single-vector proximity graph over all tokens (MVSIC’s SVH [16]). They then aggregate these matches into scores for the documents that contain them and rerank the best candidates with Chamfer similarity. We call this aggregation lifting . XTR [21] scores a candidate document 𝐵 from the retrieved matches alone, and WARP [34] adopts this scoring. Each query token contributes its largest retrieved score in 𝐵 or, if it retrieved no token of 𝐵 , the smallest score it retrieved as an imputed value. This imputation is closely related to classical work on top-𝑘 aggregation by Fagin et al. [12]. In Section 3.2 we extend score imputation with a coverage penalty for constructing ColPiPNN indices. 
+
+Graph indexes and beam search. A graph index is a directed graph 𝐺 with one vertex per document and at most 𝑅 out-neighbors per vertex. Queries run beam search (Algorithm 1). Starting from an entry vertex, the search repeatedly expands the best unexpanded vertex in a beam of at most 𝐿 candidates, scores its unseen neighbors (Line 5), and keeps the 𝐿 best candidates. Once every vertex in the beam has been expanded, it returns the 𝑘 best candidates (Line 7). The beam width 𝐿 trades work for recall, and we measure the work of a search by its number of similarity comparisons (Chamfer comparisons in Algorithm 1). 
+
+Incremental construction. Vamana [36] and HNSW [24] con-struct their graph indices incrementally. To insert a vertex 𝑝 , they run a beam search for 𝑝 on the partial graph and prune the vis-ited candidates to at most 𝑅 neighbors. Vamana’s pruning rule, RobustPrune, repeatedly keeps the closest remaining candidate 
+
+𝑐 and discards candidates that are closer to 𝑐 than to 𝑝 by a factor controlled by a parameter 𝛼 . They then add the reverse edges and 
+
+Algorithm 1: Beam search.                                                                  
+
+> Input: Graph 𝐺 ; entry vertex 𝑠 ; query 𝑄 ; beam width 𝐿 ; result size
+> 𝑘
+> Output: 𝑘 approximate nearest documents of 𝑄
+> 1𝐵 ← { 𝑠 };𝑉 ← ∅ ;𝑆 ← { 𝑠 }// beam, expanded, seen
+> 2while 𝐵 \𝑉 ≠∅do
+> 3𝑝 ←arg max 𝑢 ∈𝐵 \𝑉 Chamfer (𝑄, 𝑢 );𝑉 ←𝑉 ∪ { 𝑝 }
+> 4foreach 𝑢 ∈𝑁 𝐺 (𝑝 ) \ 𝑆 do
+> 5𝑆 ←𝑆 ∪ { 𝑢 }; Compute Chamfer (𝑄, 𝑢 );𝐵 ←𝐵 ∪ { 𝑢 }
+> 6Keep the 𝐿 candidates in 𝐵 with the largest scores
+> 7return the 𝑘 candidates in 𝐵 with the largest scores
+
+prune each neighbor whose list exceeds 𝑅 . MV-Vamana [16] applies Vamana directly to documents under Chamfer similarity, so each step of an insertion’s beam search is a Chamfer comparison. 
+
+PiPNN. PiPNN [30] builds single-vector graphs without beam search. It recursively partitions the points by randomized ball carv-ing. Each step samples a set of leaders and assigns each point to its closest leader, or, at the top levels, to several closest leaders ( fanout ), so that the partitions overlap. The recursion stops at leaves of at most ℓ points. Within each leaf, PiPNN computes all pairwise simi-larities with dense matrix multiplication and streams each point’s closest leaf-mates as candidate edges into HashPrune, which main-tains a bounded, directionally diverse neighbor list per point. 
+
+Quantization and token pooling. Rotation-based scalar quantiz-ers [15, 39, 44] apply a shared random rotation to all vectors so that their coordinates are approximately identically distributed, quan-tize each coordinate independently, and, for multi-bit codes, store one scale per vector. We use three such formats. RSQ8 is rotated scalar quantization with 8 bits per coordinate and uniform levels, 
+
+TQ4 is a 4-bit variant of TurboQuant [44] whose levels follow a Lloyd–Max codebook, and 1-bit codes keep the sign of each rotated coordinate. Ward pooling [8, 42] shortens a document by agglom-eratively merging its most similar tokens until no two remaining groups are within a distance threshold 𝑡 , and represents each group by its normalized centroid. 
+
+## 3 ColPiPNN: Graph Construction via Build-Time Lifting 
+
+Building a graph index requires gathering candidate neighbors for each document before pruning them into final edges. Incremental builders like MV-Vamana find candidates via beam searches that discover documents one expansion at a time, so comparisons can-not be batched in advance. Even in our accelerated MV-Vamana+ baseline, insertion accounts for 90–97% of build time across our datasets, and a beam search at its construction width ( 𝐿 = 128) evaluates 2,300–3,400 Chamfer comparisons on the finished graph. Applied directly to documents, PiPNN’s partitioning (Section 2) would still require Chamfer comparisons both to assign each docu-ment to its closest leaders and to compare all pairs of documents within each leaf. 
+
+ColPiPNN Overview. ColPiPNN partitions tokens instead of doc-uments and turns the resulting token matches into document candi-dates by lifting them once at build time. Figure 2 illustrates its three                                                                  
+
+> 3(a) Overlapping leaves & GEMM (b) Merged token lists ( 𝜅 =3)(c) Build-time lifting (Eq. 1, 𝐶 =3)(d) Chamfer & RobustPrune
+> 𝜆 1𝜆 2overlap ( 𝑓 =2)
+> 𝑎 1
+> 𝑐 1
+> 𝑒 1
+> 𝑎 2
+> 𝑏 1
+> 𝑑 1
+> 𝑎 3
+> 𝑐 2
+> 𝑏 2
+> Partition + leaf GEMM (Lines 1–3) rank 1 rank 2 rank 3 ( 𝜏 𝑎 )
+> 𝐿 𝑎 1B.85 C.78 D.72
+> 𝐿 𝑎 2B.82 D.76 E.70
+> 𝐿 𝑎 3C.80 B.77 D.71
+> Merge per-leaf top-𝜅 (Line 5); floor 𝜏 𝑎
+> 𝑎 1𝑎 2𝑎 3Chamfer
+> B.85 .82 .77 2.44
+> D.72 .76 .71 2.19
+> C.78 .50 .80 2.08
+> N𝐴
+> E.52 .70 .51 1.73 drop
+> Shaded: observed 𝑣 𝑎 ; dashed: 𝜏 𝑎 −𝛾 (𝛾 =0.2)
+> ABDC.82 .75
+> .73 .80
+> pruned
+> Batched ¯ 𝑠 (𝐴, ·) + prune (Lines 9–10)
+
+Figure 2: Build-time lifting for 𝐴 = {𝑎 1, 𝑎 2, 𝑎 3 } (Alg. 2): (a) overlapping leaves and leaf GEMMs, (b) merged top-𝜅 lists 𝐿 𝑎 with floors 𝜏 𝑎 , (c) Eq. (1) lifting to shortlist N𝐴 = {𝐵, 𝐷, 𝐶 }, and (d) batched Chamfer ¯𝑠 (𝐴, ·) and RobustPrune ( 𝐵 prunes 𝐷 since ¯𝑠 (𝐵, 𝐷 ) ≥ ¯𝑠 (𝐴, 𝐷 )). 
+
+Algorithm 2: ColPiPNN graph construction. 
+
+Input: Documents P; leaf size ℓ; fanout 𝑓 ; list length 𝜅 ; coverage penalty 𝛾 ; shortlist size 𝐶 ; degree 𝑅 ; pruning 𝛼 .
+
+Output: Document graph 𝐺 . 
+
+> 1
+
+B ← Partition( tokens of P, ℓ, 𝑓 ) // overlapping leaves  
+
+> 2
+
+parallel for 𝜆 ∈ B do  
+
+> 3
+
+LeafMatches( 𝜆 ) // per-leaf matches  
+
+> 4
+
+parallel for each token 𝑎 of P do  
+
+> 5
+
+𝐿 𝑎 ← merge {𝐿 𝑎,𝜆 : 𝑎 ∈ 𝜆 } to top-𝜅 documents (max score)  
+
+> 6
+
+parallel for 𝐴 ∈ P do  
+
+> 7
+
+C𝐴 ← Ð𝑎 ∈𝐴 𝐿 𝑎 // candidate pool  
+
+> 8
+
+N𝐴 ← top-𝐶 documents in C𝐴 by Chamfer (𝐴, ·) (Eq. 1)  
+
+> 9
+
+Compute ¯ 𝑠 (𝐴, 𝐵 ) = Chamfer (𝐴, 𝐵 )/| 𝐴 | for all 𝐵 ∈ N 𝐴  
+
+> 10
+
+𝐺 fwd (𝐴 ) ← RobustPrune (𝐴, N𝐴 , 𝑅, 𝛼 ) 
+
+> 11
+
+parallel for 𝐴 ∈ P do  
+
+> 12
+
+𝐺 (𝐴 ) ← 𝐺 fwd (𝐴 ) ∪ { 𝐵 : 𝐴 ∈ 𝐺 fwd (𝐵 ) } // reverse edges  
+
+> 13
+
+if |𝐺 (𝐴 ) | > 𝑅 then  
+
+> 14
+
+𝐺 (𝐴 ) ← RobustPrune (𝐴, 𝐺 (𝐴 ), 𝑅, 𝛼 ) 
+
+> 15
+
+return 𝐺  
+
+> 16
+
+Procedure LeafMatches( 𝜆 ): 
+
+> 17
+
+𝑆 ← pairwise inner products of tokens in 𝜆 // one GEMM  
+
+> 18
+
+foreach token 𝑎 ∈ 𝜆 (of document 𝐴 ) do  
+
+> 19
+
+𝑣 𝑎,𝜆 (𝐵 ) ← max 𝑏 ∈𝐵 ∩𝜆 𝑆 𝑎𝑏 for each 𝐵 ≠ 𝐴 with 𝐵 ∩ 𝜆 ≠ ∅ 
+
+> 20
+
+𝐿 𝑎,𝜆 ← top-𝜅 documents 𝐵 by 𝑣 𝑎,𝜆 (𝐵 )
+
+steps and Algorithm 2 gives pseudocode: overlapping token par-titions (Section 3.1), lifting (Section 3.2), and scoring and pruning each shortlist (Section 3.3). Because all candidate shortlists are de-termined without searching the graph, the document-level Chamfer comparisons are known in advance and can be batched. 
+
+## 3.1 Overlapping Token Partitions 
+
+We flatten the collection into its 𝑀 token embeddings, where each token remembers the identifier of its document. Like PiPNN, we partition the tokens recursively via randomized ball carving (Line 1). Each subproblem samples a small fraction of its tokens as leaders and assigns each token to its closest leader by inner product. The recursion stops at leaves of at most ℓ tokens. 
+
+Fanout. Assigning each token to only its closest leader produces disjoint leaves, which can separate nearby tokens across parti-tion boundaries. As in PiPNN, we introduce overlap by assigning each token to its 𝑓 closest leaders. Single-vector PiPNN uses larger fanouts across multiple levels. Multi-vector documents need much less fanout, likely because a document’s many tokens already give neighboring documents many chances to share a leaf. In particular, we use only 𝑓 = 2 at the top level. Appendix C (Figure 11) ablates fanout. 
+
+Token lists. Within each leaf 𝜆 , we compute the inner products between all pairs of its tokens with one dense matrix multiplication (Line 17). Since the vertices of our graph are documents, we aggre-gate these inner products by document. For a token 𝑎 of document 
+
+𝐴 and another document 𝐵 with tokens in 𝜆 , let 
+
+𝑣 𝑎,𝜆 (𝐵 ) = max  
+
+> 𝑏 ∈𝐵 ∩𝜆
+
+⟨𝑎, 𝑏 ⟩
+
+be the best match of 𝑎 among the tokens of 𝐵 in the leaf. Each token keeps the 𝜅 documents with the largest values in a per-leaf list 𝐿 𝑎,𝜆 .Because top-level fanout assigns each token to 𝑓 leaves ( 𝑓 = 2 by default), we merge its per-leaf lists by taking the maximum score for each document and retain the 𝜅 best documents in a single token list 𝐿 𝑎 (Line 5). We write 𝑣 𝑎 (𝐵 ) for the score of 𝐵 ∈ 𝐿 𝑎 . Each token list 𝐿 𝑎 thus acts as an approximate top-𝜅 search result for token 𝑎 ,computed in batch across the whole collection. 
+
+## 3.2 Lifting Token Evidence to Document Scores 
+
+For a source document 𝐴 , the union of its token lists defines the candidate pool 
+
+C𝐴 =
+
+Ø
+
+> 𝑎 ∈𝐴
+
+𝐿 𝑎 ,
+
+which contains at most 𝜅 |𝐴 | documents. A candidate 𝐵 ∈ C 𝐴 typi-cally appears in the lists of only some tokens of 𝐴 , so its observed scores give an incomplete view of Chamfer (𝐴, 𝐵 ). To score 𝐵 from these partial lists, let 𝜏 𝑎 be the smallest score in 𝐿 𝑎 , or zero if 𝐿 𝑎 is empty, and let 𝑐 𝐴 (𝐵 ) = |{ 𝑎 ∈ 𝐴 : 𝐵 ∈ 𝐿 𝑎 }| be the number of tokens of 𝐴 whose lists contain 𝐵 . We estimate 
+
+Chamfer (𝐴, 𝐵 ) =∑︁  
+
+> 𝑎 ∈𝐴 𝐵 ∈𝐿 𝑎
+
+𝑣 𝑎 (𝐵 ) + ∑︁ 
+
+> 𝑎 ∈𝐴 𝐵 ∉𝐿 𝑎
+
+𝜏 𝑎 − 𝛾 (| 𝐴 | − 𝑐 𝐴 (𝐵 )) . (1) Each token of 𝐴 contributes its observed score 𝑣 𝑎 (𝐵 ) if 𝐵 ∈ 𝐿 𝑎 and the imputed value 𝜏 𝑎 otherwise. The last term is a coverage penalty 
+
+that subtracts 𝛾 ≥ 0 for each token of 𝐴 whose list omits 𝐵 , which favors candidates observed by many tokens of 𝐴 . The parameter 𝛾 
+
+interpolates between two extremes: setting 𝛾 = 0 reduces to score imputation alone (as in XTR [21] at query time), whereas a large 
+
+𝛾 ranks candidates by 𝑐 𝐴 (𝐵 ), the number of tokens of 𝐴 that vote 
+
+for 𝐵 , and uses margins above 𝜏 𝑎 only to break ties. We keep the 𝐶 
+
+candidates with the largest estimates as the shortlist N𝐴 (Line 8). Because every token 𝑎 ∈ 𝐴 with 𝐵 ∉ 𝐿 𝑎 contributes 𝜏 𝑎 − 𝛾 , sub-tracting Í𝑎 ∈𝐴 (𝜏 𝑎 −𝛾 ) (which depends only on 𝐴 ) from Equation (1) 
+
+> 4
+
+leaves Í𝑎 ∈𝐴 : 𝐵 ∈𝐿 𝑎 (𝑣 𝑎 (𝐵 ) − 𝜏 𝑎 + 𝛾 ). Ranking C𝐴 therefore scans only the observed entries of 𝐴 ’s token lists (at most 𝜅 |𝐴 | entries) and computes no inner products. Section 5.3 (Figure 5) shows that the coverage penalty improves shortlist accuracy over pure imputation (𝛾 = 0). Already at 𝛾 = 0.2, the estimate ranks candidates nearly identically to the vote count, because observed scores within a leaf exceed the list minimum 𝜏 𝑎 only slightly, so the penalty dominates. In practice, lifting therefore ranks candidates by their votes, and Equation (1) explains why votes work: they are score imputation with a dominant coverage penalty. 
+
+## 3.3 Scoring and Pruning the Shortlist 
+
+The shortlist is small enough to simply score on all tokens. For each 𝐵 ∈ N 𝐴 , we compute Chamfer (𝐴, 𝐵 ) and normalize it by the number of tokens of the source, ¯𝑠 (𝐴, 𝐵 ) = Chamfer (𝐴, 𝐵 )/| 𝐴 |,
+
+so that RobustPrune can compare scores from sources of different lengths (Line 9). We then prune the shortlist with RobustPrune (Line 10). In order of decreasing ¯ 𝑠 (𝐴, ·) , RobustPrune keeps the most similar remaining candidate 𝑝 ∗ as a neighbor and discards each remaining candidate 𝑐 with 𝛼 · ¯𝑠 (𝑝 ∗, 𝑐 ) ≥ ¯𝑠 (𝐴, 𝑐 ), which for 
+
+𝛼 = 1 means that 𝑐 is at least as similar to 𝑝 ∗ as to 𝐴 . It stops after 
+
+𝑅 neighbors or when no candidates remain. Because lifting delivers all of a document’s candidates at once, RobustPrune replaces PiPNN’s streaming HashPrune. Finally, we add the reverse of each edge (Line 12). A document whose list then exceeds 𝑅 neighbors is pruned again with RobustPrune, reusing the scores of its shortlist and scoring only its new reverse neighbors. For offline tasks like clustering or deduplication, keeping the top-𝑘 
+
+scored candidates instead of pruning builds a directed Chamfer 
+
+𝑘 -NN graph (Section 5.3). 
+
+## 3.4 Implementation Details 
+
+Int8 matrix kernels. ColPiPNN computes all inner products of the construction on int8 codes of the tokens with the CPU’s matrix units (AMX), from the leader assignments and the leaf computa-tions to the Chamfer comparisons of the document stage. The codes share a single scale for the whole collection. A Chamfer comparison is a small matrix product between the tokens of the two documents, followed by a maximum over the tokens of the candidate and a sum over the tokens of the source. Since all comparisons of a document are known in advance, we compute them in batches that reuse the tokens of the source across its candidates. To reuse cached candi-dates across documents as well, the document stage visits similar documents consecutively, ordering them by the closest leaders of their mean-pooled token vectors. 
+
+Building from compressed tokens. When fp32 tokens exceed memory, as on MS MARCO v2 (4.07 TB), ColPiPNN builds from TQ4 codes (Section 2) and decodes them to int8 on the fly, yielding essentially identical graphs at much lower memory (Appendix C). 
+
+## 4 ColPiPNN: Multi-Stage Search 
+
+Even on a high-quality graph, beam search scores thousands of neighbors per query (Line 5 of Algorithm 1), and each neighbor requires a full-token Chamfer comparison. Single-vector graph libraries reduce this cost by navigating on compact codes and rescoring only the final candidates at higher precision [31, 36], and MVSIC’s MV-Vamana search [16] applies this idea using 4-bit codes of all tokens. For multi-vector documents, however, token count matters as much as per-token precision because comparing a query 𝑄 with a document 𝐵 costs |𝑄 | · | 𝐵 | inner products. 
+
+Search Overview. During traversal, similarity scores only guide which vertex to expand next and which candidates stay in the beam, so coarse approximations suffice as long as the true nearest documents reach the top 𝑟 candidates retained for reranking. Algo-rithm 3 therefore replaces the single full-token Chamfer score of standard beam search (Algorithm 1) with three stages of increas-ing fidelity: a coarse filter on 16-token document summaries skips neighbors unlikely to enter the beam (Line 7), 1-bit navigation codes of token-pooled documents rank the survivors (Line 8), and full-token Chamfer similarity reranks only the final 𝑟 candidates (Line 10). Query pooling and the coarse filter are optional, and Section 5 evaluates each stage across recall levels. 
+
+## 4.1 Navigation Codes and Reranking 
+
+Navigation codes. When building the index, ColPiPNN pools similar tokens within each document with Ward’s method (Sec-tion 2) and stores each pooled token as a 1-bit code. For a query 𝑄 
+
+whose tokens carry weights 𝑤 𝑞 (all equal to one unless the query is compressed), the navigation score of a document 𝐵 with pooled tokens ˜ 𝐵 is nav (𝑄, 𝐵 ) = 1
+
+Í𝑞 𝑤 𝑞 ∑︁ 𝑞 ∈𝑄 
+
+𝑤 𝑞 max   
+
+> 𝑏 ∈˜𝐵
+
+
+
+1 − 2 ℎ(𝑞, 𝑏 )
+
+𝑑 
+
+
+
+, (2) where ℎ(𝑞, 𝑏 ) is the Hamming distance between the 1-bit codes of 𝑞 
+
+and 𝑏 . This score approximates Chamfer (𝑄, 𝐵 )/| 𝑄 |, and maximizing over ˜ 𝐵 reduces to minimizing Hamming distance, so scoring each token pair uses bitwise XOR and population count. 
+
+Query compression. Following prior work [16], ColPiPNN can also pool query tokens with Ward’s method for navigation, weight-ing each pooled token by the number of query tokens it replaces. Query compression applies only to navigation, while the coarse filter uses an 8-token summary and reranking uses the full query. 
+
+Reranking. Once the beam converges, ColPiPNN rescores its top 
+
+𝑟 candidates using Chamfer similarity between the full query and RSQ8 codes of all candidate tokens, and returns the top 𝑘 (Line 10). 
+
+## 4.2 Coarse Filter 
+
+Navigation scoring still examines all pooled tokens of each candi-date, even though most visited neighbors are far from the query. On collections whose navigation codes exceed the cache, scoring these distant neighbors becomes a bottleneck, so a coarse filter screens them out cheaply. When building the index, ColPiPNN summarizes each document into at most 16 centroids via spherical 
+
+𝑘 -means over its tokens and stores them as 1-bit codes. At query time, it summarizes the query into 8 centroids in the same way, weighting each centroid by its cluster size. The coarse score 𝑐 ( ¯𝑄, 𝐵 )
+
+evaluates Equation (2) between the query summary ¯ 𝑄 and the sum-mary of 𝐵 . Because Equation (2) normalizes by the total weight, 
+
+𝑐 ( ¯𝑄, 𝐵 ) and nav ( ˜𝑄, 𝐵 ) both estimate Chamfer (𝑄, 𝐵 )/| 𝑄 | and are 
+
+> 5
+
+Algorithm 3: ColPiPNN multi-stage search, adding coarse fil-tering, 1-bit navigation, and full-token reranking to Algorithm 1.                                                                                                      
+
+> Input: Graph 𝐺 ; entry vertex 𝑠 ; query 𝑄 ; beam width 𝐿 ; rerank size 𝑟 ; margin 𝑚 ; result size 𝑘
+> Output: 𝑘 approximate nearest documents of 𝑄
+> 1˜𝑄 ←pooled query; ¯ 𝑄 ←8-token query summary
+> 2𝐵 ← { 𝑠 };𝑉 ← ∅ ;𝑆 ← { 𝑠 }
+> 3while 𝐵 \𝑉 ≠∅do
+> 4𝑝 ←arg max 𝑢 ∈𝐵 \𝑉 nav (˜𝑄, 𝑢 );𝑉 ←𝑉 ∪ { 𝑝 }
+> 5foreach 𝑢 ∈𝑁 𝐺 (𝑝 ) \ 𝑆 do
+> 6𝑆 ←𝑆 ∪ { 𝑢 }// filtered neighbors stay seen
+> 7if |𝐵 |=𝐿 and 𝑐 (¯𝑄, 𝑢 )<min 𝑣 ∈𝐵 nav (˜𝑄, 𝑣 ) − 𝑚 then continue // filter, Eq. (3)
+> 8Compute nav (˜𝑄, 𝑢 )(Eq. (2)); insert 𝑢 into 𝐵 (keeping top 𝐿 )
+> 9R ← up to 𝑟 candidates in 𝐵 with the largest navigation scores
+> 10 return the 𝑘 documents in Rmaximizing Chamfer (𝑄, ·) (RSQ8)
+
+directly comparable. Before the beam holds 𝐿 candidates, every unseen neighbor is scored on its navigation codes. Once the beam is full with smallest navigation score 𝛽 , a new neighbor 𝑢 is scored on its navigation codes only if 
+
+𝑐 ( ¯𝑄, 𝑢 ) ≥ 𝛽 − 𝑚 (3) for a margin 𝑚 ≥ 0 (Line 7), and otherwise is marked as seen and skipped. The beam holds only navigation scores, so the filter decides which candidates are evaluated without changing their scores. We enable the coarse filter on the large collections (LoTTE, NQ, HotpotQA, and MS MARCO). 
+
+## 4.3 Precision for Long Documents and Billion-Token Collections 
+
+Long documents. On very long documents such as the 1,030-vector page images of ViDoRe (Merged), 1-bit navigation frequently misranks candidates (Table 8 in Appendix C). For such collections, ColPiPNN pools each document’s vectors more aggressively and navigates on RSQ8 codes of the pooled embeddings. 
+
+Memory-bounded collections. On billion-token collections such as MS MARCO v2, storing RSQ8 codes for every token uses pro-hibitive memory. Much as PLAID lowers per-token precision on MS MARCO v2 [32], ColPiPNN reranks directly on the TQ4 token codes used to build the graph (Section 3.4), navigates on 1-bit codes of the pooled documents (the sign bits of their TQ4 codes), and builds the coarse-filter summaries from decoded TQ4 tokens. 
+
+Search data. ColPiPNN builds all search structures (graph, nav-igation codes, coarse summaries, and rerank codes) once during indexing. All build times and memory figures in Section 5 include these structures, and query times include query preparation. 
+
+## 5 Experimental Evaluation 
+
+We compare ColPiPNN with eight multi-vector retrieval systems on eleven text datasets (up to 138 million documents and 7.95 billion tokens) and one collection of document images (Section 5.2). Abla-tion studies then isolate where its gains come from (Section 5.3). 
+
+Table 1: Evaluation datasets: documents ( 𝑛 ), tokens ( 𝑀 ), and average tokens per document ( 𝑀 /𝑛 ). Text datasets use ColBERTv2; ViDoRe (Merged) uses ColPali. 
+
+Dataset Domain 𝑛 𝑀 𝑀 /𝑛 
+
+NFCorpus bio-medical 3.6K 0.86M 235.5 SciFact scientific claims 5.2K 1.2M 235.7 ArguAna argument retrieval 8.7K 1.2M 139.3 SCIDOCS citation prediction 25.7K 3.8M 146.4 FiQA financial QA 57.6K 7.3M 126.9 Quora duplicate questions 523K 8.1M 15.6 LoTTE forum QA 2.43M 339M 139.7 NQ Wikipedia QA 2.68M 228M 85.1 HotpotQA multi-hop QA 5.23M 307M 58.6 MS MARCO v1 web passages 8.84M 597M 67.5 MS MARCO v2 web passages 138M 7.95B 57.5 ViDoRe (Merged) document images 7.2K 7.4M 1,030 
+
+## 5.1 Experimental Setup 
+
+Machine. We run all experiments on a dual-socket server with two 44-core Intel Xeon Platinum 8481C Sapphire Rapids processors (88 physical cores, 210 MB L3 cache, AVX-512, and AMX) and 1.4 TB of RAM. 
+
+Datasets. Table 1 summarizes our twelve evaluation datasets. Eight text collections come from BEIR [37] (NFCorpus [7], SciFact [41], ArguAna [40], SCIDOCS [9], FiQA [23], Quora, NQ [20], and Hot-potQA [43]), alongside LoTTE [33] and MS MARCO v1 and v2 [3]. At 7.95 billion tokens (4.07 TB in fp32, nearly 3 × our server’s RAM), MS MARCO v2 stress-tests billion-token scaling. We embed all text with ColBERTv2 [33] (128 dimensions, 32 tokens per query). For document images, we follow LEMUR [17] and merge the nine Eng-lish ViDoRe datasets [13] into ViDoRe (Merged), where ColPali [13] embeds each of the 7,158 pages into 1,030 vectors. We compute each query’s exact top-10 documents by brute force under Chamfer similarity and report 10@10 recall (Section 2). 
+
+Existing Systems. We compare against eight systems across the three main families of multi-vector retrieval. Among token-level systems, PLAID [32] (with 2-bit and 4-bit codes) uses ColBERTv2’s centroid-pruned residual index, WARP [34] adds XTR-style score imputation to PLAID’s 4-bit index, IGP [5] searches the centroids with a proximity graph, and SVH [16] searches a graph over all tokens and reranks the top lifted documents. For single-vector reductions, MUVERA [10] indexes fixed-dimensional document en-codings in a proximity graph and reranks candidates under Chamfer similarity. Among native document indexes, MV-Vamana [16] builds a Vamana graph [36] under Chamfer similarity, MV-IVF [16] clus-ters documents with multi-vector 𝑘 -means, and GEM [38] builds per-cluster graphs under a quantized earth mover’s distance. We omit FastPlaid [35], which matched PLAID’s recall on FiQA but searched 5–8 × more slowly in our testing. 
+
+Strengthening the Baselines. Unmodified, PLAID, WARP, IGP, and GEM cannot index even FiQA within our 2-hour limit, and MV-Vamana and MUVERA time out on larger collections. To isolate our algorithmic contribution rather than report unmodified baselines as out of time, we re-engineered every baseline without altering its    
+
+> 60.7 0.8 0.9 1.0 10 2
+> 10 3
+> 10 4
+> 10 5
+> QPS (88 cores)
+
+NFCorpus (3.6K)    
+
+> 0.7 0.8 0.9 1.0 10 3
+> 10 4
+> 10 5
+
+SciFact (5.2K)    
+
+> 0.7 0.8 0.9 1.0 10 2
+> 10 3
+> 10 4
+> 10 5
+
+ArguAna (8.7K)    
+
+> 0.7 0.8 0.9 1.0 10 2
+> 10 3
+> 10 4
+> 10 5
+
+SCIDOCS (25.7K)    
+
+> 0.7 0.8 0.9 1.0 10 2
+> 10 3
+> 10 4
+> 10 5
+> QPS (88 cores)
+
+FiQA (57.6K)    
+
+> 0.7 0.8 0.9 1.0 10 1
+> 10 2
+> 10 3
+> 10 4
+> 10 5
+
+Quora (523K)    
+
+> 0.7 0.8 0.9 1.0 10 2
+> 10 3
+> 10 4
+
+LoTTE (2.43M)     
+
+> 0.7 0.8 0.9 1.0 10 2
+> 10 3
+> 10 4
+> 10 5
+
+NQ (2.68M)    
+
+> 0.7 0.8 0.9 1.0
+
+10@10 recall 
+
+> 10 2
+> 10 3
+> 10 4
+> QPS (88 cores)
+
+HotpotQA (5.23M)    
+
+> 0.7 0.8 0.9 1.0
+
+10@10 recall  
+
+> 10 1
+> 10 2
+> 10 3
+> 10 4
+> 10 5
+
+MS MARCO v1 (8.84M)     
+
+> 0.6 0.7 0.8 0.9 1.0
+
+10@10 recall 
+
+> 10 2
+> 10 3
+> 10 4
+
+MS MARCO v2 (138M)    
+
+> 0.7 0.8 0.9 1.0
+
+10@10 recall 
+
+> 10 1
+> 10 2
+> 10 3
+> 10 4
+
+ViDoRe (Merged) (7.2K pages)    
+
+> ColPiPNN MV-Vamana+ MUVERA+ SVH+ MV-IVF+ PLAID 4-bit PLAID 2-bit WARP IGP GEM+ 0.7 0.8 0.9 1.0 10 2
+> 10 3
+> 10 4
+> 10 5
+> QPS (88 cores)
+
+NFCorpus (3.6K)    
+
+> 0.7 0.8 0.9 1.0 10 3
+> 10 4
+> 10 5
+
+SciFact (5.2K)    
+
+> 0.7 0.8 0.9 1.0 10 2
+> 10 3
+> 10 4
+> 10 5
+
+ArguAna (8.7K)    
+
+> 0.7 0.8 0.9 1.0 10 2
+> 10 3
+> 10 4
+> 10 5
+
+SCIDOCS (25.7K)    
+
+> 0.7 0.8 0.9 1.0 10 2
+> 10 3
+> 10 4
+> 10 5
+> QPS (88 cores)
+
+FiQA (57.6K)    
+
+> 0.7 0.8 0.9 1.0 10 1
+> 10 2
+> 10 3
+> 10 4
+> 10 5
+
+Quora (523K)    
+
+> 0.7 0.8 0.9 1.0 10 2
+> 10 3
+> 10 4
+
+LoTTE (2.43M)     
+
+> 0.7 0.8 0.9 1.0 10 2
+> 10 3
+> 10 4
+> 10 5
+
+NQ (2.68M)    
+
+> 0.7 0.8 0.9 1.0
+
+10@10 recall 
+
+> 10 2
+> 10 3
+> 10 4
+> QPS (88 cores)
+
+HotpotQA (5.23M)    
+
+> 0.7 0.8 0.9 1.0
+
+10@10 recall  
+
+> 10 1
+> 10 2
+> 10 3
+> 10 4
+> 10 5
+
+MS MARCO v1 (8.84M)     
+
+> 0.6 0.7 0.8 0.9 1.0
+
+10@10 recall 
+
+> 10 2
+> 10 3
+> 10 4
+
+MS MARCO v2 (138M)    
+
+> 0.7 0.8 0.9 1.0
+
+10@10 recall 
+
+> 10 1
+> 10 2
+> 10 3
+> 10 4
+
+ViDoRe (Merged) (7.2K pages) 
+
+> ColPiPNN MV-Vamana+ MUVERA+ SVH+ MV-IVF+ PLAID 4-bit PLAID 2-bit WARP IGP GEM+
+
+Figure 3: Query throughput (88 cores) versus 10@10 recall (document counts in parentheses). Curves show Pareto frontiers; omitted systems timed out or were not run (Table 3), except GEM+ on FiQA (59%) and Quora (31%). 
+
+retrieval algorithm or accuracy, producing strengthened baselines that exceed the unmodified state of the art. Specifically, we replace slow CPU 𝑘 -means and PyTorch centroid assignment with AMX-accelerated CPU 𝑘 -means [4], compute build-time Chamfer dis-tances with ColPiPNN’s int8 AMX kernel, and build single-vector graphs with GINGER’s PiPNN implementation [31]. For GEM, exact earth mover’s distances and pair caching allow it to index seven datasets instead of none. In the geometric mean, these optimizations speed up construction by over 17 × across the six build entries in Ta-ble 5 (2.1 × to over 260 ×) and raise query throughput by 13 × across the four search-accelerated baselines (3.0 × to 87 ×). Appendix A details each change and verifies that index quality is preserved. We denote these strengthened versions by MV-Vamana+, MUVERA+, SVH+, MV-IVF+, and GEM+, and keep the names PLAID, WARP, and IGP since we only accelerate their construction 𝑘 -means and leave their index formats and search code unchanged. 
+
+Environment and Protocol. We compile all C++ systems with Clang 21.1.8 ( -O3 -march=native ), except GINGER and GEM, which keep their own build configurations, and run PLAID, WARP, and IGP on PyTorch 2.5.1. We build each system in increasing order of dataset size under a 2-hour limit (12 hours on MS MARCO v2). Once a build exceeds this limit, we mark that dataset and all larger ones out of time (OOT). We measure query throughput across all 88 physical cores (using 176 hyperthreads for MVSIC, Appendix B), and latency as the mean query time on a single pinned thread. To trace each system’s Pareto frontier of query throughput and recall, we sweep search parameters down to 10 queries per second (details in Appendix B). 
+
+Index Parameters. ColPiPNN uses 𝑅 = 64, top-level fanout 𝑓 = 2, maximum leaf size ℓ = 1024, 𝜅 = 16, 𝐶 = 64, 𝛾 = 0.2, and 𝛼 = 1(𝛼 = 0.98 when building from TQ4 codes on MS MARCO v2). At search time, ColPiPNN navigates on 1-bit codes of documents pooled at Ward threshold 0.2 (removing 32–52% of tokens) and reranks the top 50–300 candidates on RSQ8 codes (TQ4 on MS MARCO v2). On the large text collections it also enables the coarse filter (Section 4.2), and on ViDoRe (Merged) it navigates on RSQ8 codes of pooled embeddings instead (Section 4.3). All baselines use their recommended release parameters. We will open-source our implementation, baseline improvements, benchmark harness, and build scripts. 
+
+## 5.2 Comparison with Existing Systems 
+
+We compare the systems on query throughput, latency, construction time, and memory, summarizing speedups across datasets by their 
+
+> 7
+
+Table 2: ColPiPNN speedup over the strongest competitor (I = MV-IVF+, S = SVH+, V = MV-Vamana+, M = MUVERA+) in 88-core query throughput, single-threaded latency, and build time. –: no competitor reaches 95% single-threaded above 10 QPS (HotpotQA) or 4-bit codes cap recall below 95% (v2).                                                                                                                            
+
+> Throughput Latency Dataset 90% 95% 90% 95% Build NFCorpus 1.9 ×I1.7 ×I1.7 ×I1.4 ×I2.0 ×ISciFact 3.6 ×I3.4 ×I2.7 ×I2.7 ×I1.8 ×MArguAna 4.2 ×I4.0 ×I2.4 ×I2.7 ×I2.3 ×ISCIDOCS 3.5 ×I3.8 ×I4.2 ×I5.0 ×I3.6 ×IFiQA 3.7 ×I5.0 ×I5.8 ×I6.2 ×I4.1 ×IQuora 5.0 ×V6.2 ×S3.2 ×V4.6 ×V1.9 ×ILoTTE 13.4 ×I10.2 ×I13.9 ×V20.4 ×I3.7 ×INQ 4.7 ×S18.0 ×I6.0 ×S18.5 ×M3.3 ×IHotpotQA 5.4 ×I13.5 ×I7.7 ×I–3.1 ×IMS MARCO v1 3.7 ×S19.6 ×I4.2 ×S11.8 ×V2.6 ×MMS MARCO v2 11.9 ×V–6.3 ×V–2.8 ×MViDoRe (Merged) 2.5 ×S2.6 ×S3.0 ×S3.2 ×S0.25 ×M
+
+geometric means (Table 2). Across all twelve datasets, ColPiPNN 
+
+answers queries faster at every recall level reached by a competitor 
+
+and builds fastest on all eleven text datasets , while using comparable or less memory than the other graph indexes. 
+
+Query Throughput. Figure 3 plots query throughput against re-call across all twelve datasets. ColPiPNN is the fastest system on every dataset at every recall level reached by a competitor, and its maximum recall (97.9–99.7%, and 94.6% on MS MARCO v2 under 4-bit codes) is higher than or within 1% of the best baseline’s. Its geometric mean speedup over the fastest competitor is 4.5 × at 90% recall (up to 13 × on LoTTE) and 6.0 × at 95% (up to 20 × on MS MARCO v1). Because different baselines are second-best on differ-ent datasets, ColPiPNN’s advantage over any single system is even larger. 
+
+Native document indexes (MV-IVF+, MV-Vamana+, GEM+). The Chamfer-based native indexes are the strongest competitors overall (at 90% recall, MV-IVF+ is second-best on seven datasets and MV-Vamana+ on two). On larger collections, ColPiPNN’s speedup over MV-IVF+ and MV-Vamana+ widens sharply with recall as their probe counts and beam widths grow rapidly. On ViDoRe (Merged), ColPiPNN is 4.2 × faster than MV-Vamana+ at 99% recall, a level no other competitor reaches. GEM+ builds its graphs under a quantized earth mover’s distance rather than Chamfer similarity, and its recall varies widely across datasets. It reaches 90–98% recall on SciFact, ArguAna, and ViDoRe (Merged), where ColPiPNN is 35–111 × faster at 90% recall, but plateaus at 31–85% on the other four datasets it indexes. 
+
+Single-vector reductions (MUVERA+). MUVERA+ avoids query-time token lifting, but approximating Chamfer closely requires high dimensionality and deep reranking. It is never the fastest competitor on query throughput, trailing ColPiPNN by 10.7 × in the geometric mean at 90% recall (4.6–30 ×) and 13.4 × at 95% (4.6–44 ×). 
+
+Token-level systems (PLAID, WARP, IGP, and SVH+). Centroid-based systems trail all other families. At 90% recall, the fastest of PLAID, WARP, and IGP achieves 52 × lower query throughput than ColPiPNN in the geometric mean and 175 × lower on MS MARCO v1 (228 × at 87% recall). Centroid pruning also limits their maximum recall to 88% (WARP), 93% (IGP and 2-bit PLAID), or 98% (4-bit PLAID). The token-graph system SVH+ avoids these limits and ranks second at 90% recall on three datasets, trailing ColPiPNN by 2.5 × on ViDoRe (Merged). However, it degrades sharply on longer documents and at high recall: it is 65 × and 127 ×
+
+slower than ColPiPNN on FiQA and HotpotQA. On MS MARCO v1, it drops from 8,442 to 476 queries per second between 90% and 95% recall (38 × lower than ColPiPNN). Section 5.3 shows that both ColPiPNN’s graph and its multi-stage search contribute to this advantage (Figure 8b). 
+
+Query Latency. Single-threaded latency follows the same ordering (Table 2; Figure 10 in Appendix C), with a geometric mean speedup over the fastest competitor of 4.3 × at 90% recall and 5.4 × at 95% (up to 14 × and 20 × on LoTTE). At 90% recall, ColPiPNN answers a query in 2.0 ms on MS MARCO v1, compared with 8.4 ms for SVH+. 
+
+Index Construction. Table 3 reports complete construction times, splitting ColPiPNN’s time into search codes and graph as in GIN-GER [31]. ColPiPNN builds 2.6–3.7 × faster than the fastest com-petitor on the five largest collections, 2.7 × faster in the geometric mean across all text datasets, and 2.2 × faster overall. These ratios compare against our strengthened baselines to isolate ColPiPNN’s algorithmic contribution. 
+
+Native document indexes. Comparing documents during construc-tion dominates build time: against MV-Vamana+, which uses the same int8 Chamfer kernels and thus isolates the construction algo-rithm, ColPiPNN builds 10.8 × faster in the geometric mean (12–16 ×
+
+on the seven largest text collections). MV-IVF+ is the fastest na-tive competitor (1.9–4.5 × slower on text datasets smaller than MS MARCO v2), while GEM+ takes 260–2,200 × longer and times out from LoTTE onward. 
+
+Single-vector reductions. MUVERA+ builds quickly when docu-ments are few relative to tokens, ranking second on MS MARCO v1 and v2 and building faster than ColPiPNN on the 7,158-page ViDoRe (Merged) collection (1.6 s versus 6.3 s) because it indexes one encoding per page whereas ColPiPNN partitions all 7.4 million page vectors. 
+
+Token-level systems. Even with accelerated 𝑘 -means, centroid-based systems spend 39–69 minutes on LoTTE and MS MARCO v1 (versus 1.0 and 1.5 minutes for ColPiPNN), while SVH+ builds 5–9 × more slowly on the medium and large collections up to MS MARCO v1 before running out of memory on MS MARCO v2. Against the unmodified baselines, the speedups are far larger (Table 5 in Appendix A). On FiQA, ColPiPNN (1.4 s) builds 50 ×
+
+faster in the geometric mean (7.2–135 ×) than the four systems that finish (MV-IVF, SVH, MV-Vamana, and MUVERA), while PLAID, WARP, IGP, and GEM exceed 2 hours. On MS MARCO v1 (1.5 minutes for ColPiPNN), six of the eight unmodified systems exceed 2 hours. Within ColPiPNN’s graph build, lifting takes only 2–3% of the time. On FiQA, NQ, and MS MARCO v1, the token stage takes 19–22%, scoring and pruning the shortlists 58–70%, and int8 quan-tization, locality ordering, and reverse edges the remaining 8–18%. 
+
+> 8
+
+Table 3: Index build times, including search codes (split into search codes and graph for ColPiPNN), grouped by index family. Cells are shaded by slowdown relative to the fastest system in each row (green: fastest; yellow-green to red: ≤ 3×, 3–10 ×, 10 –50 ×, > 50 ×/OOT/OOM). OOT: > 2 h(> 12 h on MS MARCO v2); OOM: > 1.4 TB RAM; –: WARP assumes 32-token queries. PLAID, WARP, and IGP use accelerated 𝑘 -means.                                                                                                                                                                
+
+> ColPiPNN Native document Red. Token-level Dataset Search codes Graph Total MV-IVF+ MV-Vamana+ GEM+ MUVERA+ SVH+ PLAID 4-bit PLAID 2-bit WARP IGP NFCorpus 90ms 375ms 465ms 910ms 2.8s 5m 39s 1.0s 1.2s 6.8s 7.1s 6.0s 10.6s SciFact 220ms 465ms 685ms 1.6s 3.8s 13m 28s 1.2s 1.8s 7.9s 10.1s 13.0s 14.8s ArguAna 160ms 295ms 455ms 1.0s 2.9s 6m 39s 1.4s 1.7s 9.2s 10.7s 7.9s 14.2s SCIDOCS 100ms 749ms 849ms 3.1s 6.9s 29m 57s 3.7s 4.2s 19.1s 23.9s 33.3s 30.0s FiQA 290ms 1.1s 1.4s 5.7s 17.1s 52m 5s 7.9s 8.3s 40.2s 27.0s 30.9s 56.2s Quora 370ms 1.2s 1.5s 2.9s 21.9s 20m 42s 59.6s 9.5s 29.1s 50.0s 53.2s 45.6s LoTTE 12.5s 49.2s 1m 2s 3m 46s 16m 50s OOT 5m 43s 8m 1s 39m 50s 39m 3s 42m 17s 39m 26s NQ 7.7s 28.8s 36.5s 2m 1s 8m 56s OOT 5m 56s 4m 49s 13m 19s 20m 1s 21m 29s 20m 18s HotpotQA 15.4s 38.7s 54.1s 2m 48s 11m 1s OOT 11m 59s 6m 27s 26m 9s 35m 1s 37m 4s 35m 34s MS MARCO v1 19.5s 1m 13s 1m 32s 6m 53s 22m 32s OOT 3m 56s 14m 8s 51m 1s 1h 7m 1h 9m 1h 4m MS MARCO v2 1m 8s 17m 31s 18m 39s 3h 35m 4h 32m OOT 51m 25s OOM OOT 11h 48m OOT OOT ViDoRe (Merged) 2.8s 3.6s 6.3s 13.0s 1m 19s 27m 8s 1.6s 8.1s 46.4s 48.1s –1m 43s
+
+Memory. Table 4 reports each index’s memory footprint. ColPiPNN spends most of its memory on RSQ8 rerank codes (89% of its 88 GB on MS MARCO v1), with little overhead from the graph, pooled 1-bit codes, and coarse summaries. Because the other non-centroid systems keep full-token rerank codes alongside bulkier navigation structures, ColPiPNN uses less memory than all of them on all ten text datasets except MS MARCO v2 and matches MUVERA+ on Vi-DoRe (Merged). Against the native document indexes, it uses 2–11% less than MV-IVF+, 26–29% less than MV-Vamana+, and 3.5–3.7 ×
+
+less than GEM+, which reranks in fp32. Against MUVERA+ and SVH+, it uses 3–68% and 45–51% less, with the largest gap to MU-VERA+ on Quora (3.1 ×), where documents are short. ColPiPNN’s peak construction memory is also 1.5–2.5 × lower than MV-IVF+’s on those datasets (Appendix C). Centroid-based systems are more compact (roughly half the memory for 4-bit PLAID and WARP, and 
+
+Table 4: Index memory (GB) in RAM (components in Appendix B), grouped by index family. Ours = ColPiPNN, I+ = MV-IVF+, V+ = MV-Vamana+, G+ = GEM+, M+ = MUVERA+, S+ = SVH+, P4/P2 = PLAID 4/2-bit, W = WARP. 
+
+Native doc. Red. Token-level Dataset Ours I+ V+ G+ M+ S+ P4 P2 W IGP NFCorpus 0.12 0.13 0.17 0.44 0.13 0.22 0.06 0.03 0.06 0.04 SciFact 0.17 0.19 0.24 0.63 0.19 0.32 0.09 0.05 0.09 0.05 ArguAna 0.17 0.19 0.24 0.63 0.20 0.32 0.09 0.05 0.09 0.05 SCIDOCS 0.54 0.58 0.75 1.95 0.63 1.01 0.27 0.15 0.26 0.14 FiQA 1.05 1.14 1.47 3.79 1.26 2.03 0.52 0.29 0.51 0.28 Quora 1.23 1.25 1.69 4.35 3.80 2.22 0.59 0.33 0.57 0.31 LoTTE 49.2 51.9 68.1 – 57.4 100 24.1 13.2 23.2 12.4 NQ 33.7 34.9 46.0 – 44.1 64.0 16.2 8.87 15.6 8.29 HotpotQA 45.8 46.8 61.9 – 67.6 82.8 21.8 12.0 21.0 11.2 MS MARCO v1 88.4 91.1 120 – 90.8 165 42.2 23.1 40.7 21.6 MS MARCO v2 672 690 540 – 718 – – 311 – –ViDoRe (Merged) 1.08 1.15 1.48 3.81 1.01 2.04 0.52 0.28 – 0.28 
+
+a quarter for 2-bit PLAID and IGP), but have one to two orders of magnitude lower query throughput. 
+
+Scaling to MS MARCO v2. MS MARCO v2 (138 million passages, 7.95 billion tokens, 4.07 TB in fp32) stress-tests every system on a dataset whose fp32 embeddings do not fit in memory. None of the eight unmodified baselines can index MS MARCO v2 within our memory and 12-hour time limits. Even after our optimizations, half of them still fail: SVH+ runs out of memory (a graph over 7.95 billion tokens alone would take 2.0 TB), while WARP, IGP, GEM+, and 4-bit PLAID exceed the 12-hour build limit. Building from TQ4 token codes, ColPiPNN finishes in just 18.6 minutes, compared with 51 minutes for MUVERA+ (2.8 ×), 3.6 hours for MV-IVF+ (12 ×), and 4.5 hours for MV-Vamana+ (15 ×). Only one centroid system finishes with accelerated 𝑘 -means: 2-bit PLAID (11.8 hours, 38 ×). At query time, ColPiPNN reaches 94.6% recall, whereas MV-Vamana+, MUVERA+, and MV-IVF+ plateau at 92%, 91%, and 89% on the same TQ4 rerank codes. At 90% recall, ColPiPNN serves 7,500 queries per second on 88 cores (7.3 ms single-threaded latency), 12 ×
+
+faster than MV-Vamana+ (46 ms) and 19 × faster than MUVERA+. At 87% recall, near 2-bit PLAID’s 89% maximum, ColPiPNN serves 12,200 queries per second, 9 × faster than MV-Vamana+, 56 × faster than MV-IVF+, and 223 × faster than 2-bit PLAID. Taken together, ColPiPNN brings nearly eight-billion-token multi-vector retrieval to a single CPU server, combining a sub-20-minute build with 7.3 ms latency at 90% recall. 
+
+## 5.3 Ablation Studies 
+
+We now examine the design choices behind ColPiPNN’s construc-tion and search. Our ablations are performed on FiQA, NQ, and MS MARCO v1 unless noted otherwise. We measure graph quality as the Chamfer comparisons per query standard full-token beam search (Algorithm 1) needs for a given recall (RSQ8 in Figure 4, exact fp32 in Figure 6 and Appendix C, without navigation codes, query compression, or the coarse filter). This measure isolates the graph from the search implementation and the hardware. 
+
+Graph Quality. Lifting replaces incremental insertion’s beam searches with an estimate from partial token evidence, yet produces           
+
+> 90.7 0.8 0.9 1.0
+> 10@10 recall
+> 1k 2k 5k 10k 20k
+> Chamfer comparisons / query
+> 1.6 £
+> FiQA
+> 0.7 0.8 0.9 1.0
+> 10@10 recall
+> 4.1 £
+> NQ
+> 0.7 0.8 0.9 1.0
+> 10@10 recall
+> 2.8 £
+> MS MARCO v1
+> ColPiPNN MV-Vamana+
+
+Figure 4: Graph quality: Chamfer comparisons/query vs. 10@10 recall under standard RSQ8 beam search (arrows: 95% recall). 8 32 128          
+
+> shortlist size C
+> 0.4 0.6 0.8
+> recall of exact 10-NN  FiQA
+> 832 128
+> shortlist size C
+> NQ
+> 832 128
+> shortlist size C
+> MS MARCO v1
+> Lifted estimate ( °= 0 :2) Imputation only ( °= 0) Observed scores only Vote count
+
+Figure 5: Recall of exact Chamfer 10-NN among the top-𝐶 lifted candidates for four ranking rules (2,000 sampled documents). 
+
+better graphs. Under the same standard beam search, ColPiPNN needs 1.6 ×, 4.1 ×, and 2.8 × fewer comparisons than MV-Vamana+ at 95% recall on FiQA, NQ, and MS MARCO v1 (Figure 4) while reaching higher maximum recall (98.9–99.4% versus 96.2–98.9%). Both graphs have similar average degree (19–27) and cost per ex-panded document, yet MV-Vamana+ requires beam widths up to 1,024 at 95% recall versus 256–384 for ColPiPNN. Although the two graphs link a similar share of each document’s exact 10-NNs, incremental insertion starts every search from one entry vertex and concentrates incoming edges on hubs: MV-Vamana+’s entry vertex receives 48,364 and 83,336 incoming edges on NQ and MS MARCO v1, whereas no document in ColPiPNN receives more than 137. 
+
+Lifted Shortlist Quality. On 2,000 sampled documents per dataset, we measure how many exact Chamfer 10-NNs appear in the top-𝐶 
+
+shortlist under four rankings of the same candidates (Figure 5): our estimate in Equation (1) ( 𝛾 = 0.2), pure score imputation ( 𝛾 = 0, as in XTR), the sum of observed scores, and the vote count 𝑐 𝐴 (𝐵 ). At 
+
+𝐶 = 64, the default shortlist captures 75%, 79%, and 72% of exact 10-NNs on FiQA, NQ, and MS MARCO v1 before pruning keeps roughly 20 neighbors per document. Pure imputation ( 𝛾 = 0) loses 4– 8 percentage points for 𝐶 ∈ [ 16 , 64 ]. The other three rankings agree within 0.8 percentage points of recall, and graphs built from vote counts stay within −7% to +4% of the default graph’s comparisons on FiQA and NQ. This agreement occurs because overlapping leaves act like locality-sensitive hash buckets: tokens sharing a leaf are already close, so observed scores 𝑣 𝑎 (𝐵 ) exceed 𝜏 𝑎 by only 0.025– 0.034 on average compared with the 𝛾 = 0.2 missing-token penalty. Once 𝛾 dominates that spread, lifting ranks primarily by vote count (𝛾 → ∞ ) and is insensitive to 𝛾 .0.85 0.90 0.95       
+
+> 10@10 recall
+> 1£
+> 2£
+> 4£
+> comparisons vs. default  FiQA
+> 0.85 0.90 0.95
+> 10@10 recall
+> NQ
+> 0.85 0.90 0.95
+> 10@10 recall
+> MS MARCO v1
+> lifting (default) chosen at random exact Chamfer
+
+Figure 6: Exact fp32 beam-search comparisons vs. default lifting when selecting 𝐶 = 64 candidates at random or by exact Chamfer. 
+
+Lifting vs. Random and Exact Shortlists. From the same candi-date pool of 676–1,128 documents on average, we compare lifting’s 64-candidate shortlist against random and exact-Chamfer selection (Figure 6). Random selection needs 2.0–6.0 × more comparisons at 90–98% recall and lowers maximum recall, confirming that ranking matters. Scoring the entire pool by exact Chamfer similarity com-putes 11–18 × more Chamfer scores and slows builds by 7.1–7.6 ×,yet produces graphs that need up to 15% more comparisons on FiQA, 8–23% more on NQ, and 32–64% more on MS MARCO v1. Although exact shortlists link more true 100-NNs (72–73% of edges versus 53–58% for lifting), their neighbors are less diverse and incoming edges are less evenly spread, leaving more documents with at most two incoming edges (33,708 versus 18,291 on MS MARCO v1) and a higher 99th-percentile in-degree (49–51 versus 41–44). Random selection spreads in-degrees evenly but links few near neighbors (6% of edges reach exact 10-NNs versus 23–25% for lifting). Lifting achieves both near-neighbor recall and balanced in-degrees while adding only 2–3% to build time. 
+
+Other Construction Choices. Appendix C evaluates three addi-tional construction choices. Top-level fanout 𝑓 = 2 is necessary and sufficient: 𝑓 = 1 needs up to 1.7 × more comparisons at 98% recall on MS MARCO v1, while higher fanout adds no consistent gain. Building on token-pooled documents hurts graph quality, cutting build time by 26–59% but needing up to 2 × more comparisons at 98% recall on MS MARCO v1, so ColPiPNN pools only for naviga-tion. Building from TQ4 codes yields essentially identical graphs across the entire recall range on FiQA, NQ, and MS MARCO v1, matching the query throughput and maximum recall (within 0.13 percentage points) of int8-built graphs. TQ4 construction is also 1.2–1.4 × faster on NQ and MS MARCO v1 and cuts MS MARCO v1 peak memory from 476 GB to 133 GB. 
+
+Scaling with Collection Size. To isolate collection size from data distribution, we build ColPiPNN from the same TQ4 codes (with four token shards on every size) on nested MS MARCO v2 subsets of 4.2M, 16.8M, 67.1M, and 138M documents (Figure 7). Construction scales linearly across all four sizes, with peak memory growing 31 × and build time 36 × over this 33 × increase (3.9 × memory and 4.0–4.3 × time per 4 × step). In contrast, search cost barely grows across this 33 × increase: comparisons per query rise from 2,359 to 2,793 at 80% recall and decrease from 8,571 (4.2M) to 6,805 (138M) at 90% recall, as denser neighborhoods trigger more pruning (at fixed 𝛼 = 0.98) and lower average out-degree from 28.1 to 25.7.    
+
+> 10 4.2M 16.8M 67.1M 138M
+> documents
+> 20 50 100 200 500 1k
+> build time (s)
+> linear 30 GB 119 GB 461 GB 943 GB
+> (a) Build time (peak memory)
+> 0.8 0.9
+> 10@10 recall
+> 2k 5k 10k 20k 50k
+> comparisons / query
+> (b) Search cost
+> 4.2M 16.8M 67.1M 138M (full)
+
+Figure 7: Scaling on nested MS MARCO v2 subsets (4-bit): (a) build time and peak memory; (b) comparisons/query vs. 10@10 recall. 0.8 1.0 500 1k 2k 5k 10k 20k 50k 100k       
+
+> QPS (88 cores)
+> FiQA
+> 0.8 1.0 500 1k 2k 5k 10k 20k 50k 100k NQ
+> 0.8 1.0 500 1k 2k 5k 10k 20k 50k
+> MS MARCO v1
+> 0.8 1.0
+> 10@10 recall
+> 500 1k 2k 5k 10k 20k 50k 100k
+> QPS (88 cores)
+> 0.8 1.0
+> 10@10 recall
+> 200 500 1k 2k 5k 10k 20k 50k 100k
+> 0.8 1.0
+> 10@10 recall
+> 200 500 1k 2k 5k 10k 20k 50k
+> (a) Search optimizations added one at a time (b) Graph versus search
+> Chamfer only + navigation codes, rerank + query compression + coarse filter ColPiPNN graph, full search ColPiPNN graph, Chamfer only MV-Vamana+ graph, full search MV-Vamana+ graph, Chamfer only
+
+Figure 8: Search ablations (int8 graphs). (a) Cumulative Pareto fron-tiers adding optimizations to RSQ8 search (“Chamfer only”; coarse filter on NQ, MS MARCO v1). (b) ColPiPNN vs. MV-Vamana+ graphs under Chamfer-only (dashed) and full search (solid). 
+
+Construction also scales well across cores, running 60 × faster on 88 threads than on a single thread on NQ (Appendix C). 
+
+Search Optimizations. Starting from standard beam search that scores each candidate with Chamfer similarity on RSQ8 codes of all its tokens, we add the optimizations of Section 4 one at a time (Figure 8a). Navigating on 1-bit codes of pooled documents and reranking the top 100 or 300 candidates accounts for most of the gain, speeding up search by 6.4–9.3 × between 80% and 95% recall without lowering maximum recall (99.4–99.6% compared with 98.9– 99.4%). Query compression adds up to 1.4 ×, and the coarse filter adds 1.3–1.5 × on NQ and MS MARCO v1 at 80% recall and 1.1– 1.5 × at 90% (less at higher recall, where more neighbors pass it). Together, these optimizations make search 9–13 × faster at 90–95% recall. The best navigation precision depends on document length: on the text datasets, 1-bit codes are 2.5–4.3 × faster than RSQ8 codes of pooled documents, whereas on ViDoRe (Merged), RSQ8 codes of pooled embeddings are 4.4 × faster (Table 8 in Appendix C). 2 5 10 20      
+
+> build time (s)
+> 0.75 0.80 0.85 0.90 0.95
+> 10@10 recall of 10-NN graph
+> brute force: 0.12 h
+> FiQA
+> 60 100 200 500
+> build time (s)
+> 0.80 0.85 0.90 0.95
+> brute force: 28 h
+> NQ
+> 150 300 1,000 2,000
+> build time (s)
+> 0.75 0.80 0.85 0.90 0.95
+> brute force: 255 h
+> MS MARCO v1
+
+Figure 9: Directed Chamfer 10-NN graphs: 10@10 recall (2,000 docs) vs. build time sweeping fanout, repetitions, 𝜅 , 𝐶 (curves: Pareto fron-tiers; brute force from 2,000-doc AMX runs). 
+
+Graph vs. Search Contributions. To separate the contributions of the graph and the search, we evaluate both ColPiPNN’s and MV-Vamana+’s graphs using ColPiPNN’s search implementation, with and without the optimizations (Figure 8b). The search optimizations speed up both graphs by 7–15 × between 80% and 97% recall, and on MV-Vamana+’s graph they run 8.5–16 × faster than MVSIC’s own search. ColPiPNN’s graph contributes a second factor that grows with collection size and recall, from 1.1–1.6 × on FiQA to 1.2–4.6 × on NQ and MS MARCO v1, and the two gains multiply. On NQ at 95% recall, ColPiPNN’s search raises MV-Vamana+ from 470 to 5,200 queries per second (11 ×), and its graph raises it to 17,400 (3.4 ×), a 37 × gain. 
+
+Chamfer 𝑘 -NN Graph Construction. Beyond ANNS indexes, build-time lifting constructs accurate directed Chamfer 𝑘 -NN graphs orders of magnitude faster than brute force (Figure 9; parameter sweep details in Appendix C). Keeping the top-10 scored shortlist candidates reaches 98.6% 10-NN recall in 20 seconds on FiQA, 98% in 8 minutes on NQ (200 × faster than brute force), and 92% in 9 minutes or 96% in 31 minutes on MS MARCO v1 (500 × faster than an estimated 255 hours for brute force). 
+
+## 5.4 Summary of Findings 
+
+(1) ColPiPNN achieves the fastest build and query times, even against strengthened baselines. On all twelve datasets, ColPiPNN delivers the highest query throughput (4.5 × over the strongest competitor at 90% recall and 6.0 × at 95% in the geo-metric mean, up to 20 × on MS MARCO v1) and lowest latency (4.3 × and 5.4 ×) at every recall level reached by a competitor. It builds fastest on all eleven text datasets (2.7 × on average, 2.2 ×
+
+overall, trailing only MUVERA+ on ViDoRe). (2) Centroid-based systems trail native document and graph indexes by an order of magnitude or more. Token-level IVF systems (PLAID, WARP, and IGP) achieve 52 × lower query throughput than ColPiPNN in the geometric mean at 90% recall (175 × lower on MS MARCO v1), build 33–45 × more slowly on MS MARCO v1 even with accelerated 𝑘 -means, and limit maximum recall to 88–98%. The closest competitors are our strengthened document-level and graph baselines (MV-IVF+, SVH+, MV-Vamana+, and MUVERA+). (3) Build-time lifting outperforms incremental insertion and exact candidate selection. Without document-level search 
+
+> 11
+
+during construction, ColPiPNN builds 10.8 × faster than MV-Vamana+ using the same Chamfer kernels while needing 1.6– 4.1 × fewer comparisons at 95% recall. Exact Chamfer selection slows builds by 7.1–7.6 × and yields less navigable graphs. (4) Graph navigation tolerates 1-bit pooled codes, and graph and search gains multiply. On text datasets, 1-bit pooled nav-igation with query compression, coarse filtering, and rerank-ing speeds up search by 7–15 × on both ColPiPNN and MV-Vamana+ graphs without reducing maximum recall (pooled RSQ8 is fastest on ViDoRe). On NQ at 95% recall, our search (11 ×) and graph (3.4 ×) compound to 37 × higher query through-put than MV-Vamana+. (5) Native multi-vector graph retrieval scales to billions of tokens on one machine. Construction scales linearly in both time and memory while search cost barely grows over a 33 ×
+
+corpus increase. On MS MARCO v2 (138M passages, 7.95B tokens), ColPiPNN builds in 18.6 minutes and serves 7,500 queries per second at 90% recall (7.3 ms latency), whereas no unmodified baseline can index it within our memory and 12-hour limits, and half still fail even after our optimizations. 
+
+## 6 Related Work 
+
+Token-level systems and score imputation. Most multi-vector systems retrieve tokens and lift them to documents on every query. PLAID [32] (ColBERTv2’s index [33]) prunes documents via token centroids before decompressing residuals, WARP [34] adds XTR-style score imputation [21], and IGP [5] searches the centroids with a proximity graph. Other token-level indexes add bit-vector pre-filtering or hierarchical clustering [26, 29], hash tokens [11, 22], or target GPUs [6, 27]. SVH [16] builds one proximity graph over all tokens and searches it for each query token, so both index size and search work scale with the total token count. These token-level systems all perform lifting at query time, and centroid pruning in PLAID, WARP, and IGP limits maximum recall to 88–98% (Sec-tion 5.2). ColPiPNN instead lifts once at build time via Equation (1) and searches a document-level graph. 
+
+Reductions to single-vector search. MUVERA [10] maps docu-ments and queries to fixed-dimensional vectors, searches a single-vector index, and reranks under Chamfer similarity, requiring thou-sands of dimensions and deep reranking for high recall. LEMUR [17] instead trains a corpus-specific neural projection. 
+
+Native multi-vector indexes. MV-Vamana and MV-IVF [16] in-dex documents directly under Chamfer similarity using a Vamana graph or multi-vector 𝑘 -means, while GEM [38] builds per-cluster graphs under a quantized earth mover’s distance. These native in-dexes avoid query-time lifting but compare documents throughout construction via insertion beam searches (MV-Vamana and GEM) or multi-vector clustering (MV-IVF). For example, GEM’s authors report 28 hours to index MS MARCO v1 on 160 threads [38]. In our benchmark, unmodified GEM times out even on NFCorpus, and our strengthened GEM+ reaches only 31–85% exact Chamfer recall on four of the seven datasets it indexes (Section 5.2). By contrast, ColPiPNN restricts comparisons to each document’s lifted shortlist. 
+
+Single-vector graphs, quantization, and pooling. Single-vector proximity graphs are built by incremental insertion [24, 36] or from approximate 𝑘 -NN graphs and hierarchical clusterings [14, 25, 28]. PiPNN [30] avoids incremental search by partitioning points into overlapping leaves and computing within-leaf edges with dense matrix multiplication, and GINGER [31] adds quantized search and graph compression. ColPiPNN extends partition-based con-struction to multi-vector documents by partitioning tokens and lifting within-leaf matches. As in compressed-code single-vector search [1, 2, 15, 18, 44], ColPiPNN combines rotation-based scalar quantization at three precisions with Ward token pooling [8, 42] for navigation only, since constructing the graph on pooled documents degrades graph quality (Appendix C). 
+
+## 7 Conclusion 
+
+We introduced ColPiPNN, showing that native proximity graphs for multi-vector retrieval can be both fast to build and fast to search even at billion-token scale. Rather than lifting token matches on every query or searching a partial graph during construction, ColPiPNN partitions all tokens into overlapping leaves and lifts within-leaf matches once at build time using a coverage-penalized estimate. This construction produces more navigable graphs than incremental insertion or exact Chamfer candidate selection. Fur-thermore, replacing pruning with top-𝑘 selection per-document enables the same pipeline to build accurate Chamfer 𝑘 -NN graphs 200–500 × faster than brute force. At query time, navigating on 1-bit codes of pooled documents with a coarse summary filter restricts high-precision Chamfer scoring to the final rerank. Across twelve datasets, even against eight baselines re-engineered for over 17 × faster builds and 13 × faster queries on average across the strengthened methods, ColPiPNN still builds 2.2 × faster overall and achieves 4.5 × higher geometric mean query throughput at 90% recall and 6.0 × at 95% (up to 20 × on MS MARCO v1, where six un-modified baselines exceed our 2-hour build limit). On the massive 7.95-billion-token MS MARCO v2 corpus, ColPiPNN builds in 18.6 minutes on one server and serves 7,500 queries per second at 90% recall, establishing native proximity graphs as a scalable foundation for multi-vector retrieval. 
+
+## References                 
+
+> [1] Fabien André, Anne-Marie Kermarrec, and Nicolas Le Scouarnec. 2015. Cache locality is not enough: High-Performance Nearest Neighbor Search with Product Quantization Fast Scan. Proceedings of the VLDB Endowment 9, 4 (Dec. 2015), 288–299. https://doi.org/10.14778/2856318.2856324 [2] Fabien André, Anne-Marie Kermarrec, and Nicolas Le Scouarnec. 2017. Accel-erated Nearest Neighbor Search with Quick ADC. In Proceedings of the 2017 ACM on International Conference on Multimedia Retrieval (Bucharest, Romania)
+> (ICMR ’17) . Association for Computing Machinery, New York, NY, USA, 159–166. https://doi.org/10.1145/3078971.3078992 [3] Payal Bajaj, Daniel Campos, Nick Craswell, Li Deng, Jianfeng Gao, Xiaodong Liu, Rangan Majumder, Andrew McNamara, Bhaskar Mitra, Tri Nguyen, Mir Rosenberg, Xia Song, Alina Stoica, Saurabh Tiwary, and Tong Wang. 2018. MS MARCO: A Human Generated MAchine Reading COmprehension Dataset. arXiv:1611.09268 [cs.CL] https://arxiv.org/abs/1611.09268 [4] Swann Bessa, Pierre-Emmanuel Mazaré, Gergely Szilvasy, Hugo Touvron, David Picard, Matthijs Douze, and Hervé Jégou. 2026. e-means: Outperforming k-means (in One-Tenth the Epochs). arXiv:2611.09501 https://arxiv.org/abs/2611.09501 [5] Zheng Bian, Man Lung Yiu, and Bo Tang. 2025. IGP: Efficient Multi-Vector Retrieval via Proximity Graph Index. In Proceedings of the 48th International ACM SIGIR Conference on Research and Development in Information Retrieval .[6] Zheng Bian, Man Lung Yiu, and Bo Tang. 2026. GIGP+: A CPU-GPU Co-Processing Engine for Multi-Vector Retrieval. In Proceedings of the 49th Inter-national ACM SIGIR Conference on Research and Development in Information Retrieval .https://doi.org/10.1145/3805712.3809743
+> 12
+
+[7] Vera Boteva, Demian Gholipour, Artem Sokolov, and Stefan Riezler. 2016. A Full-Text Learning to Rank Dataset for Medical Information Retrieval. Proceedings of the 38th European Conference on Information Retrieval . http://www.cl.uni-heidelberg.de/~riezler/publications/papers/ECIR2016.pdf [8] Benjamin Clavié, Antoine Chaffin, and Griffin Adams. 2024. Reducing the Foot-print of Multi-Vector Retrieval with Minimal Performance Impact via Token Pooling. arXiv:2409.14683 [cs.IR] https://arxiv.org/abs/2409.14683 [9] Arman Cohan, Sergey Feldman, Iz Beltagy, Doug Downey, and Daniel Weld. 2020. SPECTER: Document-level Representation Learning using Citation-informed Transformers. In Proceedings of the 58th Annual Meeting of the Association for Computational Linguistics , Dan Jurafsky, Joyce Chai, Natalie Schluter, and Joel Tetreault (Eds.). Association for Computational Linguistics, Online, 2270–2282. https://doi.org/10.18653/v1/2020.acl-main.207 [10] Laxman Dhulipala, Majid Hadian, Rajesh Jayaram, Jason Lee, and Vahab Mirrokni. 2024. MUVERA: Multi-Vector Retrieval via Fixed Dimensional Encodings. In 
+
+Neural Information Processing Systems (NeurIPS) .[11] Joshua Engels, Benjamin Coleman, Vihan Lakshman, and Anshumali Shrivastava. 2023. DESSERT: An Efficient Algorithm for Vector Set Search with Vector Set Queries. In Neural Information Processing Systems (NeurIPS) .[12] Ronald Fagin, Amnon Lotem, and Moni Naor. 2003. Optimal Aggregation Algorithms for Middleware. J. Comput. System Sci. 66, 4 (2003), 614–656. https://doi.org/10.1016/S0022-0000(03)00026-6 [13] Manuel Faysse, Hugues Sibille, Tony Wu, Bilel Omrani, Gautier Viaud, Céline Hudelot, and Pierre Colombo. 2025. ColPali: Efficient Document Retrieval with Vision Language Models. In The Thirteenth International Conference on Learning Representations (ICLR) .[14] Cong Fu, Chao Xiang, Changxu Wang, and Deng Cai. 2019. Fast Approximate Nearest Neighbor Search with the Navigating Spreading-out Graph. Proceedings of the VLDB Endowment 12, 5 (2019), 461–474. https://doi.org/10.14778/3303753. 3303754 [15] Jianyang Gao and Cheng Long. 2024. RaBitQ: Quantizing High-Dimensional Vectors with a Theoretical Error Bound for Approximate Nearest Neighbor Search. Proceedings of the ACM on Management of Data 2, 3, Article 167 (2024). [16] Kishen N Gowda, Laxman Dhulipala, Lars Gottesbüren, and Rajesh Jayaram. 2026. MV-IVF: Multi-Vector Retrieval via Multi-Vector Clustering. arXiv:2611.09040 [17] Elias Jääsaari, Ville Hyvönen, and Teemu Roos. 2026. LEMUR: Learned Multi-Vector Retrieval. In Proceedings of the 43rd International Conference on Machine Learning (ICML) . arXiv:2601.21853. [18] Hervé Jégou, Matthijs Douze, and Cordelia Schmid. 2011. Product Quantization for Nearest Neighbor Search. IEEE Transactions on Pattern Analysis and Machine Intelligence 33, 1 (2011), 117–128. [19] Omar Khattab and Matei Zaharia. 2020. ColBERT: Efficient and Effective Passage Search via Contextualized Late Interaction over BERT. In Proceedings of the 43rd International ACM SIGIR Conference on Research and Development in Information Retrieval . 39–48. [20] Tom Kwiatkowski, Jennimaria Palomaki, Olivia Redfield, Michael Collins, Ankur Parikh, Chris Alberti, Danielle Epstein, Illia Polosukhin, Jacob Devlin, Kenton Lee, Kristina Toutanova, Llion Jones, Matthew Kelcey, Ming-Wei Chang, Andrew M. Dai, Jakob Uszkoreit, Quoc Le, and Slav Petrov. 2019. Natural Questions: A Benchmark for Question Answering Research. Transactions of the Association for Computational Linguistics 7 (2019), 452–466. https://doi.org/10.1162/tacl_a_00276 [21] Jinhyuk Lee, Zhuyun Dai, Sai Meher Karthik Duddu, Tao Lei, Iftekhar Naim, Ming-Wei Chang, and Vincent Y. Zhao. 2023. Rethinking the Role of Token Retrieval in Multi-Vector Retrieval. In Neural Information Processing Systems (NeurIPS) .[22] Yiqi Li, Sheng Wang, Zhiyu Chen, Shangfeng Chen, and Zhiyong Peng. 2025. Approximate Vector Set Search: A Bio-Inspired Approach for High-Dimensional Spaces. In Proceedings of the 41st IEEE International Conference on Data Engineer-ing (ICDE) . 891–903. https://doi.org/10.1109/ICDE65448.2025.00072 [23] Macedo Maia, Siegfried Handschuh, André Freitas, Brian Davis, Ross McDer-mott, Manel Zarrouk, and Alexandra Balahur. 2018. WWW’18 Open Challenge: Financial Opinion Mining and Question Answering. In Companion Proceedings of The Web Conference 2018 . 1941–1948. [24] Yury A. Malkov and Dmitry A. Yashunin. 2020. Efficient and Robust Approximate Nearest Neighbor Search Using Hierarchical Navigable Small World Graphs. IEEE Transactions on Pattern Analysis and Machine Intelligence 42, 4 (2020), 824–836. [25] Magdalen Dobson Manohar, Zheqi Shen, Guy Blelloch, Laxman Dhulipala, Yan Gu, Harsha Vardhan Simhadri, and Yihan Sun. 2024. ParlayANN: Scalable and Deterministic Parallel Graph-Based Approximate Nearest Neighbor Search Algorithms. In Proceedings of the 29th ACM SIGPLAN Annual Symposium on Principles and Practice of Parallel Programming (Edinburgh, United Kingdom) 
+
+(PPoPP ’24) . Association for Computing Machinery, New York, NY, USA, 270–285. https://doi.org/10.1145/3627535.3638475 [26] Silvio Martinico, Franco Maria Nardini, Cosimo Rulli, and Rossano Venturini. 2026. Efficient Multivector Retrieval with Token-Aware Clustering and Hier-archical Indexing. In Proceedings of the 49th International ACM SIGIR Confer-ence on Research and Development in Information Retrieval . 3982–3987. https: //doi.org/10.1145/3805712.3809927 [27] Chenghao Mo, Ben Karsin, Philip Adams, and Minjia Zhang. 2026. VecFlow-Chamfer: A GPU-based Data Management System for High-Performance Multi-Vector Search on Superchips. Proceedings of the ACM on Management of Data 4, 1 (2026). https://doi.org/10.1145/3786706 [28] Javier Vargas Muñoz, Marcos André Gonçalves, Zanoni Dias, and Ricardo da Silva Torres. 2019. Hierarchical Clustering-Based Graphs for Large Scale Ap-proximate Nearest Neighbor Search. Pattern Recognition 96 (2019), 106970. https://doi.org/10.1016/j.patcog.2019.106970 [29] Franco Maria Nardini, Cosimo Rulli, and Rossano Venturini. 2024. Efficient Multi-vector Dense Retrieval with Bit Vectors. In Advances in Information Retrieval (ECIR) . 3–17. https://doi.org/10.1007/978-3-031-56060-6_1 [30] Tobias Rubel, Richard Wen, Laxman Dhulipala, Lars Gottesbüren, Rajesh Jayaram, and Jakub Łącki. 2026. PiPNN: Ultra-Scalable Graph-Based Nearest Neighbor Indexing. arXiv:2602.21247 [31] Daniel Salwasser, Lars Gottesbüren, Laxman Dhulipala, Jakub Łącki, Guy Blelloch, Rajesh Jayaram, Tobias Rubel, Kshiteej Sheth, Amir Zandieh, and Vahab Mirrokni. 2026. GINGER: Spicing Up Graph-Based Vector Search. arXiv:2611.08306 [32] Keshav Santhanam, Omar Khattab, Christopher Potts, and Matei Zaharia. 2022. PLAID: An Efficient Engine for Late Interaction Retrieval. In Proceedings of the 31st ACM International Conference on Information & Knowledge Management (CIKM) .[33] Keshav Santhanam, Omar Khattab, Jon Saad-Falcon, Christopher Potts, and Matei Zaharia. 2022. ColBERTv2: Effective and Efficient Retrieval via Lightweight Late Interaction. In Proceedings of the 2022 Conference of the North American Chapter of the Association for Computational Linguistics: Human Language Technologies (NAACL-HLT) .[34] Jan Luca Scheerer, Matei Zaharia, Christopher Potts, Gustavo Alonso, and Omar Khattab. 2025. WARP: An Efficient Engine for Multi-Vector Retrieval. In Proceed-ings of the 48th International ACM SIGIR Conference on Research and Development in Information Retrieval .[35] Raphaël Sourty. 2025. FastPlaid: A High-Performance Engine for Multi-Vector Search. https://github.com/lightonai/fast-plaid [36] Suhas Jayaram Subramanya, Devvrit, Harsha Vardhan Simhadri, Ravishankar Krishnaswamy, and Rohan Kadekodi. 2019. DiskANN: Fast Accurate Billion-Point Nearest Neighbor Search on a Single Node. In Neural Information Processing Systems (NeurIPS) .[37] Nandan Thakur, Nils Reimers, Andreas Rücklé, Abhishek Srivastava, and Iryna Gurevych. 2021. BEIR: A Heterogeneous Benchmark for Zero-shot Evaluation of Information Retrieval Models. In Thirty-fifth Conference on Neural Information Processing Systems (NeurIPS) Datasets and Benchmarks Track .[38] Yao Tian, Zhoujin Tian, Xi Zhao, Ruiyuan Zhang, and Xiaofang Zhou. 2026. GEM: A Native Graph-based Index for Multi-Vector Retrieval. Proceedings of the ACM on Management of Data 4, 3 (2026). https://doi.org/10.1145/3802065 [39] Shay Vargaftik, Ran Ben Basat, Amit Portnoy, Gal Mendelson, Yaniv Ben-Itzhak, and Michael Mitzenmacher. 2022. EDEN: Communication-Efficient and Robust Distributed Mean Estimation for Federated Learning. In Proceedings of the 39th International Conference on Machine Learning (ICML) , Vol. 162. [40] Henning Wachsmuth, Shahbaz Syed, and Benno Stein. 2018. Retrieval of the Best Counterargument without Prior Topic Knowledge. In Proceedings of the 56th Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers) , Iryna Gurevych and Yusuke Miyao (Eds.). Association for Computational Linguistics, Melbourne, Australia, 241–251. https://doi.org/10.18653/v1/P18-1023 [41] David Wadden, Shanchuan Lin, Kyle Lo, Lucy Lu Wang, Madeleine van Zuylen, Arman Cohan, and Hannaneh Hajishirzi. 2020. Fact or Fiction: Verifying Scientific Claims. In Proceedings of the 2020 Conference on Empirical Methods in Natural Language Processing (EMNLP) . Association for Computational Linguistics, Online, 7534–7550. https://doi.org/10.18653/v1/2020.emnlp-main.609 [42] Joe H. Ward. 1963. Hierarchical Grouping to Optimize an Objective Function. J. Amer. Statist. Assoc. 58, 301 (1963), 236–244. https://doi.org/10.1080/01621459. 1963.10500845 [43] Zhilin Yang, Peng Qi, Saizheng Zhang, Yoshua Bengio, William W. Cohen, Ruslan Salakhutdinov, and Christopher D. Manning. 2018. HotpotQA: A Dataset for Diverse, Explainable Multi-hop Question Answering. arXiv:1809.09600 [cs.CL] https://arxiv.org/abs/1809.09600 [44] Amir Zandieh, Majid Daliri, Majid Hadian, and Vahab Mirrokni. 2025. Turbo-Quant: Online Vector Quantization with Near-optimal Distortion Rate. arXiv preprint arXiv:2504.19874 (2025). 
+
+## A Baseline Optimizations 
+
+Section 5.1 summarizes our baseline optimizations. Table 5 com-pares the build time and query throughput of each released imple-mentation and our strengthened version on a representative dataset. In the geometric mean, these optimizations speed up index con-struction by over 17 × across the six build entries and raise query 
+
+> 13
+
+throughput by 13 × across the four search-accelerated baselines. None of these changes alters a system’s retrieval algorithm, its parameters, or its search results beyond run-to-run noise. 
+
+Centroid-Based Systems. PLAID, WARP, IGP, and GEM train their token centroids with FAISS 𝑘 -means and assign every token to its nearest centroid with PyTorch, both intended for a GPU. We train the centroids on the CPU with e-means [4], a 𝑘 -means variant that converges in fewer epochs. Our AMX kernel computes all nearest-centroid assignments, both within e-means and for the final codes, about 40 × faster than PyTorch on the CPU. The index format and the search code are unchanged. On our CPU-only machine, FAISS takes 640 seconds per 𝑘 -means iteration to train PLAID’s 32,768 centroids for FiQA, so 𝑘 -means alone would take 3.6 hours. With our changes, PLAID builds its entire 2-bit index in 27 seconds. WARP and IGP use the same two steps and, with our changes, build FiQA in 30.9 and 56.2 seconds. The resulting indexes are as accurate as the original ones, with an nDCG@10 for PLAID and WARP on FiQA within 0.4 points of the values reported by Scheerer et al. [34]. 
+
+MV-Vamana+ and MV-IVF+. Both build with MVSIC’s code and compute every Chamfer distance during construction with the int8 AMX kernel of ColPiPNN instead of MVSIC’s fp32 code. MV-Vamana+ builds 7–11 × faster than MV-Vamana, and its graphs are equivalent to the original ones (Chamfer comparisons within 2% on FiQA). It indexes MS MARCO v1 in 22.5 minutes, whereas the original implementation exceeds the time limit. MV-IVF+ builds 2.1–3.1 × faster than MV-IVF on FiQA and NQ and reaches the same query throughput, with a maximum 10@10 recall of 0.994 compared with 0.992 on FiQA. 
+
+MUVERA+ and SVH+. Both replace MVSIC’s Vamana construc-tion with PiPNN from the GINGER library [31], over the fixed-dimensional encodings (MUVERA+) or over all tokens (SVH+), and search the resulting graphs with MVSIC’s code, unchanged. MVSIC’s MUVERA builds a Vamana graph over the encodings and exceeds the time limit on NQ. MUVERA+ builds 24–62 × faster on FiQA and Quora, searches at least as fast, and indexes all twelve datasets, including MS MARCO v1 in 4 minutes and MS MARCO v2 in 51 minutes. SVH builds a Vamana graph over all tokens, which takes 42 minutes for the 228 million tokens of NQ. SVH+ builds 4.7–8.9 × faster on the seven BEIR datasets up to NQ and, on FiQA, reaches the same query throughput and a maximum 10@10 recall of 0.986 compared with 0.985. 
+
+MS MARCO v2. The fp32 tokens of MS MARCO v2 do not fit in memory, so MV-Vamana+, MUVERA+, and MV-IVF+ build from the same TQ4 codes as ColPiPNN. SVH+ runs out of memory, since the edges of its graph over 7.95 billion tokens alone would take 2.0 TB. MV-Vamana+ still computes Chamfer distances with the int8 AMX kernel and searches its graph with ColPiPNN’s TQ4 search code. MUVERA+ computes its encodings from the decoded tokens, stores them in int8, indexes them with PiPNN, and reranks the candidates of GINGER’s search on the TQ4 codes with ColPiPNN’s AMX Chamfer kernel. 
+
+Graph Search. The beam search that MVSIC’s graph indexes share allocated a visited table of about 𝐿 2 bytes for each query, so query throughput collapsed at large beam widths when all threads searched. We reuse one table per thread, which leaves the search results unchanged and raises, for example, the query throughput of MUVERA+ on FiQA at 𝐿 = 8192 from 68.8 to 667 queries per second. 
+
+GEM+. GEM’s released construction inserts each document into the graphs of its clusters with HNSW’s insertion procedure, com-paring documents by the quantized earth mover’s distance (qEMD), a transport problem over their cluster codes solved by network sim-plex. Profiling shows that 91% of its build time is spent in HNSW’s neighbor-selection heuristic. Whenever a new edge overflows a neighbor’s list of 48 edges, the released code recomputes the qEMD between all pairs of the neighbor’s candidates, up to about 1,100 transport problems, while holding the neighbor’s lock, leaving only about 20 of 176 threads busy. We make three changes that leave GEM’s algorithm and parameters unchanged. First, we solve each transport problem over the documents’ distinct cluster codes with summed masses, which has the same optimum and is six times smaller on NFCorpus. We also remove the solver’s limit of 1,000 iterations, which stopped it before the optimum on NFCorpus’s long documents and made the distance depend on the order of its ar-guments. Where the released solver converges, as on MS MARCO, the distances are identical. Second, we cache qEMD per pair of documents, which is exact because the distance is now determin-istic and symmetric. On a 50,000-passage sample of MS MARCO, caching reduces the transport problems solved per insertion from about 20,000 to about 215. Third, we add locks to two hash maps that all construction threads modified concurrently, which crashed the faster construction. With these changes, GEM+ indexes NFCor-pus in 5.6 minutes (down from over 2 hours) and finishes all six text datasets up to Quora plus ViDoRe (Merged) within the time limit, timing out from LoTTE onward. To check that they leave the index’s quality unchanged, we build both versions from the same preprocessed sample of 50,000 Quora documents, which are short enough for the released construction to finish within our time limit. The released builder takes 104 minutes versus 83 seconds for GEM+, and both indexes reach the same 10@10 recall (within 0.004 at every search setting, peaking at 0.662 and 0.663). For query throughput, we run 88 single-threaded workers over the queries, as for PLAID and WARP, instead of GEM’s parallel search of each query on all threads. This change required making one per-query buffer thread-local and leaves the search results unchanged. 
+
+## B Experimental Details 
+
+Datasets. Following standard practice in multi-vector retrieval benchmarks [16], we evaluate on all queries for smaller query sets (NFCorpus: 323, SciFact: 300, FiQA: 648) and a fixed random sam-ple of 1,000 queries when the split is larger; 1,000 queries yields stable recall and latency estimates while keeping exact brute-force ground-truth computation (up to 138 million documents) and full parameter sweeps tractable. For MS MARCO v2, whose 7.95 billion token embeddings occupy 4.07 TB in fp32, we encode the corpus with our own AMX implementation of the ColBERTv2 encoder. Its embeddings have a cosine similarity of at least 0.99999 to those of the reference implementation. 
+
+Environment and Threads. GINGER, which builds the graphs of MUVERA+ and SVH+, is compiled with its own configuration (GCC 
+
+> 14
+
+Table 5: Effect of our optimizations on the baselines, on one dataset each. Build: each system’s own build timer; for MVSIC systems, this excludes the load-time quantization included in Table 3. QPS: query throughput with all threads at the given beam width, or at the highest recall for GEM+. OOT: out of time (2 hours).                                                                              
+
+> System Change Dataset Metric Released Ours Speedup PLAID (2-bit) CPU 𝑘 -means, AMX nearest-centroid assignment FiQA build OOT 27.0 s >260 ×
+> MV-Vamana+ int8 AMX Chamfer kernel for construction FiQA build 181 s 16.7 s 10.9 ×
+> MV-IVF+ int8 AMX Chamfer kernel for multi-vector 𝑘 -means FiQA build 10.1 s 4.8 s 2.1 ×
+> MUVERA+ PiPNN graph over the encodings FiQA build 189 s 7.8 s 24 ×
+> SVH+ PiPNN graph over the tokens FiQA build 68.4 s 8.0 s 8.5 ×
+> GEM+ exact, cached earth mover’s distance; thread safety NFCorpus build OOT 339 s >21 ×
+> MV-Vamana+ one visited table per thread in beam search FiQA, 𝐿 =8192 QPS 52.5 159 3.0 ×
+> MUVERA+ one visited table per thread in beam search FiQA, 𝐿 =8192 QPS 68.8 667 9.7 ×
+> SVH+ one visited table per thread in beam search FiQA, 𝐿 =4096 QPS 4.7 58.4 12.4 ×
+> GEM+ one query per worker instead of each query on all threads NFCorpus QPS 15.9 1,391 87 ×
+
+15.2, -O2 -march=native ), and GEM+ keeps GEM’s flags ( -Ofast -march=native ). PLAID, WARP, and IGP run on Python 3.11. Every system builds with its default thread configuration, which is 88 threads for PLAID and WARP and all 176 hyperthreads for MVSIC, GEM+, and ColPiPNN. For query throughput, PLAID, WARP, and GEM+ run 88 single-threaded workers over a shared index, IGP and ColPiPNN use 88 threads, and MVSIC searches the queries in parallel on all 176 hyperthreads. 
+
+Systems on Each Dataset. MV-Vamana+ and MV-IVF+ are built with ColPiPNN’s int8 AMX Chamfer kernel, and MUVERA+’s en-codings and SVH+’s tokens are indexed with PiPNN. All four are searched with MVSIC’s code, except on MS MARCO v2, where MV-Vamana+ uses ColPiPNN’s TQ4 search, MUVERA+ uses GINGER’s search with a Chamfer rerank on the same TQ4 codes, MV-IVF+ reranks on TQ4 codes, and SVH+ runs out of memory. On ViDoRe (Merged), ColPiPNN navigates on RSQ8 codes of pooled embed-dings, and WARP is not run, since its implementation assumes 32-vector queries. 
+
+Build Times. We detail what each system’s build time includes. For ColPiPNN, Table 3 reports the construction of the quantized search data (RSQ8 rerank codes, pooled documents with their 1-bit navigation codes, and the coarse filter’s summaries) and of the graph separately. On ViDoRe (Merged), its search data are RSQ8 codes of all vectors and of the pooled embeddings. ColPiPNN, MV-Vamana+, and MV-IVF+ use int8 AMX Chamfer kernels, and on MS MARCO v2, ColPiPNN, MV-Vamana+, MUVERA+, and MV-IVF+ build from shared pre-quantized TQ4 token codes (encoded from the 4.07 TB fp32 embeddings in a one-time, disk-bound pass of about 1 hour, whereas 2-bit PLAID quantizes from raw embeddings during its timed build). For MV-Vamana+, MUVERA+, and SVH+, build times include the TQ4 navigation and RSQ8 rerank codes that MVSIC constructs at load time. For MV-IVF+, they include its RSQ8 rerank codes and load-time 1-bit codes (on MS MARCO v2, its 1-bit leaf codes and TQ4 center codes). GEM+’s times include GEM’s preprocessing: token clustering, cluster codes, and the assignment of documents to clusters. 
+
+Index Memory. We detail each system’s RAM footprint below. ColPiPNN keeps its graph, the 1-bit navigation codes of the pooled documents, the coarse filter’s summaries (LoTTE, NQ, HotpotQA, and MS MARCO), and RSQ8 rerank codes of all tokens (TQ4 on MS MARCO v2). On ViDoRe (Merged), Table 4 reports the in-dex navigating on RSQ8 codes of embeddings pooled at threshold 1.0 (the Pareto-optimal setting at 90–95% recall), while Figures 3 and 10 sweep thresholds 0.3–1.0. MV-Vamana+ and MUVERA+ keep a graph, TQ4 navigation codes, and RSQ8 rerank codes. On MS MARCO v2, both rerank on the TQ4 token codes, on which MV-Vamana+ also navigates directly without separate navigation struc-tures (explaining its smaller 540 GB footprint versus ColPiPNN’s 672 GB in Table 4). SVH+ keeps a graph over all tokens, a token-to-document map, and TQ4 navigation and RSQ8 rerank codes of all tokens. MV-IVF+ keeps its 𝑘 -means tree, TQ4 codes of its cluster centers, 1-bit leaf codes of all tokens, and RSQ8 rerank codes of all tokens (TQ4 token codes on MS MARCO v2); storing 1-bit codes for every token while ColPiPNN pools documents first explains why MV-IVF+ uses 2–12% more memory than ColPiPNN (91.1 versus 88.4 GB on MS MARCO v1, with 12.4 versus 9.6 GB in navigation structures alongside 78.8 GB of rerank codes). PLAID, WARP, and IGP keep centroids, codes, and residuals, and GEM+ keeps its graph, fp32 token vectors for its exact Chamfer rerank, and each token’s cluster code. 
+
+ViDoRe (Merged) Protocol. A pass over the 1,000 queries of ViDoRe (Merged) takes only milliseconds, so each configuration runs for at least 1 second instead of 10. Beam widths and PLAID’s candidate counts stop at the first value that reaches the number of pages, and a MVSIC sweep also stops once its recall has not improved for three consecutive settings. 
+
+Parameters. Table 6 lists the construction parameters and the search sweeps of every system. For GEM, 𝑀 , the construction beam width, and the query-side cluster filter are the defaults of the re-leased code, while the number of clusters per document and the cluster counts follow the MVSIC suite. 
+
+## C Additional Experiments 
+
+Query Latency. Figure 10 shows single-threaded query throughput versus recall on all twelve datasets, and Section 5.2 summarizes the speedups. 
+
+> 15
+
+Table 6: Construction parameters and search sweeps. RSQ8, TQ4: the 8-bit and 4-bit codes of Section 2. 𝑟 : number of reranked documents. 𝑎 Also 𝑟 = 10 ,000 on Quora, NQ, and HotpotQA.                                                                                                                  
+
+> System Construction Search sweep ColPiPNN 𝑅 =64; top-level fanout 𝑓 =2; leaves of at most ℓ=1,024 tokens; leaders sampled at 2% (at most 1,024 at the root and 512 below);
+> 𝜅 =16; 𝐶 =64; 𝛾 =0.2; 𝛼 =1. MS MARCO v2: from TQ4 codes,
+> 𝛼 =0.98.
+> 𝐿 16–8,192; 𝑟 ∈ { 50 ,100 ,300 }; navigation on 1-bit codes of documents pooled at Ward threshold 0.2; optional query compression (Ward 0.2); coarse filter with 16-token summaries, 8-token query summaries, and margin 0.06 on LoTTE, NQ, HotpotQA, and MS MARCO. ViDoRe (Merged): RSQ8 navigation on embeddings pooled at thresholds {0.3,0.5,0.7,1.0}with
+> 𝑟 ∈ { 30 ,50 ,100 }(1-bit navigation also evaluated in Table 8). MS MARCO v2: TQ4 rerank codes (with 1-bit pooled navigation and coarse filter), 𝑟 ∈ { 100 ,300 }.MV-Vamana+ 𝑅 =64, 𝐿 =128, 𝛼 =1. MS MARCO v2: from TQ4 codes. 𝐿 16–8,192; TQ4 navigation, RSQ8 rerank of {20 ,50 }. MS MARCO v2: TQ4 only, 𝐿 10–4,096. MUVERA+ Encodings of 10,240 dimensions (2,560 on MS MARCO); PiPNN graph from GINGER with maximum degree 64, fanout (10 ,3), two passes, 𝛼 =1.
+> 𝐿 16–16,384; TQ4 navigation on the encodings; RSQ8 rerank (TQ4 on MS MARCO v2) of 𝑟 ∈ { 500 ,1000 ,5000 }𝑎 .SVH+ PiPNN graph over all tokens from GINGER, configured as for MUVERA+. Per-token 𝐿 16–8,192; RSQ8 rerank of 𝑟 ∈ { 50 ,100 }on the five smallest datasets and ViDoRe (Merged), {50 ,100 ,500 }on the others. MV-IVF+ Multi-vector 𝑘 -means tree with 5 int8 Lloyd iterations per level; leaves of 100 documents on the five smallest datasets and ViDoRe (Merged), 500 on the others. Probes 1–16,384 (1–1,024 on ViDoRe (Merged)) on 1-bit codes with query compression (Ward 0.5); RSQ8 rerank (TQ4 on MS MARCO v2) of 20–500 documents. PLAID 2 and 4 bits per dimension; 2 ⌊log 2(16 √𝑀 )⌋ centroids; CPU 𝑘 -means, 5 epochs. Probed cells {1,2,4,8} × candidate documents
+> {256 ,1,024 ,4,096 ,16 ,384 }, with centroid-score thresholds 0.5–0.4. WARP 4 bits per dimension; centroids as for PLAID. 𝑛 probe ∈ { 4,8, . . . , 128 }; WARP’s default 𝑡 ′and bound 128. IGP 2 bits per dimension; centroids as for PLAID. 𝑛 probe 1–32 ×probed candidates 100–1,000. GEM+ 𝑀 =24; construction beam width 80; 4 clusters per document; 1,024–8,192 fine and 64–128 coarse token clusters. Beam width 100–4,000; rerank {256 ,512 ,1024 }; query-side filter of 4 clusters per token.
+
+Partition Overlap. PiPNN assigns each point to several leaders so that close points share at least one leaf. Because a document has many tokens that can share leaves, ColPiPNN assigns each token to its two closest leaders at the top level and one leader below. Figure 11 varies this top-level fanout from 1 to 4. Without overlap, the graphs need 8–19% more comparisons than the default at 95% recall and 14–70% more at 98%. The gap grows with collection size and target recall, reaching 1.7 × the comparisons of the default graph at 98% recall on MS MARCO v1. Beyond two leaders, more overlap does not improve the graph. Fanouts 3 and 4 fluctuate around the default without a consistent trend (on NQ, fanout 3 needs 10% fewer comparisons at 95% recall but 22% more at 98%) while increasing build time by 9–19% on NQ and MS MARCO v1. Two top-level leaders are therefore necessary and sufficient: with many tokens per document, a second leader mainly rescues tokens near partition boundaries, which matter most for hard neighbors at high recall. 
+
+Building on Token-Pooled Documents. Pooling similar tokens within each document with Ward’s method [42] shortens docu-ments considerably, and ColPiPNN already navigates on pooled documents at query time. Building the graph on pooled documents can also reduce construction work, since every build stage scales with token count. We pool with thresholds 𝑡 ∈ { 0.1, 0.2, 0.35 , 0.5},which keep 66–69% of the tokens at 𝑡 = 0.1 and 34–35% at 𝑡 = 0.5on NQ and MS MARCO v1, and build the graph on the pooled documents while searches in Figure 12 use exact fp32 Chamfer beam search on the full documents. Pooling shortens the graph build by 26–59% on NQ and 26–52% on MS MARCO v1 (excluding pooling time), but Figure 12 shows that it degrades graph qual-ity, especially on larger collections. On FiQA, the graphs built on pooled documents need at most 13% more comparisons than the default, and on NQ 10–28% more at 95% recall. On MS MARCO v1, they need 42–57% more at 95% recall and 1.8–2.0 × as many at 98%. On MS MARCO v2, a graph built on documents pooled at 
+
+𝑡 = 0.2 needs 2.2 × the comparisons of the full-document graph at 90% recall under the same TQ4 search. On MS MARCO v1, even the mildest threshold ( 𝑡 = 0.1, merging only near-duplicate tokens) degrades graph quality almost as much as 𝑡 = 0.5. Because Ward pooling replaces merged tokens with unweighted re-normalized centroids, repeated terms lose multi-plicity in the Chamfer sum, which likely distorts the document-to-document scores used during pruning. ColPiPNN therefore builds its graph on full documents and uses pooled documents only for navigation codes at search time, where reranking on all tokens corrects their errors. 
+
+Building from TQ4 Codes. Building from TQ4 codes yields essen-tially identical graphs to int8 builds while using far less memory and running faster on large collections. On MS MARCO v2, ColPiPNN builds its graph from TQ4 codes of the tokens, decoding them to int8 for every Chamfer computation, including pruning (Section 3.4). To test whether these coarser codes degrade graph quality, we also build graphs from TQ4 codes on FiQA, NQ, and MS MARCO v1 with the same parameters and search both graphs using the same 1-bit navigation and RSQ8 rerank codes. As Figure 13 shows, the query-throughput–recall curves coincide across the entire recall    
+
+> 16 0.7 0.8 0.9 1.0 10 1
+> 10 2
+> 10 3
+> QPS (1 thread)
+
+NFCorpus (3.6K)    
+
+> 0.7 0.8 0.9 1.0 10 1
+> 10 2
+> 10 3
+
+SciFact (5.2K)    
+
+> 0.7 0.8 0.9 1.0 10 1
+> 10 2
+> 10 3
+
+ArguAna (8.7K)    
+
+> 0.7 0.8 0.9 1.0 10 1
+> 10 2
+> 10 3
+
+SCIDOCS (25.7K)    
+
+> 0.7 0.8 0.9 1.0 10 0
+> 10 1
+> 10 2
+> 10 3
+> QPS (1 thread)
+
+FiQA (57.6K)    
+
+> 0.7 0.8 0.9 1.0 10 1
+> 10 2
+> 10 3
+
+Quora (523K)    
+
+> 0.7 0.8 0.9 1.0 10 0
+> 10 1
+> 10 2
+> 10 3
+
+LoTTE (2.43M)    
+
+> 0.7 0.8 0.9 1.0 10 1
+> 10 2
+> 10 3
+
+NQ (2.68M)    
+
+> 0.7 0.8 0.9 1.0
+
+10@10 recall 
+
+> 10 1
+> 10 2
+> QPS (1 thread)
+
+HotpotQA (5.23M)    
+
+> 0.7 0.8 0.9 1.0
+
+10@10 recall 
+
+> 10 1
+> 10 2
+> 10 3
+
+MS MARCO v1 (8.84M)     
+
+> 0.6 0.7 0.8 0.9 1.0
+
+10@10 recall 
+
+> 10 0
+> 10 1
+> 10 2
+
+MS MARCO v2 (138M)    
+
+> 0.7 0.8 0.9 1.0
+
+10@10 recall 
+
+> 10 0
+> 10 1
+> 10 2
+
+ViDoRe (Merged) (7.2K pages) 
+
+ColPiPNN MV-Vamana+ MUVERA+ SVH+ MV-IVF+ PLAID 4-bit PLAID 2-bit WARP IGP GEM+ 0.7 0.8 0.9 1.0 10 1
+
+> 10 2
+> 10 3
+> QPS (1 thread)
+
+NFCorpus (3.6K)    
+
+> 0.7 0.8 0.9 1.0 10 1
+> 10 2
+> 10 3
+
+SciFact (5.2K)    
+
+> 0.7 0.8 0.9 1.0 10 1
+> 10 2
+> 10 3
+
+ArguAna (8.7K)    
+
+> 0.7 0.8 0.9 1.0 10 1
+> 10 2
+> 10 3
+
+SCIDOCS (25.7K)    
+
+> 0.7 0.8 0.9 1.0 10 0
+> 10 1
+> 10 2
+> 10 3
+> QPS (1 thread)
+
+FiQA (57.6K)    
+
+> 0.7 0.8 0.9 1.0 10 1
+> 10 2
+> 10 3
+
+Quora (523K)    
+
+> 0.7 0.8 0.9 1.0 10 0
+> 10 1
+> 10 2
+> 10 3
+
+LoTTE (2.43M)    
+
+> 0.7 0.8 0.9 1.0 10 1
+> 10 2
+> 10 3
+
+NQ (2.68M)    
+
+> 0.7 0.8 0.9 1.0
+
+10@10 recall 
+
+> 10 1
+> 10 2
+> QPS (1 thread)
+
+HotpotQA (5.23M)    
+
+> 0.7 0.8 0.9 1.0
+
+10@10 recall 
+
+> 10 1
+> 10 2
+> 10 3
+
+MS MARCO v1 (8.84M)     
+
+> 0.6 0.7 0.8 0.9 1.0
+
+10@10 recall 
+
+> 10 0
+> 10 1
+> 10 2
+
+MS MARCO v2 (138M)    
+
+> 0.7 0.8 0.9 1.0
+
+10@10 recall 
+
+> 10 0
+> 10 1
+> 10 2
+
+ViDoRe (Merged) (7.2K pages) 
+
+ColPiPNN MV-Vamana+ MUVERA+ SVH+ MV-IVF+ PLAID 4-bit PLAID 2-bit WARP IGP GEM+ Figure 10: Single-threaded query throughput (1,000 divided by the mean latency in milliseconds) versus 10@10 recall on all twelve datasets, with each query run on one thread pinned to a physical core. Each curve is the Pareto frontier of a system’s parameter sweep. 0.85 0.90 0.95 
+
+10@10 recall 
+
+> 1£
+> 1.2 £
+> 1.4 £
+> 1.6 £
+> comparisons vs. default
+
+FiQA   
+
+> 0.85 0.90 0.95
+
+10@10 recall 
+
+NQ   
+
+> 0.85 0.90 0.95
+
+10@10 recall 
+
+MS MARCO v1    
+
+> fanout 1 fanout 2 (default) fanout 3 fanout 4
+
+Figure 11: Chamfer comparisons per query under exact fp32 beam search, relative to the default graph (fanout 2), when each token is assigned to 1–4 leaders at the top level of the partitioning. 
+
+range: average degrees differ by at most 0.04, maximum recalls differ by at most 0.13 percentage points, and geometric mean query throughput is 0.98–1.08 × that of the int8-built graphs. On NQ and MS MARCO v1, building from TQ4 codes is also 1.2 × and 1.4 ×
+
+faster including encoding (while FiQA builds in 1.1–1.3 seconds either way), because the document stage reads half as many bytes 0.85 0.90 0.95 
+
+10@10 recall 
+
+> 1£
+> 1.25 £
+> 1.5 £
+> 1.75 £
+> 2£
+> comparisons vs. default
+
+FiQA   
+
+> 0.85 0.90 0.95
+
+10@10 recall 
+
+NQ   
+
+> 0.85 0.90 0.95
+
+10@10 recall 
+
+MS MARCO v1         
+
+> full (default) t= 0 :1t= 0 :2t= 0 :35 t= 0 :5
+
+Figure 12: Chamfer comparisons per query under exact fp32 beam search for graphs built on token-pooled documents (Ward pooling with threshold 𝑡 ), relative to the default graph built on full documents. 
+
+per candidate (31.9 instead of 50.6 seconds on MS MARCO v1). Because the build never loads fp32 tokens, peak build memory on MS MARCO v1 drops from 476 GB to 133 GB (3.6 × lower). 
+
+Build Memory. Table 7 compares the peak memory of building ColPiPNN and MV-IVF+, measured as the maximum resident set size including the input fp32 tokens (or TQ4 codes on MS MARCO      
+
+> 17 0.8 1.0
+> 10@10 recall
+> 2k 5k 10k 20k 50k 100k
+> QPS (88 cores)
+> FiQA
+> 0.8 1.0
+> 10@10 recall
+> 1k 2k 5k 10k 20k 50k 100k NQ
+> 0.8 1.0
+> 10@10 recall
+> 1k 2k 5k 10k 20k 50k
+> MS MARCO v1
+> Built from int8 codes Built from TQ4 codes
+
+Figure 13: Query throughput (88 cores) versus 10@10 recall of graphs built from int8 codes (the default) and from TQ4 codes (as on MS MARCO v2), both searched with the same 1-bit navigation and RSQ8 rerank codes. Table 7: Peak memory (GB) of building ColPiPNN and MV-IVF+ on the eleven text datasets, including the fp32 tokens read before construction (or the TQ4 codes on MS MARCO v2). 
+
+Dataset Input ColPiPNN MV-IVF+ Ratio NFCorpus 0.44 1.28 1.97 1.5 ×
+
+SciFact 0.63 1.54 2.68 1.7 ×
+
+ArguAna 0.62 1.48 2.67 1.8 ×
+
+SCIDOCS 1.92 3.74 8.91 2.4 ×
+
+FiQA 3.75 6.77 16.3 2.4 ×
+
+Quora 4.17 9.77 15.5 1.6 ×
+
+LoTTE 173.8 269.8 681.5 2.5 ×
+
+NQ 116.9 182.7 414.5 2.3 ×
+
+HotpotQA 157.0 245.3 513.9 2.1 ×
+
+MS MARCO v1 305.6 475.5 981.3 2.1 ×
+
+MS MARCO v2 525.7 943.6 1,063.0 1.1 ×
+
+v2). MV-IVF+ uses 2.1–2.5 × as much peak memory as ColPiPNN on the four largest datasets below MS MARCO v2 and 1.5–2.4 × on the six smaller ones. On MS MARCO v1, MV-IVF+ peaks at 981 GB (70% of our server’s memory, or 3.2 × the fp32 tokens), whereas ColPiPNN peaks at 476 GB (1.6 × the fp32 tokens, holding mainly the input tokens, their int8 codes, and its token lists). Building from TQ4 codes lowers ColPiPNN’s peak on MS MARCO v1 further, to 133 GB. On MS MARCO v2, where both systems build from the same TQ4 codes, MV-IVF+ peaks at 1,063 GB and ColPiPNN at 944 GB. 
+
+Parallel Scaling. Figure 14 shows how construction scales with the number of threads on FiQA and NQ. The graphs are identical at every thread count. On NQ, the build scales almost linearly within one socket, by 15.5 × on 16 threads and 39.6 × on all 44 cores of the socket. On both sockets, it reaches 60 × on 88 threads, which reduces the graph build from 29 minutes to 29.5 seconds, and hyperthreading (176 threads, the default in Table 3) saves a further 4% (to 28.5 seconds). FiQA, which builds in 1.1 seconds on 88 threads, scales by 50 ×. Figure 14b separates the stages on NQ. The token stage (partitioning and leaf GEMMs) scales by 81 × on 88 threads and 109 × with hyperthreading. The document stage scales linearly within one socket, but the second socket speeds it 1 4 16 44 88 176      
+
+> threads
+> 1£
+> 4£
+> 16 £
+> 64 £
+> speedup over 1 thread  linear
+> SMT
+> (a) Build
+> NQ FiQA
+> 1416 44 88 176
+> threads
+> linear
+> SMT
+> (b) NQ by stage
+> whole build token stage document stage
+
+Figure 14: Parallel scaling of ColPiPNN’s construction: speedup over a single thread, with the build restricted to the first 𝑡 cores (one socket up to 44 threads; shaded: hyper-threading). (a) Whole build on FiQA and NQ. (b) The token and document stages on NQ. 
+
+up by only 1.4 ×, to 56 × overall. The bottleneck is scoring each shortlist with full-token Chamfer similarity, which first reads the 64 candidates’ tokens from across the collection. Its total CPU time doubles from 44 to 88 threads, while pruning (which reads the same tokens again) grows by 12% and the token stage by at most 3%. Hyperthreading does not help the document stage, whose Chamfer computations run on AMX units that the two hyperthreads of a core share. 
+
+Chamfer 𝑘 -NN Graphs. Applications such as clustering and near-duplicate detection need exact Chamfer 𝑘 -NN graphs rather than navigable ANNS graphs. Build-time lifting supports this directly: instead of pruning the shortlist, we score it with full-token Cham-fer similarity and keep each document’s top 10 candidates as a directed 10-NN graph. We measure the recall of these graphs for 2,000 sampled documents and sweep the parameters that control how much evidence lifting collects: the fanout ( 𝑓 ∈ { 2, 4, 10 } at the top level or two-level fanouts {( 4, 2), (8, 2), (8, 4), (10 , 2)} ), the num-ber of independent repetitions of the partitioning (1 or 2, merging all repetitions’ leaf matches into each token’s single top-𝜅 list 𝐿 𝑎 
+
+before lifting), the length 𝜅 ∈ { 16 , 32 , 64 } of each token’s candidate list, and the shortlist size 𝐶 ∈ { 64 , 128 , 256 , 512 }.Figure 9 shows that lifting produces accurate 10-NN graphs orders of magnitude faster than brute force. With the default pa-rameters, the recall equals that of the shortlist (72–79%), since the shortlist bounds what the exact scoring can find. Raising 𝜅 and 𝐶 
+
+lifts this bound, after which additional fanout and repetitions pay off. On MS MARCO v1, for example, ColPiPNN reaches 92% recall in 9 minutes and 96% in 31 minutes, whereas brute force would take an estimated 255 hours (500 × longer). On NQ, it reaches 98% recall in 8 minutes (200 × faster than brute force), and on FiQA 98.6% in 20 seconds. Unlike single-vector PiPNN [30], which gains recall mainly from higher fanout and repetitions, multi-vector 𝑘 -NN con-struction also needs larger 𝜅 and 𝐶 so true neighbors appear in enough token lists to enter the shortlist. 
+
+Navigation Code Precision. ColPiPNN navigates on 1-bit codes of pooled documents and reranks on 8-bit (RSQ8) codes of all tokens. Table 8 compares 1-bit, 4-bit (TQ4), and 8-bit (RSQ8) navigation codes and tests whether the rerank is needed. On the text datasets, 1-bit navigation is the fastest across both recall targets, outperforming 
+
+> 18
+
+Table 8: Navigation codes. Query throughput (88 cores) at 90% and 95% 10@10 recall when ColPiPNN navigates on 1-bit (default), 4-bit (TQ4), or 8-bit (RSQ8) codes of the pooled documents and reranks on 8-bit codes of all tokens, plus the maximum recall and index memory (relative to the default) when it ranks on 8-bit codes of the pooled documents alone. Best settings over pooling thresholds 0.1–1.0 and rerank depths 30–300 (without the coarse filter on text). –: did not reach 95% recall; ×: not evaluated.                                                            
+
+> 1-bit + rerank 4-bit + rerank 8-bit + rerank 8-bit only Dataset 90% 95% 90% 95% 90% 95% max. recall memory FiQA 44,859 32,106 15,062 7,402 14,899 7,390 0.929 64% NQ 29,043 17,804 8,551 4,048 11,631 5,036 0.942 64% HotpotQA 5,273 1,644 1,924 739 2,028 665 0.930 61% LoTTE 17,471 6,765 4,455 1,442 4,441 1,585 0.922 61% MS MARCO v1 26,964 15,134 8,445 3,952 8,193 3,904 0.916 61% ViDoRe (Merged) 3,922 –16,636 9,556 17,200 9,997 ××
+
+4-bit and 8-bit navigation by 2.5–3.9 × at 90% recall and 2.2–4.7 × at 95% (2.5–4.3 × against 8-bit with reranking). With 59–140 tokens per document, 1-bit codes rank pooled documents well enough for a short rerank to recover the exact order while occupying only 16 bytes per token before panel padding, versus 132 bytes for 8-bit codes (8.25 × larger). 4-bit navigation ranks pooled documents as accurately as 8-bit navigation: at matched pooling threshold, rerank depth, and beam width, both reach nearly identical recall with the same number of Chamfer comparisons (e.g., on NQ at threshold 0.5 and 𝐿 =
+
+256, 95.0% versus 94.8% recall with 4,322 versus 4,334 comparisons per query). Halving the precision does not speed up navigation, however. To use the CPU’s int8 dot-product instructions, the 4-bit navigation scorer stores each pooled code unpacked at one byte per dimension, reading as many bytes per token as 8-bit navigation and performing the same arithmetic. Without the coarse filter, 4-bit navigation stays within 11% of 8-bit navigation on five datasets and is 20–26% slower on NQ. Placing 4-bit navigation behind the coarse filter (which 8-bit navigation does not support) speeds it up by 1.2–1.6 × over unfiltered 8-bit navigation at 95% recall on HotpotQA, LoTTE, and MS MARCO v1 because the filter skips distant candidates, yet it remains 1.5–4.3 × slower than unfiltered 1-bit navigation across the text datasets. On ViDoRe (Merged), where each page has 1,030 vectors, the trade-off reverses: 1-bit navigation misranks pages so often that recall stays below 91% even with large beams, whereas 8-bit navi-gation on embeddings pooled at threshold 1.0 is 4.4 × faster at 90% recall and reaches 99%. 4-bit navigation matches 8-bit within 4% at 90–95% recall and also reaches 99%, so either precision avoids the misranking of 1-bit codes on long pages. Finally, ranking on 8-bit codes of the pooled documents alone, without the full-token rerank codes, would shrink the index by 36–39% on the text datasets, but recall then plateaus at 92–94%, so the rerank codes are necessary.
