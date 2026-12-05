@@ -1,0 +1,950 @@
+Approximate Reverse Indexing for Ephemeral
+Content Retrieval
+Joseph Zhu, Nicholas Yang, Hongxi Jin, Haoteng Yin, Hui Miao
+Google LLC
+Mountain View, CA, USA
+{zhujo, nicholasyang, hongxijin, haoteng, huimiao}@google.com
+Abstract—Live streams are available only while a creator
+is broadcasting, creating a distinct content-retrieval problem
+for recommendations. Retrieving relevant live streams at scale
+requires freshness, coverage across long-tail watch histories, and
+low compute cost. Existing approximate nearest-neighbor (ANN)
+architectures cannot satisfy all three requirements at once: batch
+indexes go stale, while streaming scans demand high serving
+compute. We present Approximate Reverse Indexing (ARI), which
+exploits the asymmetry between serving query rates and candidate
+publish rates. At publish time, ARI matches active streams against
+a shared static seed index and writes them to key-value posting
+lists, keeping serving compute low while maintaining freshness.
+To satisfy coverage, ARI adds a 1-NN lookup over the same
+seed index at query time. We deployed ARI in YouTube Live’s
+recommendation system, where it more than doubled item hit
+rate and increased live-stream views by 1.30% and daily engaged
+users by 1.16% over an exact reverse-indexing baseline using five
+times fewer seeds, while keeping serving compute independent of
+active corpus size.
+Index Terms—approximate nearest neighbor, inverted index,
+live stream, cold-start retrieval, content embeddings
+I. INTRODUCTION
+Unlike video-on-demand (VoD) recommendation systems
+(recsys), which match content to viewers based on user
+interactions over days or weeks since upload, live streams
+are ephemeral content and the recsys must retrieve and rank
+content with low interaction history on the fly. For newly
+started broadcasts, the recsys often has to explore the stream
+by distributing it to potential viewers. A common retrieval
+paradigm is to use approximate nearest-neighbor (ANN) search
+with multimodal content embeddings to match a viewer’s recent
+watch history against active streams. On multi-format platforms
+that interleave long-form VoD, short-form vertical clips, and
+live streams, that history is dominated by VoD and Shorts
+even when retrieving live broadcasts. Operating this retrieval
+at production scale with low latency requires satisfying three
+competing constraints: minute-level index freshness to capture
+newly started streams, high query coverage across diverse
+watch histories, and compute efficiency for industry QPS.
+Standard ANN architectures fail to satisfy all three con-
+straints simultaneously in production. Static quantized vector
+indexes [1], [2] serve queries cheaply on CPUs, but offline
+indexing pipelines take 20–30 h, while live streams often last
+for a couple of hours. Rebuilding and shipping full forward-
+index snapshots every few minutes across a large serving fleet
+is operationally heavy and still couples serving compute to
+active corpus size. Streaming vector indexes target persistent
+corpora with gradual drift; under hourly live-stream turnover,
+continuous updates and deletions degrade the underlying data
+structures used for fast search [3], [4]. Maintaining high recall
+under constant indexing churn therefore forces serving tasks
+to fall back to in-memory brute-force scans, which demand
+high CPU allocations and 6–8 h of live-update accumulation
+to repopulate in-memory state whenever tasks restart.
+Because serving queries outnumber candidate stream updates
+by several orders of magnitude, one simple idea is Exact
+Reverse Indexing (ERI). ERI moves nearest-neighbor search
+over the ephemeral candidate corpus from the serving path to
+the publish path. Instead of searching active streams on every
+request, ERI pre-matches new streams to a fixed table of popular
+historical videos and retrieves candidates by exact watched
+video ID at serving time. However, production workloads
+expose two limitations: (1) ERI fails to handle long-tailed watch
+histories; and (2) ERI has limited seed-selection flexibility,
+since curating domain-native live seeds or tuning for safety
+and diversity degrades exact-ID hit rate, especially on cross-
+format histories.
+To overcome these limitations, we present Approximate
+Reverse Indexing (ARI), illustrated in Figure 1. ARI keeps
+ERI’s publish-time reverse indexing into time-to-live (TTL)
+key-value (KV) posting lists. At serving time, it replaces exact
+video-ID matching with a 1-NN lookup over a static seed
+Watch History
+h1: Popular Gaming VoD
+In seed table
+h2: Indie Gaming Clip
+Not in seed table
+(a) Exact Reverse Indexing (ERI)
+Direct ID lookup
+(no vector search)
+KV Read (Exact ID)
+h1: [ c1, … ]
+h2: ✗ Miss
+Live Candidates
+c1: Pro Gaming Live
+Misses niche gaming
+(b) Approximate Reverse Indexing (ARI)
+Hop 1: 1-NN Vector Search
+h1 → s1: Pro Gaming
+h2 → s2: Indie Gaming
+Hop 2: KV Read
+s1: [ c1, … ]
+s2: [ c2, … ]
+Live Candidates
+c1: Pro Gaming Live
+c2: Indie Speedrun Live
+Fig. 1. Query-time walkthrough of ERI vs. ARI. ERI misses long-tail watched
+items (h2) absent from the seed table, whereas ARI routes every watched
+item to its nearest live seed before fetching KV posting lists.
+arXiv:2612.00284v1  [cs.IR]  30 Nov 2026
+
+
+index shared with the publish path. This change addresses
+both limitations. First, routing long-tail watched videos to
+their nearest seed sustains high coverage with a much smaller
+seed vocabulary. Second, because queries match seeds in a
+shared embedding space rather than by exact ID, curating
+domain-native live seeds or removing and replacing seeds shifts
+queries to nearby seeds without misses, restoring seed-selection
+flexibility.
+This paper makes three contributions:
+• We introduce ARI, a two-hop retrieval architecture that
+shares one static seed index across publish-time KV writes
+and serving-time 1-NN lookups to handle high-churn
+corpora and long-tail watch histories (Section III).
+• We formalize the tradeoff between viewer demand and
+corpus coverage via 1-NN cosine-distance metrics, turning
+seed selection into an offline policy (Sections IV and V-D).
+• We evaluate ARI offline and in production on YouTube
+Live and Shorts, showing that it approaches exhaustive
+k-NN recall and improves live-stream user satisfaction
+over ERI with 5× fewer seeds (Section V).
+II. PRELIMINARIES
+Live-stream retrieval operates inside a multi-stage funnel [5]
+where dozens of candidate generators (nominators) each return
+tens of candidates within tens of milliseconds before neural
+ranking.
+Let V denote the set of all videos on the platform. At
+any point in time, the recommendation-eligible live corpus
+C ⊂V consists of N = |C| concurrently active live streams.
+Unlike static VoD catalogs indexed once per day, C changes
+continuously as broadcasts start, evolve in topic, and end. Each
+stream c ∈C must become retrievable within minutes and loses
+recommendation value once the broadcast ends. A pre-trained
+multimodal encoder represents each video v ∈V as a unit-
+normalized d-dimensional vector in Rd, with item relevance
+measured by cosine similarity sim(v, v′). For live corpus C,
+a streaming inference pipeline samples sliding-window audio-
+visual segments from active live streams every few minutes
+and emits updated embeddings at aggregate rate U updates/s.
+On the serving path, the system handles Q viewer requests/s.
+For ANN retrieval, it represents each viewer u by H = |Wu|
+recent engaged watches (Wu = {h1, . . . , hH} ⊂V) whose pre-
+computed embeddings are cached in serving memory. In mixed-
+format feeds, Wu consists primarily of long- and short-form
+videos even when retrieving live broadcasts. Given Wu and a
+minimum cosine similarity threshold τ ∈(0, 1), the retrieval
+objective is to return up to M unseen active live streams
+from C \ Wu ranked by maximum similarity score(c; Wu) :=
+maxhi∈Wu sim(hi, c). Serving item lookups (Q·H) outnumber
+stream updates (U) by ρ := (Q · H)/U ∼103–105.
+III. TECHNICAL OVERVIEW
+Table I and Figure 3 compare two forward-index baselines
+against reverse indexing: Static ANN queries a regularly rebuilt
+quantized index [1] that goes stale before most live streams
+finish (Section V-B), while Dynamic ANN streams embeddings
+Offline Path
+Write Path
+Serving Path
+Seed Selection (Policy-Defined)
+Video IDs
+Video ID to Embedding Pipeline
+Embeddings
+Static ANN Index Builder
+Static ANN
+Index
+Live Streams
+Streaming at
+publish time
+Reverse Krev-NN Lookup
+Append (c, sim(c, s))
+Distributed Key-Value Store
+Sampled Watch History
+Embeddings
+1-NN Seed Lookup
+H' ≤ H unique
+seed keys
+KV Lookup, Top-M Merge
+M Recommended Live Candidates
+Fig. 2. System architecture of ARI across offline seed indexing, publish-time
+ingestion, and two-hop serving.
+into serving RAM within 1–2 min but degrades to brute-force
+scans under churn (Section VI). To avoid both staleness and
+serving-time scans, we turn to reverse indexing.
+Exact Reverse Indexing (ERI). To eliminate serving-time
+scans over C, ERI queries a static index of popular seeds
+SE ⊂S
+u Wu at publish time (rate U) for the Krev nearest seeds
+s ∈SE of each active stream c ∈C, appending (c, sim(c, s)) to
+each seed’s bounded KV posting list (length Lmax). At serving
+time, one batched KV read looks up the watched IDs in Wu.
+Because only exact ID hits (hi ∈Wu ∩SE) return a posting
+list, long-tail watched items miss completely. That is, for many
+users where Wu ∩SE = ∅, no candidates can be returned.
+Approximate Reverse Indexing (ARI). To overcome ERI’s
+exact-ID bottleneck, ARI decouples a viewer’s watch history
+from the reverse-index keys by placing a small, static ScaNN [1]
+seed index (SA ⊂V, |SA| ≪|SE|) between them (Figure 2).
+Because 1-NN routing does not require exact ID overlap, SA
+can be curated from domain-native live streams and kept 5–
+10× smaller than SE, while sharing the same static index across
+publish-time writes and serving-time reads keeps candidate
+churn isolated to the KV store.
+Shared Seed Index and Publish-Time Write Path. Daily,
+an offline pipeline selects a seed vocabulary S ⊂V (writing
+S := SA for brevity) from recent broadcasts according to a
+configurable policy (Section IV), extracts seed embeddings,
+and builds one static quantized ScaNN index in minutes.
+Exporting this single artifact to both ingestion workers and
+serving tasks prevents write-read version skew, and because the
+seed vocabulary shifts gradually day-over-day, daily rollovers
+preserve posting-list continuity without dual-writing. As live
+streams start or update, an asynchronous worker queries S with
+each active stream c for its Krev nearest seeds (the publish-time
+fan-out) and writes (s, c, sim(c, s)) to a KV store, retaining
+at most Lmax active candidates per seed ordered by sim(c, s).
+When a stream ends, an asynchronous stop event deletes its
+(s, c) cells and serving tasks filter out ended broadcasts. Every
+cell also carries a per-entry TTL calibrated to the embedding
+refresh interval so stale entries expire during compaction. New
+streams become retrievable within 2–5 min.
+Two-Hop Serving-Time Read Path. In Hop 1 of each request,
+the nominator packs the viewer’s H watch-history embeddings
+into an H × d matrix batch and issues a single batched 1-NN
+query over S (nprobe = 1 KV posting list per item; internal
+
+
+TABLE I
+COMPARISON OF PRODUCTION RETRIEVAL ARCHITECTURES OVER AN EPHEMERAL CORPUS C.
+Architecture
+Index
+Serving Lookup
+Freshness
+Serving State
+Long-Tail
+Seed Policy
+Static ANN
+Batch C
+Batch k-NN in C
+20–30 h
+Stateless
+No (stale)
+No
+Dynamic ANN
+In-RAM C
+RAM scan in C
+1–2 min
+Stateful (6–8 h)
+Yes
+No
+ERI
+Seeds SE
+ID match (hi ∈SE) + KV
+2–5 min
+Stateless
+No
+No
+ARI (Ours)
+Seeds SA
+1-NN in SA + KV
+2–5 min
+Stateless
+Yes
+Yes
+(a) Dynamic ANN
+(b) ERI
+(c) ARI (Ours)
+hi ∈ 𝕎u
+hi ∈ 𝕎u
+hi ∈ 𝕎u
+Brute-force scan
+over N vectors
+In-RAM Mutable Index
+Exact ID match
+✗ misses long-tail
+KV Reverse Index
+1-NN
+Shared Static Seed Index
+KV read
+KV Reverse Index
+Popular seeds 𝕊E (large, fixed)
+s1
+s2
+s3
+…
+Curated 𝕊A (5–10× smaller)
+s1
+s2
+…
+c1
+c2
+c3
+…
+c1
+c2
+c3
+…
+K-NN
+c1
+c2
+c3
+…
+K-NN
+Query
+(watch history)
+Index
+Seeds
+Live Streams
+(ephemeral ℂ)
+Serving Path (high rate Q·H)
+Publish Path (low rate U)
+Shared Static Seed Index (publish + serving)
+Fig. 3. Architectural overview comparing Dynamic ANN, Exact Reverse Indexing (ERI), and Approximate Reverse Indexing (ARI).
+partition probes within the static ScaNN index are counted in
+c1NN, Section IV):
+ˆsi = arg max
+s∈S sim(hi, s),
+i = 1, . . . , H.
+(1)
+Matches with sim(hi, ˆsi) < τ are discarded. Because topically
+related history items often collide on the same seed, the
+nominator deduplicates the surviving seeds into Su := {ˆsi :
+hi ∈Wu, sim(hi, ˆsi) ≥τ} of size H′ = |Su| ≤H, weighting
+each seed s ∈Su by αu(s) := maxhi∈Wu: ˆsi=s sim(hi, s).
+In Hop 2, the nominator fetches all H′ posting lists in one
+batched KV read, filters out watched or ended streams, scores
+each candidate c from seed s ∈Su by αu(s) · sim(s, c),
+deduplicates across seeds by maximum score, and returns the
+top M candidates (we quantify this two-hop approximation gap
+in Section V-C). Unlike classical inverted-file (IVF) indexes [2],
+ARI uses wide publish-time fan-out (Krev) to support single-
+probe serving without vector re-ranking, keeps serving tasks
+stateless, and uses real videos with metadata as seeds.
+IV. SEED SELECTION POLICY AND COST IMPLICATIONS
+Because 1-NN routing matches watched videos to seeds
+by embedding proximity rather than exact ID equality, seed
+selection is no longer restricted to the platform’s most-viewed
+items. This flexibility exposes a tradeoff between satisfying
+viewers (choosing seeds close to watch history for higher user
+satisfaction) and satisfying creators (covering the full active
+corpus to broaden candidate supply and reduce head bias). Let
+dist(v, S) := 1 −maxs∈S sim(v, s) denote the 1-NN cosine
+distance from item v ∈V to S. We formalize both sides via two
+average 1-NN distance objectives over viewer demand (Pwatch,
+normalized view weights ˜wv) and active supply (C), viewer
+cosine distance (VCD) and corpus cosine distance (CCD):
+VCD(S) := Ev∼Pwatch[dist(v, S)] =
+X
+v∈V
+˜wv dist(v, S),
+(2)
+CCD(S) := 1
+N
+X
+c∈C
+dist(c, S).
+(3)
+Alongside VCD and CCD, we define reverse-index viewer
+coverage at threshold τ as the demand-weighted fraction of
+watched items routing into the seed vocabulary (dist(v, S) ≤
+1 −τ in ARI, or v ∈SE in ERI), and corpus coverage at
+threshold τ as the fraction of active streams matching at least
+one seed (|{c ∈C : maxs∈S sim(c, s) ≥τ}|/N). Whereas
+VCD and CCD measure average distance to the nearest seed,
+viewer and corpus coverage measure how many watched items
+and active streams pass the similarity gate τ. Coverage makes
+it easy to compare ARI against exact-ID baselines, while VCD
+and CCD remain informative when coverage is close to 100%.
+Under heavy-tailed viewership, selecting seeds by top views
+alone packs redundant seeds into viral clusters (dist(v, S) ≈
+0) while leaving sparse regions of C unanchored, inflating
+CCD. Whereas ERI cannot prune redundant head seeds without
+lowering the exact-match probability P(hi ∈SE), ARI maps
+queries to a nearby surviving seed (with small ∆VCD).
+Cost Implications of S. Because serving lookups outnumber
+stream updates by ρ = (Q·H)/U ∼103–105, reverse indexing
+shifts corpus search off the serving path. For a chosen seed
+vocabulary S, ARI’s total compute scales as
+CARI(S) = U · cann(|S|) + Cstore(|S|)
++ Q ·
+ c1NN(H, |S|) + ckv(E[H′])
+
+,
+(4)
+
+
+(a) Viewer Coverage (τ = 0.5) vs. |𝕊|
+0
+10
+20
+30
+40
+50
+0
+20
+40
+60
+80
+100
+Seed Vocabulary Size |𝕊| (×103)
+Viewer Coverage (τ = 0.5, %)
+ARI (All Queries)
+ARI (Long-Tail)
+ERI (All Queries)
+ERI (Long-Tail)
+(b) Corpus Coverage (τ = 0.5) vs. |𝕊|
+0
+10
+20
+30
+40
+50
+0
+20
+40
+60
+80
+100
+Seed Vocabulary Size |𝕊| (×103)
+Corpus Coverage (τ = 0.5, %)
+ARI
+ERI (Query-Reachable)
+ERI (Direct Seed c ∈ 𝕊)
+Fig. 4. Viewer (a) and corpus (b) coverage (τ = 0.5) vs. seed vocabulary
+|S| with popular seeds; direct matches c ∈S in (b) stay near 0%.
+where cann(|S|) is publish-time seed search, Cstore(|S|) is
+KV write, storage, and TTL-compaction cost, c1NN(H, |S|)
+is serving-time 1-NN routing, and ckv(E[H′]) is the batched
+KV lookup over E[H′] ≤H deduplicated seeds. Unlike
+Dynamic ANN’s ∝QHN scans, ARI’s serving-path compute
+is independent of active corpus size N, and every term shrinks
+with a smaller |S|. Seed size and composition thus balance
+seed quality (VCD, CCD) against serving cost (Section V-E).
+V. EVALUATION
+We evaluate ARI in two parts. Offline (Section V-A), we
+compare ARI against Static ANN, Dynamic ANN, and ERI
+on seed scaling and coverage (Section V-B), exhaustive k-NN
+recall (Section V-C), and seed selection policies (Section V-D).
+In addition, we conduct online A/B tests on YouTube Live
+and Shorts, reporting serving cost and latency (Section V-E)
+as well as recommendation performance (Section V-F).
+A. Experimental Setup
+Our offline benchmark draws from a 30-day YouTube Live
+snapshot, combining top-viewed slices with an unbiased 20K-
+stream uniform hash sample, each with a unit-normalized
+d = 256 multimodal embedding and view counts. Throughout,
+a view is a qualified playback meeting the platform’s minimum
+watch-duration threshold, and a long-watch lasts at least 60 s.
+From the unbiased sample, we hold out N = |C| = 4,200
+active candidates and build 800 viewer queries of H = 15
+view-weighted watches from the remaining 15,800 streams.
+At Krev = 35, this scaled-down pool averages 7.4 entries
+per posting list (below Lmax = 50), whereas production
+actively exercises the cap. Offline we compute exact nearest
+neighbors (vs. ScaNN [1] in production) to isolate ARI’s two-
+hop approximation from quantization error. Unless varied, we
+use |S| = 20K, Krev = 35, Lmax = 50, τ = 0.5, and M = 50.
+B. Study 1: Seed Vocabulary Scaling and Coverage
+We first ask how small the seed vocabulary |S| can be while
+sustaining high coverage across both head and long-tail watch
+histories. We evaluate two query sets: all queries and a long-
+tail subset containing only less popular streams (ranked below
+the top 50K by views). Because we test seed sizes up to 50K,
+no long-tail query appears in ERI’s seed table.
+Forward-index baselines illustrate why reverse indexing is
+needed. Static ANN retains almost no streams due to a stale
+index. Conversely, Dynamic ANN indexes 100% of C directly,
+(a) Exhaustive Top-10 Recall vs. Fan-Out Krev
+0
+100
+200
+300
+400
+500
+0
+20
+40
+60
+80
+100
+Publish-Time Fan-Out Krev (|𝕊| = 20K)
+Exhaustive Top-10 Recall (%)
+ARI Pool Recall@10
+ARI Top-10 in M=100
+ARI Top-10 in M=50
+ERI Top-10 in M=50
+(b) NDCG@50 vs. Fan-Out Krev
+0
+100
+200
+300
+400
+500
+0.0
+0.1
+0.2
+0.3
+0.4
+0.5
+0.6
+Publish-Time Fan-Out Krev (|𝕊| = 20K)
+NDCG@50 vs. Exhaustive k-NN
+ARI (Ours)
+ERI
+Fig. 5. Approaching exhaustive k-NN by varying publish-time fan-out Krev
+(N = 4,200, |S| = |SE| = 20K, H = 15, Lmax = 50): (a) exhaustive
+top-10 recovery in the fetched KV pool (pool recall) and in the nominated
+top-M sets (M ∈{50, 100}), and (b) binary NDCG@50.
+matching 83.31% of all queries and 87.81% of long-tail items,
+and serves as our exhaustive k-NN upper bound in Study 2.
+Figure 4 compares reverse-index viewer and corpus coverage
+across |S| ∈[1K, 50K] using view-ranked seeds. Because
+ERI requires an exact video-ID match, scaling |SE| fivefold
+still leaves over a third of queries unmatched, misses long-
+tail histories entirely, and exposes less than a third of active
+streams via query-reachable seeds. Replacing exact IDs with
+1-NN routing transforms this scaling curve: ARI with just
+10K seeds outperforms ERI with 50K seeds on every metric,
+and 20K seeds return ≥20 active candidates on ≥99.9% of
+requests. ARI thus decouples seed-index size from coverage:
+a compact 10K–20K seed index captures over 90% of the
+achievable coverage headroom while keeping online serving
+feasible, whereas expanding |S| beyond 20K yields diminishing
+returns compared to improving seed composition (Study 3).
+C. Study 2: Approaching Exhaustive k-NN via Two Knobs
+We next test how closely ARI approximates an exhaustive
+in-memory k-NN scan and which knobs control the gap.
+Because a candidate nominator feeds a downstream neural
+ranker rather than picking the final impression alone, we
+measure how reliably ARI delivers the exhaustive top-10 nearest
+neighbors into its nominated pool (M = 50 and M = 100),
+alongside binary NDCG@50 (over exhaustive top-10) and pool
+recall@10, defined as the fraction of exhaustive top-10 streams
+present anywhere in the fetched KV posting lists prior to two-
+hop scalar ranking (i.e., the exact vector re-ranking ceiling).
+Figure 5 sweeps publish-time fan-out Krev from 10 to 500.
+The curves reveal that ARI’s approximation gap is governed
+by two independent knobs:
+1) Publish-time fan-out (Krev) controls candidate availabil-
+ity: Widening Krev improves pool recall@10 past 90%
+without increasing Hop-1 search cost, whereas ERI stalls
+far lower due to exact-ID misses.
+2) Nominator pool size (M) and scoring control ranking
+recovery: Because ARI ranks candidates with the cheap
+two-hop product αu(s) · sim(s, c) without fetching raw
+embeddings, some true neighbors in the KV pool drop
+below rank 50 (the shaded gap in Figure 5a). Widening
+the nominated pool from M = 50 to M = 100 recovers
+roughly half of that gap (reaching over 80% of exhaustive
+
+
+(a) Dual-Objective Plane: VCD vs. CCD (|𝕊| = 20K)
+0.14
+0.16
+0.18
+0.20
+0.22
+0.24
+0.26
+0.28
+0.30
+0.32
+0.34
+0.36
+0.38
+0.40
+Viewer Cosine Distance VCD (← lower is better)
+Corpus Cosine Distance CCD (← lower)
+Long-Watch
+k-Means
+Popular (uncapped)
+Uniform
+Cap ≤ 1/ch
+Channel-Capped (∞→1)
+Popular↔Uniform blend
+Synthetic k-Means
+(b) CCD vs. Corpus Reach (r = −0.99)
+0.35
+0.36
+0.37
+0.38
+0.39
+0.40
+80
+84
+88
+92
+96
+2.6K
+2.8K
+3.0K
+3.2K
+Corpus Cosine Distance CCD
+Corpus Coverage (τ = 0.5, %)
+Distinct Nominated Streams
+Corpus Coverage (τ = 0.5)
+Nominated Streams
+Fig. 6. Seed selection tradeoffs at |S| = 20K (Krev = 35, Lmax = 50): (a)
+VCD vs. CCD across a Popular↔Uniform blend (β ∈[1, 0]) and per-channel
+capping (∞→1 seed/channel); (b) CCD vs. corpus coverage (τ = 0.5) and
+distinct active streams nominated.
+TABLE II
+OFFLINE SEED SELECTION POLICIES (|S| = 20K, Krev = 35, Lmax = 50):
+UNIQUE SEED CHANNELS, VCD, CCD, CORPUS COVERAGE (τ = 0.5),
+DISTINCT NOMINATED STREAMS (OF 4,200), AND EXHAUSTIVE TOP-10
+RECALL IN M = 50 (R10@50).
+Seed Policy
+Ch. VCD ↓CCD ↓Corp. Cov.
+Nom. R10@50
+Popular (Views)
+4,497
+0.166
+0.400
+80.7% 2,689
+44.8%
+Cap ≤1/ch
+20,000 0.144
+0.354
+93.2% 3,044
+65.0%
+Pop.+Unif. (60/40)
+8,436
+0.164
+0.362
+93.0% 3,063
+47.3%
+Long-Watch (≥60 s)
+4,666
+0.244
+0.398
+80.6% 2,768
+39.9%
+Uniform Random
+12,714
+0.213
+0.347
+95.2% 3,177
+56.3%
+k-Means (Synth.)
+—
+0.161 0.287
+99.2%
+—
+—
+top-10 at high fan-out), while binary NDCG@50 stays
+consistently well above ERI across all Krev (Figure 5b).
+ARI can therefore approach exhaustive k-NN closely by
+trading publish-time writes (Krev) for recall. In multi-stage
+funnels with a downstream neural ranker, moderate fan-
+out paired with M = 50–100 already captures the high-
+similarity neighborhood without paying KV bandwidth to fetch
+embeddings. Deployments that require exact top-K ordering
+without a neural ranker can reach the > 90% pool recall ceiling
+by storing quantized vectors alongside IDs in the KV lists,
+allowing a direct sort.
+D. Study 3: Seed Selection with VCD and CCD
+Online A/B testing of every candidate seed policy is slow,
+and thresholded viewer coverage (τ = 0.5) alone is too coarse:
+at |S| = 20K, nearly every real-video policy saturates in 93%–
+99%. We therefore test whether continuous VCD and CCD
+expose tradeoffs and predict retrieval behavior.
+To test the viewer-vs.-corpus tradeoff directly, we sweep
+two simple seed policy families (Figure 6 and Table II): (1)
+a Popular↔Uniform blend varying the fraction β ∈[1, 0] of
+top-view vs. uniformly sampled seeds, and (2) per-channel
+capping on top-view seeds (max ∈{∞, 10, 5, 3, 2, 1} seeds per
+channel), alongside pure Long-Watch (≥60 s) and unweighted
+Spherical k-Means as a synthetic lower bound.
+Figure 6b shows why CCD matters operationally: across the
+blend frontier, lower CCD correlates tightly (r = −0.99) with
+both corpus coverage and the number of distinct active live
+streams nominated across viewer queries (expanding exposed
+streams by up to +19.6%). Yet Figure 6a shows that optimizing
+TABLE III
+PRODUCTION FRESH (1–5 MIN) RETRIEVAL ON YOUTUBE LIVE (COMPUTE
+NORMALIZED TO ARI HOP-1 SEARCH; P95: PER-HOP SUM; HIT RATE:
+HOP-1 SEED MATCH).
+Method
+Search
+KV ∆
+Net ∆
+p95
+Hit Rate
+ERI
+0
+Base
+Base
+< 3 ms
+23.0%
+ARI
+1.00×
+−0.63×
++0.37×
+< 10 ms
+48.9%
+supply coverage naively is costly: pushing all the way to
+Uniform Random lowers CCD while spiking VCD, and pure
+Long-Watch degrades VCD and R10@50 even further.
+Per-channel capping (Channel-Capped, Figure 6a) improves
+both metrics at once. Uncapped popularity packs 20K seeds
+into fewer than 4,500 viral channels, wasting vocabulary slots
+on near-duplicate embeddings. Capping at one seed per channel
+moves down-and-left, reducing both VCD and CCD, expanding
+corpus coverage and distinct nominated streams, and increasing
+R10@50 by +20.2 percentage points at fixed fan-out (Table II),
+roughly equivalent to quadrupling publish-time fan-out for free.
+While synthetic Spherical k-Means achieves an even lower
+CCD, synthetic centroids lack video IDs and creator metadata
+(omitted from KV nomination in Table II), making real-video
+seeds the practical choice.
+Thus, VCD and CCD act as pre-launch guardrails: lower
+CCD expands reach while bounded VCD protects relevance.
+E. Production Serving Cost and Latency
+We next evaluate production serving costs on YouTube Live
+(Table III) and Shorts in relative serving compute (normalized
+to ARI’s Hop-1 search cost). Because ρ ∼103–105, publish-
+time search (U · cann) is negligible relative to serving.
+Why ARI beats Dynamic ANN at scale: Because Dynamic
+ANN scans scale linearly with active streams (∝QHN), brute-
+force scans over YouTube Live require far more compute than
+ARI’s 1-NN lookup over a small static seed index, and grow
+with traffic and corpus peaks, while ARI is independent of N.
+How shrinking |S| offsets Hop-1 ANN cost vs. ERI: Although
+Hop-1 1-NN search (c1NN in (4)) adds online compute cost,
+higher hit rate and 5× seed compression yield large KV
+savings. Whereas ERI queries up to HE = 50 watched IDs per
+request to sustain hit rate, ARI samples only H = 15 items
+(mean 14.9) that Hop-1 gating (τ = 0.5) and deduplication
+reduce to E[H′] = 7.3 unique seeds (0.49×, or 0.39× at 10×
+compression). That KV read reduction offsets 63% of Hop-1
+compute while more than doubling item hit rate on cross-
+format histories (Table III). Cross-format VoD/Shorts-to-live
+shift makes production per-item hit rate lower than same-format
+offline coverage, while request coverage remains 98.9%. In
+online A/B tests on YouTube Shorts, scaling ERI across two
+cold-start stages over a million-scale fresh pool [6] strained
+KV storage; fivefold seed and fan-out compression under ARI
+cut shared KV compute by 2.25% and 3.05% at neutral CPU
+and neutral-to-positive user satisfaction.
+Latency within nominator budgets: On YouTube Live,
+batched Hop 1 and Hop-2 in-memory KV reads keep combined
+
+
+TABLE IV
+A/B RESULTS OF ARI OVER ERI ON YOUTUBE LIVE (ALL p < 0.05).
+Production Feed
+Live-Stream Views
+Engaged Users
+Live Overall
++1.30%
++1.16%
+Dedicated Live Feed
++1.46%
+—
+Mixed-Format Feed
++1.23%
+—
+p95 latency under 10 ms (Table III), well within the nominator
+budget.
+F. Online Production Experiments
+We validated ARI in 14-day user-diverted A/B tests against
+production ERI across tens of millions of daily active users on
+YouTube Live, pairing 1-NN routing (τ = 0.5) with domain-
+native live seeds over 5× fewer seeds. We measured core user-
+satisfaction metrics (Live-Stream Views and daily Engaged
+Users) across the Dedicated Live Feed and Mixed-Format
+Feed (Table IV), alongside cold-start live-stream views and
+creator diversity. Overall, ARI increased Live-Stream Views by
++1.30% and daily Engaged Users by +1.16%, with consistent
+gains on both feeds. Reflecting ARI’s long-tail coverage,
+cold-start live-stream views grew most strongly: +6.69% for
+logged-out users and +2.70% for new users. Because 1-NN
+routing decouples candidate matching from historical seed
+popularity without collapsing hit rate, ARI also broadened
+exposure beyond viral head channels, reducing top-100 creator
+impression concentration by 2.49% (1.72% for top-500).
+Online ablations within ARI confirmed Study 3’s guardrails.
+Replacing half the view-ranked seeds with niche long-watch
+seeds increased session duration per view by +4.8% (54.4%
+of routed traffic), but higher VCD shifted nominations toward
+smaller streams (−23.7% average concurrent viewers) and
+reduced 10-min engaged users by 0.77%. Relaxing Hop-1
+gating from τ = 0.5 to 0.35 admitted noisier matches and
+reduced click-through rate by 0.37%. Thus, ARI improves user
+satisfaction, cold-start discovery, and creator diversity when
+paired with VCD and τ guardrails.
+VI. RELATED WORK
+Inverted-File Indexes and Redundant Assignment. Inverted-
+file (IVF) indexes partition vectors into Voronoi cells around
+coarse centroids [2], [7], [8]. Under single-centroid assign-
+ment, quantizer boundary errors degrade single-probe recall
+(nprobe = 1), forcing deployments to probe dozens of lists
+(nprobe ∈[32, 64]) and re-rank candidate vectors at query
+time [1], [2], [8]. SPANN [9], SOAR [10], and RAIRS [11]
+cut query probes via multi-centroid assignment during index
+build. ARI likewise trades write replication for query pruning,
+but differs in three ways: (1) SPANN, SOAR, and RAIRS
+partition a static candidate corpus, whereas ARI routes across
+three distinct populations (watch history, curated seeds, and live
+streams); (2) they re-rank vectors in each probed list, whereas
+ARI fans each stream out to tens to hundreds of seeds (e.g.,
+Krev = 35) for nprobe = 1 serving without re-ranking; and
+(3) ARI stores posting lists as TTL KV pairs, not static arrays.
+Streaming Vector Indexes Under High Churn. Graph indexes
+such as HNSW [12] degrade under tombstoned deletions unless
+rebuilt [3]. FreshDiskANN [3], SPFresh [4], Milvus [13],
+and BlendHouse [14] amortize updates via background graph
+merges, in-place partition rebalancing, or log-structured merge-
+tree (LSM) segment compaction, targeting persistent corpora
+with gradual drift (e.g., 1% daily updates [4]). When most
+of the active live streams finish within hours, continuous
+rewiring and compaction amplify writes and inflate tail latency
+during ingestion bursts [3], [4], [13], [14]. Recent systems
+mitigate consolidation spikes via in-place graph deletion (IP-
+DiskANN [15]) or adaptive partitioning (Quake [16]), but
+remain stateful forward indexes without offline seed curation.
+In industrial recommendation, Streaming VQ [17] continuously
+updates its quantization codebooks online alongside model
+training. ARI instead freezes a static real-video seed index on
+top of TTL-expiring KV lists, avoiding codebook drift and
+keeping serving stateless.
+Pivot Indexing, Reverse k-NN, and Cold-Start Retrieval.
+From a database perspective, ARI’s publish-time posting lists
+materialize an approximate bichromatic reverse k-nearest-
+neighbor relation [18], [19] and continuous sliding-window
+top-k view [20] anchored on fixed reference pivots [21], [22].
+Unlike metric inverted files [23] that score pivot permutations
+at query time or 1-to-1 semantic caches [24], ARI pairs wide
+publish-time fan-out with 1-NN reads to map each watched
+item 1-to-many to expiring live candidates without vector
+verification. In recsys, item-to-item collaborative tables [25]
+offer sub-10 ms KV reads but amplify popularity bias [26]
+and miss cold-start streams lacking interaction history [6]. ARI
+preserves single-round-trip KV serving for downstream live
+and fresh rankers [6], [27]–[29].
+VII. CONCLUSION
+We presented Approximate Reverse Indexing (ARI), a
+retrieval architecture for ephemeral live streams that delivers
+minute-level freshness, long-tail watch-history coverage, and
+low serving compute simultaneously. Exploiting the asymmetry
+between serving queries and stream updates, ARI shares
+one compact static seed index between publish-time reverse
+indexing into TTL-managed KV lists and serving-time 1-NN
+routing. This keeps serving stateless and independent of active
+corpus size while turning seed selection into an offline policy
+guided by VCD and CCD. Offline and production evaluations
+on YouTube Live and Shorts validate ARI at scale: it approaches
+exhaustive k-NN recall, more than doubles item hit rate, and
+increases live-stream views by +1.30% and daily engaged
+users by +1.16% over exact reverse indexing with 5× fewer
+seeds. Requiring only a shared item-to-item embedding space,
+high read-write asymmetry, and a KV store, ARI complements
+user-to-item two-tower models and generalizes to breaking
+news, short-form media, and ephemeral inventory. Conversely,
+Static ANN suffices when daily freshness is acceptable, and
+Dynamic ANN fits workloads with small N or low Q.
+
+
+AI-GENERATED CONTENT ACKNOWLEDGMENT
+The authors used Google Gemini for prose and style editing
+across all sections, visual styling of author-created Figures 1–6,
+literature discovery in Section VI, and simulated peer-review
+feedback. All system design, implementation, and experiments
+were performed entirely by the authors, who verified all text,
+figures, results, and citations and take full responsibility for
+the content.
+REFERENCES
+[1] R. Guo et al., “Accelerating large-scale inference with anisotropic vector
+quantization,” in Proc. ICML, vol. 119, 2020, pp. 3887–3896.
+[2] H. J´egou, M. Douze, and C. Schmid, “Product quantization for nearest
+neighbor search,” IEEE Trans. Pattern Anal. Mach. Intell., vol. 33, no.
+1, pp. 117–128, Jan. 2011.
+[3] A. Singh, S. J. Subramanya, R. Krishnaswamy, and H. V. Simhadri,
+“FreshDiskANN: A fast and accurate graph-based ANN index for
+streaming similarity search,” 2021, arXiv:2105.09613.
+[4] Y. Xu et al., “SPFresh: Incremental in-place update for billion-scale
+vector search,” in Proc. ACM SOSP, 2023, pp. 545–561.
+[5] P. Covington, J. Adams, and E. Sargin, “Deep neural networks for
+YouTube recommendations,” in Proc. ACM RecSys, 2016, pp. 191–198.
+[6] J. Wang et al., “Fresh content needs more attention: Multi-funnel fresh
+content recommendation,” in Proc. ACM SIGKDD, 2023, pp. 5082–5091.
+[7] A. Babenko and V. Lempitsky, “The inverted multi-index,” IEEE Trans.
+Pattern Anal. Mach. Intell., vol. 37, no. 6, pp. 1247–1260, Jun. 2015.
+[8] J. Johnson, M. Douze, and H. J´egou, “Billion-scale similarity search with
+GPUs,” IEEE Trans. Big Data, vol. 7, no. 3, pp. 535–547, Jul. 2021.
+[9] Q. Chen et al., “SPANN: Highly-efficient billion-scale approximate
+nearest neighbor search,” in Proc. NeurIPS, vol. 34, 2021, pp. 5199–
+5212.
+[10] P. Sun, D. Simcha, D. Dopson, R. Guo, and S. Kumar, “SOAR: Improved
+indexing for approximate nearest neighbor search,” in Proc. NeurIPS,
+vol. 36, 2023, pp. 3189–3204.
+[11] Z. Yang and S. Chen, “RAIRS: Optimizing redundant assignment and
+list layout for IVF-based ANN search,” Proc. ACM Manag. Data, vol.
+4, no. 1, Art. no. 73, pp. 1–27, Feb. 2026.
+[12] Yu. A. Malkov and D. A. Yashunin, “Efficient and robust approximate
+nearest neighbor search using hierarchical navigable small world graphs,”
+IEEE Trans. Pattern Anal. Mach. Intell., vol. 42, no. 4, pp. 824–836,
+Apr. 2020.
+[13] J. Wang et al., “Milvus: A purpose-built vector data management system,”
+in Proc. ACM SIGMOD, 2021, pp. 2614–2627.
+[14] Z. Niu, X. Tian, X. Peng, and X. Chen, “BlendHouse: A cloud-native
+vector database system in ByteHouse,” in Proc. IEEE ICDE, 2025, pp.
+4332–4345.
+[15] H. Xu, M. D. Manohar, P. A. Bernstein, B. Chandramouli, R. Wen,
+and H. V. Simhadri, “In-place updates of a graph index for streaming
+approximate nearest neighbor search,” 2025, arXiv:2502.13826.
+[16] J. Mohoney et al., “Quake: Adaptive indexing for vector search,” in Proc.
+USENIX OSDI, 2025, pp. 153–169.
+[17] X. Bin et al., “Real-time indexing for large-scale recommendation by
+streaming vector quantization retriever,” in Proc. ACM SIGKDD, 2025,
+pp. 4273–4283.
+[18] F. Korn and S. Muthukrishnan, “Influence sets based on reverse nearest
+neighbor queries,” in Proc. ACM SIGMOD, 2000, pp. 201–212.
+[19] J. M. Kang, M. F. Mokbel, S. Shekhar, T. Xia, and D. Zhang, “Incremental
+and general evaluation of reverse nearest neighbors,” IEEE Trans. Knowl.
+Data Eng., vol. 22, no. 7, pp. 983–999, Jul. 2010.
+[20] K. Mouratidis, S. Bakiras, and D. Papadias, “Continuous monitoring of
+top-k queries over sliding windows,” in Proc. ACM SIGMOD, 2006, pp.
+635–646.
+[21] E. Ch´avez, G. Navarro, R. Baeza-Yates, and J. L. Marroqu´ın, “Searching
+in metric spaces,” ACM Comput. Surv., vol. 33, no. 3, pp. 273–321, Sep.
+2001.
+[22] B. Bustos, G. Navarro, and E. Ch´avez, “Pivot selection techniques for
+proximity searching in metric spaces,” Pattern Recognit. Lett., vol. 24,
+no. 14, pp. 2357–2366, Oct. 2003.
+[23] G. Amato and P. Savino, “Approximate similarity search in metric spaces
+using inverted files,” in Proc. InfoScale, 2008, Art. no. 28.
+[24] B. Fu and D. Feng, “GPTCache: An open-source semantic cache for
+LLM applications enabling faster answers and cost savings,” in Proc.
+EMNLP NLP-OSS, 2023, pp. 212–218.
+[25] G. Linden, B. Smith, and J. York, “Amazon.com recommendations: Item-
+to-item collaborative filtering,” IEEE Internet Comput., vol. 7, no. 1, pp.
+76–80, Jan. 2003.
+[26] H. Abdollahpouri, R. Burke, and B. Mobasher, “Controlling popularity
+bias in learning-to-rank recommendation,” in Proc. ACM RecSys, 2017,
+pp. 42–46.
+[27] E. Chen, M. Ally, E. Santana, and S. Ali, “Weighing dynamic availability
+and consumption for Twitch recommendations,” in Proc. KDD Workshop
+OARS, 2022.
+[28] X. Gu et al., “Multi-objective ranking for live-streaming: Balancing fresh
+and delayed signals with segment-aware targeting,” in Proc. ACM RecSys,
+2026, pp. 1324–1332.
+[29] Y. Lu et al., “LiveForesighter: Generating future information for live-
+streaming recommendations at Kuaishou,” 2025, arXiv:2502.06557.

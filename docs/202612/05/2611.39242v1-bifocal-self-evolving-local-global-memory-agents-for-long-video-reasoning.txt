@@ -1,0 +1,2987 @@
+BiFocal: Self-Evolving Local-Global Memory Agents for Long-Video Reasoning
+Jiangwen Dong
+The Hong Kong Polytechnic University
+jiangwen.dong@connect.polyu.hk
+Hao Lan
+Tsinghua University
+lanhao@tsinghua.edu.cn
+Wanyu Lin
+The Hong Kong Polytechnic University
+wan-yu.lin@polyu.edu.hk
+Abstract
+Long-video reasoning is challenging because a video is
+long and redundant, while the evidence for a question is
+sparse and spread over time. Memory agents are a promis-
+ing multi-agent answer: a team of agents, each reading one
+part of the video, can keep useful observations and reuse
+them for later questions. Existing memory designs, how-
+ever, focus on search or storage and keep one shared store
+for the whole video. Such a store does not record which
+agent wrote an entry or whether the entry was checked
+against the video, so one policy must learn both what to
+keep and what to share, and unreliable entries are reused.
+We argue that memory should be organized by role and
+scope, and that agents should learn to build, check, and
+evolve it. We propose BiFocal, a multi-agent system with
+local and global memory. Each Reader agent watches one
+part of the video and keeps detailed notes as local mem-
+ory. These notes are ordered by time into a shared global
+memory. The orchestrator, which decides what to read and
+answers, checks a global entry against its source video
+frames before citing it. The Readers and the orchestrator
+learn separate policies from task outcome with role-specific
+costs. We train on the MLVU development split and test
+on LVBench, Video-MME, LongVideoBench, and the MLVU
+test split. At three matched call and frame budgets, BiFocal
+is more accurate than a fixed prompt policy with the same
+memory in all twelve benchmark-budget settings, by 1.2 to
+9.1 points, with 14 to 20 percent fewer calls.
+1. Introduction
+Long-video reasoning is challenging because the evidence
+needed to answer a question is sparse. A video may run
+for hours, while a question may depend on only a few
+seconds. Due to context window or budget constraints, a
+model can make only a limited number of calls and inspect
+only a limited number of sampled frames, which cover a
+small fraction of the video [16].
+A larger frame budget
+improves coverage, but it does not show which evidence
+matters. The system must decide where to look next, when
+to request more evidence, and when to stop. Across ques-
+tions, an early fact may help several later questions, and
+videos often carry many (about 15 per video on LVBench
+and 3 on Video-MME), but re-reading every earlier seg-
+ment wastes the budget, and keeping every observation adds
+noise. Reusing an observation is only safe if it can be traced
+back to its source frames. The system therefore needs a way
+to keep useful details without keeping everything.
+Prior work attacks this budget problem by compressing
+hour-long videos into shorter representations [11, 23], by
+searching for evidence while answering [6, 29, 37, 38], or
+by assigning a team of agents to different video parts or re-
+sponsibilities [3, 4, 14, 17, 21, 30, 34]. Coordination is not
+free [2], and these systems usually coordinate within one
+question rather than keeping team memory for later ques-
+tions. Memory-based methods instead reuse information
+later by storing events, objects, compact representations,
+or retrievable observations [1, 5, 7, 18, 36, 41], and recent
+work updates memory as questions arrive [19, 28]. This set-
+ting differs from searching for one answer in one video. The
+team answers a sequence of questions about each video, ev-
+ery one under a fixed call and frame budget with memory
+persisting across them, and is judged on accuracy at equal
+caps, so the question is how the team allocates a limited
+budget across its agents and over a video’s questions, and
+not only how many agents it uses.
+However, multi-agent and memory research leave two
+gaps. Multi-agent systems usually coordinate only within
+a question, while memory systems usually let one agent
+manage a shared store. Neither line separates observations
+owned by one agent from facts reviewed for the whole team,
+so one policy must learn both what local details to keep and
+what facts to share. A local observation can be detailed
+1
+arXiv:2611.39242v1  [cs.MA]  29 Nov 2026
+
+
+Search Agents
+(a) Prior Long-Video Memory Systems
+Single-Scope Records
+Video + Question
+Entangled and Redundant
+Stored-Content Updates
+Coarse and 
+Role-Agnostic
+Memory Agents
+(b) Self-Evolving Local-Global Memory Agents
+Local-Global Memory
+Video + Question
+Separated and Reusable
+Self-Evolving
+Memory Agents
+Role-Specific
+and Co-Evolving
+Answer+
+Citation
+Local Records TIMELINE
+Global Memory
+Answer
+Figure 1. Memory and agent evolution in long-video reasoning (illustrative). (a) A typical prior design keeps one video-level memory
+with role-agnostic updates. (b) BiFocal keeps local Reader records and a global team timeline, with separate policies for O and the Readers.
+but unreliable, whereas shared memory must keep enough
+source information for later checking. A Reader sees only
+its own part of the video and can keep rich notes, while the
+team needs a compact record that fits in one agent’s context
+and still points back to the frames it came from. We argue
+that each agent should keep a local memory and the team
+a shared global memory. Detailed evidence should remain
+with the agent that observed it, while shared entries should
+retain their source time, version, and stored-frame handle.
+The roles should also have separate policies trained on the
+same task outcome with role-specific costs. Figure 1 con-
+trasts local and global memory with one shared store.
+To address the problem, we propose BiFocal, a self-
+evolving local and global memory system for multi-agent
+long-video reasoning. A team of Reader agents inspects dif-
+ferent parts of the video. Each Reader writes local records
+for its assigned video part, and each record keeps its source,
+version, and linked frames. An orchestrator (O) sees the
+question, the available memory, and the remaining budget.
+O requests reads and reviews local evidence against the
+stored frames. The harness builds a chronological global
+timeline from stored observations, and retrieval selects an
+entry and its source anchor before checking and answering.
+A non-learned harness enforces the budget and checks ev-
+ery memory operation, while O and the Readers improve
+through later training rounds. BiFocal thus evolves at two
+time scales: memory is updated within a video as questions
+arrive, and the policies are updated across training rounds,
+so the agents learn to build, check, and use memory over
+time. Our contributions are:
+• Local and global memory for a reading team. Each
+Reader keeps detailed local records of its own video part.
+The harness builds a chronological global timeline of the
+stored observations for the team, and the REVIEW action
+checks an entry against its stored frames before it is cited.
+• Separate self-evolving policies. O and the Readers are
+trained with separate adapters from task outcome minus
+a capped call and frame cost. O learns where to inspect
+and when to use or defer memory, and the Readers learn
+what to keep and report. A non-learned harness enforces
+the budget and validates every memory operation.
+• Gains at matched budgets. At equal call and frame caps,
+BiFocal is more accurate than the fixed prompt policy
+(same harness and memory, no training) on LVBench,
+Video-MME, MLVU test, and LongVideoBench in all
+twelve cells, by 1.2 to 9.1 points with 14 to 20% fewer
+calls.
+The paired 95% interval excludes zero in nine
+cells. Training uses only MLVU dev, so LVBench, Video-
+MME, and LongVideoBench test zero-shot transfer.
+2. Related Work
+2.1. Agentic AI for Long-Video Reasoning
+Efficient video models.
+VAMBA processes hour-long
+videos with a hybrid Mamba-Transformer [23], and Mam-
+baMia compresses long video tokens with hierarchical
+state-space blocks [11]. Search agents. Deep Video Discov-
+ery searches a video with planner-guided tools [38], Video-
+Zoomer learns temporal focusing with reinforcement learn-
+ing [6], and Video Tree Search explores a temporal tree
+and self-corrects its evidence path [37]. Multi-agent sys-
+tems. VideoChat-M1 trains multiple agents to plan collabo-
+ratively [4], Symphony coordinates specialized agents [34],
+and VideoHV-Agent pairs hypothesis generation with cross-
+agent verification [30]. LVAgent uses multi-round collabo-
+ration among multimodal agents [3], VideoSEAL separates
+a planner from an evidence-backed inspector [21], Video-
+Mind links role-specific LoRA agents for temporal reason-
+2
+
+
+ing [17], and LensWalk separates a reasoner from an active
+observer [14]. These methods improve evidence access, but
+their coordination is generally episode-local.
+2.2. Memory for Long-Video Agents
+Memory structure and retrieval. VideoAgent stores tem-
+poral events and object states in a unified memory [7],
+and VideoLucy backtracks through coarse-to-fine mem-
+ory [41]. M3-Agent builds entity-centric episodic and se-
+mantic memory [18], and WorldMM combines episodic, se-
+mantic, and visual memories with adaptive retrieval [36].
+MemStream maintains a dynamic KV-cache memory for
+video streams [1], and MERIT retrieves multi-key episodic
+memories for ultra-long video [5].
+Evolving and multi-
+question memory.
+MEMEVO evolves memory across
+queries [28], MAGIC-Video builds a structured memory
+graph with narrative chains [13], and VideoSleuth organizes
+narrative elements through on-demand tools [12]. PIVOT
+handles multiple streaming questions with bounded mem-
+ory [19].
+Existing memory is generally a single shared
+resource managed by one agent or pipeline, so local ev-
+idence and orchestrator-reviewed shared memory are not
+separate learning targets. BiFocal instead assigns detailed
+observations to Readers and exposes a chronological global
+timeline with source times and stored-frame handles, while
+learning policies for both roles.
+3. Method
+BiFocal separates memory by scope. Each Reader owns de-
+tailed observations from the branches it has inspected, while
+the team shares a chronological timeline of representative
+stored observations. Figure 2 shows the system.
+3.1. Problem Formulation
+A long video V of duration D is cut once into N = ⌈D/64⌉
+chunks of 64 seconds. A question q supplies visible options
+O = {o1, . . . , om} and is paired with a hidden correct op-
+tion y. A read of chunk ck returns at most Fk = 32 selected
+frames and a Reader report. An episode may spend at most
+Cmax model calls and Fmax frames (values in Section 4.1).
+The system answers under a matched budget. Let ˆyπ(q)
+be the answer produced by policy π. The task objective is
+π⋆= arg max
+π
+E [1{ˆyπ(q) = y}]
+s.t. C(π) ≤Cmax, F(π) ≤Fmax.
+(1)
+When
+a
+benchmark
+provides
+an
+evidence
+window
+[t∗, t∗+∆], it is used only for evaluation and diagnostics.
+It never appears in a policy-visible state.
+The proposed system uses two learned roles inside a
+harness-managed environment. The orchestrator O holds
+the question and options, selects where to look and which
+protocol action to take, and writes the final answer. The
+Reader agents {Ri} are assigned to branches {Bi}, inspect
+only their own branches, update their local memory, and re-
+turn answer-bearing reports. All Readers share one Reader
+policy and adapter but own separate local records. O never
+sees a frame it did not request, and Readers never write di-
+rectly into global memory, which the harness builds from
+the stored local observations of all Readers.
+3.2. BiFocal Memory Agents
+Local memory. A local record is written by one Reader for
+one question and one branch. It is
+m = (id, scope, τ, ϕ, w, ˆy, z, κ, s, v),
+(2)
+where τ is the time span, ϕ the stored frames, w the
+Reader’s words, ˆy its branch answer, z a supporting quote,
+κ the call and Reader provenance, s a lifecycle status, and
+v a version. The local scope contains the video, question,
+Reader, and branch. A Reader patch chooses one memory
+operation: ADD creates a record, SUPERSEDE writes a new
+version linked to the event it corrects, and KEEP commits
+no change. The harness rejects any patch with unresolved
+frames, invalid parents, out-of-branch spans, duplicate keys,
+or token cost above the limit.
+Local records are append-only.
+A supersession pre-
+serves the superseded version, and KEEP leaves memory
+unchanged. This makes every Reader description auditable
+even when it is later replaced or rejected.
+Global memory.
+Global memory is a video-scoped
+chronological ledger built from stored local observations.
+Memory persists across the questions of a video, so items
+written for an earlier question can serve later ones. The har-
+ness assigns observations to 128-second chapters by start
+time and keeps one representative observation per chap-
+ter, up to 12 displayed entries. Each entry retains its exact
+source time, compact summary, source revision, and stored-
+frame handle. Local and global entries may share a source
+revision. At retrieval, the harness selects the entry that best
+matches the current question and reconstructs the displayed
+claim from that entry’s source, so REVIEW and SUBMIT re-
+main tied to the selected revision. The ledger does not syn-
+thesize causal links or copy prior answer letters.
+Protocol. O acts one turn at a time through the typed
+interface USE Ri,j or DEFER Ri,j for an available memory
+item, OPEN Bi, READ Bi, REVIEW Ri,j, SUBMIT ˆy with a
+cited revision and quote, or ABSTAIN. OPEN exposes branch
+metadata and prior revisions.
+READ invokes the selected
+branch Reader. REVIEW checks an answer-bearing revision
+against its stored frames and quote; it tests grounding, not
+answer correctness. USE opens and checks an eligible ear-
+lier memory item, while DEFER continues without it. SUB-
+MIT names the source of the answer, and the harness verifies
+that the source and quote were observed. An abstention is
+a valid terminal but earns no task credit. Memory use is
+3
+
+
+Evolving BiFocal Memory
+Self-Evolving Learning
+Reinforcement Learning
+Questions + Video
+Local Memory
+Readers
+Selected
+...
+Orchestrator
+Agentic Harness
+Use
+Review
+Defer
+Submit
+Open
+Selected
+Frames
+Local
+Evidence
+Update
+Memory
+Answer/
+Abstention
+Memory
+Input
+Output
+Build
+Reader-Owned
+Question-Scoped
+...
+Reader 1
+Reader 2
+Reader N
+Records
+Frames
+Evidence
+Local Memory
+Add
+Supersede
+Keep
+Local Memory Protocol
+Timeline Builder
+Orchestrator
+Global Memory
+Observation-Backed
+Video-Scoped
+Select
+Anchor
+Evidence
+Review
+Reader m
+Reader n
+source
+anchor
+Answer+Evidence
+Rollout Group
+...
+Experience
+Buffer
+...
+Reward
+Signals
+Role-Specific Updates
+Qwen3-VL-8B
+Orchestrator
+Adapter
+Reader
+Adapter
+Locate/
+Protocol
+Memory/
+Answer
+Train
+Frozen
+evolve
+Learning
+Orchestrator
+Learning
+Reader
+Self-Evolving Loop
+Memory Evolve within Episodes
+Agents Evolve across Episodes
+Update
+Memory
+Update
+Policy
+Later
+Video
+Later
+Question
+Memory Agents and Harness
+Group-Relative
+Advantage
+Figure 2. BiFocal. Top left: O selects one action at a time, and the harness validates and executes it. Readers R1, . . . , RN own separate
+video branches and return local records. Top right: local records feed a chronological global timeline whose entries keep source time,
+revision, and a stored-frame handle. Bottom: O and the Reader role train with separate adapters over one base model, one role at a time,
+across validated rounds (see Section 3.3).
+recorded in stages: an item is exposed when it appears in
+a role’s memory list, then opened and checked, and finally
+cited by SUBMIT (definitions in Appendix A).
+3.3. Self-Evolving Learning
+The harness is the training environment. A training unit is
+a video group: two questions of one video, asked in order
+with memory persisting across them. For each video group
+the harness samples a rollout group of four independent
+policy rollouts of that two-question sequence, all from the
+same initial memory. The harness executes legal actions,
+validates memory patches, updates versions, charges calls
+and frames, and returns observations. A sampled trajectory
+records the exact tokens and log probabilities produced by
+O and the Readers. Memory writes become visible imme-
+diately within a rollout, but an adapter is updated only after
+a batch of rollouts has been validated.
+Reward. Both roles learn from the same task outcome
+and pay for their own resource use,
+rO = rtask −cO,
+rR = rtask −cR.
+(3)
+The task outcome rtask is +1 for a correct answer and neg-
+ative for a wrong answer, an abstention, or an incomplete
+episode (values in Appendix A.3). A rollout’s reward is
+the mean over its two questions. The cost cO is a capped
+penalty, at most about 0.10, on the calls and frames that
+O requests. The cost cR is the same kind of penalty on the
+calls and frames that the Readers spend, and it applies while
+O is frozen.
+Evidence gain, grounding, memory reuse,
+progress, and protocol terms are logged as diagnostics and
+are not trained. O therefore learns where to inspect, when to
+use or defer global memory, and when to stop. The Readers
+learn what to keep and report.
+Group-relative updates. For either role, let ri be the
+reward of rollout i in its rollout group of G = 4, and let
+Ai = clip
+ (ri−¯r)/σr, −cA, cA
+
+be its reward standardized
+within the group as in GRPO [25], with cA = 2 for O. Let
+πθ, πold, and πref denote the trainable adapter, the policy
+that sampled the rollouts, and the frozen reference, and let
+ρi,t = πθ(ai,t)/πold(ai,t) be the importance ratio of sam-
+pled token ai,t. The shared objective is clipped PPO [24]
+4
+
+
+with a KL penalty and an entropy bonus,
+J (θ) = E
+"
+1
+T
+X
+i,t
+min(ρi,tAi,
+clip(ρi,t, 1−ϵ, 1+ϵ)Ai)
+−β KL(πθ∥πref) + η H(πθ)
+#
+,
+(4)
+where T is the number of sampled tokens, H is the pol-
+icy entropy, and ϵ, β, η are given in Appendix A.3. Training
+minimizes −J . O updates its action and review tokens. The
+Reader updates its sampled memory-content and branch-
+answer tokens. O and the Reader roles use separate LoRA
+adapters over one frozen-vision base model, and all Reader
+agents share the Reader adapter. At each update stage, one
+role adapter is trainable while the other remains frozen. The
+candidate adapter is promoted only after it passes a paired
+validation check against the previous adapter and a clean
+episode audit before the next round begins.
+4. Experiments
+4.1. Experimental Setting
+Benchmarks.
+We evaluate on LVBench [27] (103 videos,
+1,549 questions), Video-MME [8] (900 videos, 2,700 ques-
+tions), LongVideoBench [31] (752 videos, 1,337 ques-
+tions), and MLVU [39] (test split, 509 questions on 344
+videos).
+Videos have several questions (about 15 on
+LVBench, 3 on Video-MME, 1.5 on MLVU test, and 1.8
+on LongVideoBench), asked in released order with mem-
+ory persisting across them. Q1 is a video’s first question
+and Q2+ every later one; we report this split for LVBench
+and Video-MME. We train and validate on MLVU dev and
+never train or select checkpoints on the test sets. LVBench,
+Video-MME, and LongVideoBench therefore test zero-shot
+transfer, and MLVU test is in-distribution (Appendix A).
+Baselines.
+Table 1 lists three base models, Qwen3-
+VL [22], GPT-5 [20], and Gemini 2.5 Pro [9], and 14
+agent baselines grouped as single-agent, multi-agent, and
+memory-based. Matched comparisons, ablations, and anal-
+yses use only Qwen3-VL-8B arms that we run in the same
+harness with the same items and caps (Sections 4.3 and 4.4);
+BiFocal at B2 is the Full BiFocal arm of those sections. The
+fixed prompt policy is our matched baseline: the same har-
+ness and memory as BiFocal, driven by hand-written fixed
+prompts with no BiFocal training, and the initial policy of
+training. The no-memory arm clears memory before each
+question, the single-agent control gives one agent the same
+question, memory interface, and caps with no Reader/O
+split, and the shuffled-reward control trains like BiFocal
+with rewards permuted within each rollout group.
+Implementation details.
+All matched arms use Qwen3-
+VL-8B, and each read returns at most 32 frames at a long
+side of 768 pixels. Budgets B1, B2, and B3 cap each ques-
+tion at 10, 20, and 40 calls and 128, 256, and 512 frames,
+identically for every arm. Trained arms learn LoRA [10]
+adapters over three rounds on MLVU dev, each with 300
+video groups of two questions and four rollouts per group,
+updating O and then the Reader (Sections 3.3, A.3).
+Evaluation metrics.
+The metric is each benchmark’s of-
+ficial accuracy, never pooled across benchmarks; wrong an-
+swers, abstentions, and protocol failures score zero. We also
+report calls, frames, tokens, and time per question. Con-
+trasts are paired accuracy differences averaged over three
+seeds. An interval spans the lowest lower and highest up-
+per bound of the three per-seed 95% intervals, clustered by
+video (Table 6). B2 is the main budget, and the primary
+contrast is Full BiFocal against the fixed prompt policy.
+4.2. Main Results
+Comparison with baselines.
+Table 1 compares BiFocal
+with relevant baselines. With an 8B backbone and at most
+32 frames per read, BiFocal scores above Qwen3-VL-8B
+and above every listed agent system on all four bench-
+marks, by 0.2 to 1.1 points over the best. Some of those
+systems add a separate language model (Model column),
+and GPT-5 and Gemini 2.5 Pro still lead on some bench-
+marks. Relative to Qwen3-VL-8B, the fixed prompt policy
+(the same harness without training) adds +8.2, +5.8, +1.3,
+and +7.4 points on LVBench, Video-MME, MLVU test, and
+LongVideoBench, and training adds a further +3.2, +7.0,
++7.8, and +3.0. The harness thus accounts for most of the
+lead on LVBench and LongVideoBench, and training for
+more on Video-MME and MLVU test.
+4.3. Budget and Cross-Question Reuse
+Better answers from fewer reads.
+Figure 3(a)–(d) plots
+accuracy against the calls each arm spends. In every cell,
+Full BiFocal sits above and to the left of the other arms: it
+is more accurate with the fewest calls, 14 to 20% fewer than
+the fixed prompt policy, and also uses fewer frames, 14 to
+21% fewer tokens, and 14 to 24% less wall time (Table 5).
+Extra budget does not close the gap: at B3, twice the budget,
+the fixed prompt policy is still 0.8 to 5.3 points less accurate
+than Full BiFocal at B2, using 56 to 59% of its calls and 51
+to 54% of its frames. At B1, Full BiFocal uses 51 to 57%
+of the fixed prompt policy’s B2 calls and is more accurate
+on Video-MME and MLVU test (+3.1, +4.1) but lower on
+LVBench (−0.9) and LongVideoBench (−1.3).
+The advantage is largest when the budget is tight.
+Fig-
+ure 4 gives the paired differences from the fixed prompt pol-
+icy. Full BiFocal is ahead in all twelve cells, and the inter-
+5
+
+
+Table 1. Long-video accuracy (%). Frames is the frame budget or sampling rate; for our two rows it is the mean actual frames per
+question across the four benchmarks (B2, three seeds). Both use Qwen3-VL-8B; the fixed prompt policy is BiFocal without training. ↑/↓:
+gain or drop in accuracy points relative to Qwen3-VL-8B.
+Method
+Model
+Frames
+LVBench
+MLVU
+LongVideoBench
+Video-MME (w/o sub.)
+Overall
+Long
+Base Models
+Qwen3-VL-8B [22] [TR’25]
+Qwen3-VL-8B
+256
+48.0
+68.1
+54.5
+60.4
+51.2
+GPT-5 [20] [System Card]
+GPT-5
+256
+59.8 ↑11.8
+78.3 ↑10.2
+61.8 ↑7.3
+77.3 ↑16.9
+68.4 ↑17.2
+Gemini 2.5 Pro [9] [TR’25]
+Gemini 2.5 Pro
+512
+69.0 ↑21.0
+81.2 ↑13.1
+65.2 ↑10.7
+80.6 ↑20.2
+71.3 ↑20.1
+Single-agent
+VideoZoomer [6] [ICLR’26]
+Qwen2.5-VL-7B
+128
+41.5 ↓6.5
+68.8 ↑0.7
+57.7 ↑3.2
+65.2 ↑4.8
+55.8 ↑4.6
+VTS [37] [NeurIPS’26]
+Qwen3-VL-8B
+274
+54.7 ↑6.7
+58.2 ↓9.9
+60.2 ↑5.7
+67.5 ↑7.1
+58.3 ↑7.1
+MambaMia [11] [AAAI’26]
+Qwen2-7B
+384
+44.6 ↓3.4
+68.0 ↓0.1
+57.1 ↑2.6
+58.3 ↓2.1
+50.3 ↓0.9
+VideoChat-Flash [15] [ICLR’26]
+Qwen2-7B
+64–512
+48.2 ↑0.2
+74.7 ↑6.6
+64.7 ↑10.2
+65.3 ↑4.9
+55.4 ↑4.2
+MSJoE [26] [CVPR’26]
+Qwen2.5-VL-7B
+64
+51.1 ↑3.1
+75.1 ↑7.0
+62.2 ↑7.7
+66.2 ↑5.8
+57.4 ↑6.2
+Multi-agent
+VideoSEAL [21] [ICML’26]
+Qwen3-8B + Qwen2.5-VL-7B
+64
+55.1 ↑7.1
+68.2 ↑0.1
+62.0 ↑7.5
+62.9 ↑2.5
+53.4 ↑2.2
+VideoMind [17] [ICLR’26]
+Qwen2-VL-7B
+32–150
+40.8 ↓7.2
+64.4 ↓3.7
+59.1 ↑4.6
+58.2 ↓2.2
+49.2 ↓2.0
+SVAgent [35] [CVPR’26]
+Qwen3-VL-8B
+8
+40.8 ↓7.2
+65.6 ↓2.5
+61.0 ↑6.5
+63.1 ↑2.7
+53.9 ↑2.7
+ReAgent-V [40] [NeurIPS’25]
+Qwen2.5-VL-7B
+35
+40.5 ↓7.5
+60.7 ↓7.4
+58.7 ↑4.2
+60.7 ↑0.3
+49.8 ↓1.4
+Memory-based
+VideoLucy [41] [NeurIPS’25]
+Qwen2.5-VL-7B + R1
+1–2fps
+58.8 ↑10.8
+76.1 ↑8.0
+60.2 ↑5.7
+72.5 ↑12.1
+66.8 ↑15.6
+QViC-MF [33] [CVPR’26]
+LLaVA-Video-7B-Qwen2
+2fps
+50.2 ↑2.2
+59.4 ↓8.7
+57.3 ↑2.8
+63.4 ↑3.0
+54.0 ↑2.8
+FluxMem [32] [CVPR’26]
+Qwen2.5-VL-7B
+1fps
+48.2 ↑0.2
+73.1 ↑5.0
+61.1 ↑6.6
+65.3 ↑4.9
+54.0 ↑2.8
+WorldMM [36] [CVPR’26]
+Qwen3-VL-8B + GPT-5-mini
+1fps
+55.4 ↑7.4
+74.3 ↑6.2
+60.2 ↑5.7
+66.1 ↑5.7
+66.0 ↑14.8
+MemStream [1] [NeurIPS’26]
+Qwen2.5-VL-7B
+128
+48.1 ↑0.1
+66.3 ↓1.8
+57.9 ↑3.4
+62.3 ↑1.9
+54.2 ↑3.0
+BiFocal (Ours)
+Fixed prompt policy
+Qwen3-VL-8B
+206
+56.2 ↑8.2
+69.4 ↑1.3
+61.9 ↑7.4
+66.2 ↑5.8
+63.6 ↑12.4
+BiFocal
+Qwen3-VL-8B
+160
+59.4 ↑11.4
+77.2 ↑9.1
+64.9 ↑10.4
+73.2 ↑12.8
+68.9 ↑17.7
+4
+8
+12
+16
+45
+50
+55
+60
+65
+Accuracy (%)
+(a) LVBench
+4
+8
+12
+16
+55
+60
+65
+70
+75
+(b) Video-MME
+4
+8
+12
+16
+55
+60
+65
+70
+75
+80
+(c) MLVU test
+4
+8
+12
+16
+50
+55
+60
+65
+70
+(d) LongVideoBench
+LVBench
+Video-MME
+40
+50
+60
+70
+80
+(e) Q1 (open) →Q2+
+Calls / question
+♦BiFocal (ours)
+• Fixed prompt policy
+■No memory
+▲Single agent
+Figure 3. Budget and cross-question reuse. (a)–(d) Accuracy versus calls per question; lines run from B1 to B3, marker area is mean
+frames. (e) Q1 (open) and Q2+ (filled) accuracy at B2. Mean over three seeds; bars: 95% interval envelope (Section 4.1).
+val excludes zero in nine (Table 6). The largest gains are
+on MLVU test at B1 (+9.1, [+4.1, +14.0]) and Video-MME
+at B1 (+8.2, [+6.0, +10.2]); at the main budget B2 they are
++7.8 and +7.0. On every benchmark the gain shrinks as the
+cap grows, for example from +8.2 to +5.0 on Video-MME,
+because from B2 to B3 the fixed prompt policy gains 2.2 to
+2.5 points but Full BiFocal only 0.4 to 0.5 (Table 5), so Bi-
+Focal saturates earlier. This fits reuse mattering most when
+reads are scarce, since a loose cap lets the fixed prompt pol-
+icy re-read what BiFocal retrieves from memory. LVBench
+and LongVideoBench gain less (+1.2 to +4.3).
+Memory and the Reader/O split both contribute.
+Rel-
+ative to the fixed prompt policy, removing memory lowers
+accuracy in all twelve cells, by 3.4 to 7.2 points, and costs
+9 to 39% more calls, so memory saves reads as well as im-
+proving answers. Removing the Reader/O split also lowers
+accuracy in every cell, by 2.3 to 8.4 points, while the single
+agent spends 0.9 to 1.1 times the calls of the fixed prompt
+policy, so the loss is not from reading less, and the benefit
+is not from memory alone.
+Memory pays off on later questions.
+Figure 3(e) sepa-
+rates a video’s first question from later ones. A first ques-
+tion has nothing to reuse. On Video-MME, removing mem-
+6
+
+
+−10
+−5
+0
+5
+10
+BiFocal
+No memory
+Single agent
+BiFocal
+No memory
+Single agent
+BiFocal
+No memory
+Single agent
++4.3
++3.2
++1.2
+B1
+B2
+B3
+Δ accuracy (points)
+(a) LVBench
+−10
+−5
+0
+5
+10
++8.2
++7.0
++5.0
+Δ accuracy (points)
+(b) Video-MME
+−10
+−5
+0
+5
+10
++9.1
++7.8
++5.7
+Δ accuracy (points)
+(c) MLVU test
+−10
+−5
+0
+5
+10
++4.1
++3.0
++1.2
+Δ accuracy (points)
+(d) LongVideoBench
+Figure 4. Matched-budget differences. Accuracy difference from the fixed prompt policy (points); bars: 95% interval envelope.
+ory leaves first questions almost unchanged (−0.4 points)
+and costs −9.0 points on later ones, and the no-memory
+arm scores the same on both groups (60.4 and 59.9), so
+later questions are not simply easier. On LVBench later
+questions are somewhat easier even without memory (48.5
+against 52.0), and the effect of removing memory is smaller
+(−1.0 against −4.7; only 103 first questions). Two matched
+episodes (Table 13, Appendix B) illustrate this.
+4.4. Ablation Study
+Local and global memory both matter.
+Table 2(a)
+changes one part of the memory at a time: no memory clears
+it before each question, unrelated memory inserts memory
+from another video, flat memory merges local and global
+records, no grounding check skips the comparison with
+stored frames, and no revisions disables SUPERSEDE. Ev-
+ery change lowers mean accuracy on all four benchmarks,
+in the same order on each: no memory (4.5 to 6.9 points),
+unrelated memory (2.2 to 3.3), flat memory (1.7 to 2.4), no
+grounding check (1.1 to 1.8), and no revisions (0.7 to 1.2).
+Only removing memory has an interval below zero on ev-
+ery benchmark, so the benefit of memory is clear. Memory
+from the wrong video removes about half of it, so the bene-
+fit depends on what the memory contains, and merging the
+two scopes costs 1.7 to 2.4 points. Skipping the grounding
+check costs little accuracy but raises the share of unsup-
+ported citations from 0.031 to 0.187, so the check mainly
+protects citation quality. That share also rises without re-
+visions (0.112) and with unrelated memory (0.094), which
+suggests that stale or foreign entries are cited when nothing
+screens them out. Calls change little except without mem-
+ory (7.8 to 8.6 against 8.07 for the fixed prompt policy on
+LVBench, and 11.24 without memory), so these accuracy
+gaps are not bought with extra reads. Of the 16 partial-
+ablation intervals only one (unrelated memory on Video-
+MME) excludes zero, so we read these effects as trends, not
+as established differences between the variants.
+Role-specific policies make learning pay off.
+Training
+on the true reward raises mean accuracy for every trained
+variant, and separate role policies gain the most. One shared
+adapter for both roles gains 1.5 to 2.9 points, and separate
+O and Reader adapters add a further 1.7, 4.4, 5.0, and 1.4
+points on the four benchmarks; this direct contrast excludes
+zero on Video-MME only. Training only one role gains less
+than the shared adapter (0.7 to 1.4 points for O-only, 1.2
+to 2.4 for Reader-only), and the four trained arms rank in
+the same order on every benchmark: O-only, Reader-only,
+shared adapter, BiFocal. The two single-role gains do not
+add up to the full gain: on every benchmark BiFocal’s gain
+exceeds their sum (for example +7.8 against +3.8 on MLVU
+test), which suggests the roles are complementary, although
+the single-role intervals include zero. O’s choices about
+where to look and what to cite depend on what the Readers
+wrote, and the Readers’ notes help only if O uses them, so
+separate adapters let each role specialize while one adapter
+must trade the two objectives off. The shuffled-reward con-
+trol stays within 0.4 points of the fixed prompt policy, so the
+gain comes from the reward and not from extra updates.
+Self-evolving memory.
+Table 3 follows the validation
+block over three rounds. Full BiFocal improves from 69.6
+at the initial checkpoint to 73.8, 76.2, and 77.9 after rounds
+1 to 3. Each round passes the keep rule, but the gains over
+the parent shrink (+4.1, +2.4, and +1.7 points), so about
+half of the total improvement arrives in round 1. Memory
+use changes with accuracy: cited items per question rise
+from 0.34 to 1.51 and duplicate writes fall from 1.26 to 0.25,
+so the team writes less redundant memory and relies on it
+more. The other arms reach 70.9 to 72.7 at round three, and
+the shuffled-reward control shows neither the accuracy gain
+nor the memory change (69.8), tying both to the reward.
+7
+
+
+Table 2. Ablations at B2. (a) Each row alters one component of the fixed prompt policy. (b) Learning arms share items, caps, and rollouts;
+shared, O-only, and Reader-only use double LoRA rank (equal parameters and FLOPs); the shuffled-reward control permutes rewards
+within rollout groups. Accuracy (%) is mean±std over three seeds. ∆is the paired difference from the fixed prompt policy (points, 95%
+interval envelope, Section 4.1), bold if it excludes zero; the last row compares BiFocal with the shared adapter. Cost columns are LVBench
+means; Unsup.: share of cited items failing the post-hoc checker (–: not measured). Position splits: Table 8.
+LVBench
+Video-MME
+MLVU test
+LongVideoBench
+LVBench cost
+Variant
+Acc.
+∆[95% CI]
+Acc.
+∆[95% CI]
+Acc.
+∆[95% CI]
+Acc.
+∆[95% CI]
+Calls/Q Frames/Q Unsup.
+(a) Memory ablations
+No memory
+51.8±0.2
+-4.5 [-7.3, -1.5]
+60.1±0.1
+-6.1 [-8.4, -3.8]
+62.4±0.1
+-6.9 [-11.7, -2.0]
+57.4±0.1 -4.5 [-7.9, -1.3]
+11.24
+254.8
+0.026
+Unrelated memory
+54.0±0.3
+-2.2 [-5.2, +0.6]
+63.4±0.4
+-2.8 [-5.1, -0.4]
+66.1±0.6
+-3.3 [-8.7, +2.1]
+59.5±0.4 -2.4 [-6.0, +0.9]
+8.57
+239.4
+0.094
+Flat memory
+54.5±0.3
+-1.7 [-4.6, +1.1]
+64.0±0.5
+-2.2 [-4.8, +0.3]
+66.9±0.4
+-2.4 [-7.7, +2.9]
+60.1±0.5 -1.8 [-5.6, +1.7]
+8.48
+236.1
+0.048
+No grounding check
+55.1±0.5
+-1.1 [-4.1, +1.7]
+65.0±0.4
+-1.2 [-3.7, +1.3]
+67.6±0.3
+-1.8 [-7.2, +3.1]
+60.8±0.5 -1.1 [-4.9, +2.3]
+7.76
+229.7
+0.187
+No revisions
+55.5±0.3
+-0.7 [-3.7, +2.2]
+65.4±0.2
+-0.8 [-3.1, +1.5]
+68.2±0.2
+-1.2 [-6.1, +3.5]
+61.2±0.5 -0.7 [-4.5, +3.0]
+7.98
+233.0
+0.112
+Fixed prompt policy
+56.2±0.2
+ref.
+66.2±0.1
+ref.
+69.4±0.2
+ref.
+61.9±0.1
+ref.
+8.07
+237.1
+0.031
+(b) Learning ablations
+Fixed prompt policy
+56.2±0.2
+ref.
+66.2±0.1
+ref.
+69.4±0.2
+ref.
+61.9±0.1
+ref.
+8.07
+237.1
+–
+Shuffled-reward control
+55.9±0.5
+-0.3 [-3.3, +2.5]
+65.8±0.2
+-0.4 [-2.5, +1.7]
+68.9±0.1
+-0.4 [-4.9, +4.1]
+61.6±0.5 -0.3 [-3.8, +3.3]
+8.11
+237.8
+–
+O-only
+56.9±0.4 +0.7 [-2.7, +3.8] 67.5±0.4 +1.3 [-1.2, +3.6] 70.8±0.2
++1.4 [-3.5, +6.1]
+62.7±0.2 +0.8 [-2.7, +4.2]
+7.73
+225.1
+–
+Reader-only
+57.4±0.5 +1.2 [-1.9, +4.4] 68.4±0.4 +2.2 [-0.2, +4.7] 71.8±0.4
++2.4 [-2.5, +7.2]
+63.2±0.4 +1.3 [-2.4, +4.9]
+7.47
+215.9
+–
+Shared adapter
+57.7±0.2 +1.5 [-1.5, +4.3] 68.8±0.4 +2.6 [+0.5, +5.0] 72.2±0.5
++2.9 [-2.7, +7.8]
+63.5±0.5 +1.6 [-2.0, +5.1]
+7.32
+210.7
+–
+BiFocal (Ours)
+59.4±0.6 +3.2 [+0.3, +5.7] 73.2±0.5 +7.0 [+4.9, +9.0] 77.2±0.5 +7.8 [+3.2, +12.7] 64.9±0.5 +3.0 [-0.4, +6.1]
+6.46
+180.2
+–
+BiFocal −shared adapter
++1.7 [-1.5, +4.6]
++4.4 [+2.0, +7.0]
++5.0 [-0.7, +10.3]
++1.4 [-2.1, +5.4]
+Table 3. Self-evolution on the MLVU dev validation block. (a)
+Accuracy per round (0: fixed prompt policy); bold: best arm.
+(b) Cited and duplicate items per question. Mean±std over three
+seeds; the block also selects checkpoints. Intervals: Table 10.
+Round
+0
+1
+2
+3
+(a) Validation accuracy (%)
+BiFocal (Ours)
+69.6±0.2
+73.8±0.2
+76.2±0.3
+77.9±0.3
+Shared adapter
+69.6±0.2
+70.8±0.2
+72.1±0.1
+72.7±0.1
+Reader-only
+69.6±0.2
+70.4±0.2
+71.4±0.3
+72.4±0.2
+O-only
+69.6±0.2
+69.9±0.2
+70.6±0.2
+70.9±0.3
+Shuffled-reward control
+69.6±0.2
+69.9±0.3
+69.6±0.1
+69.8±0.3
+(b) Memory items per question
+BiFocal, cited
+0.34±0.02
+0.70±0.02
+1.11±0.03
+1.51±0.06
+BiFocal, duplicates
+1.26±0.08
+0.95±0.05
+0.59±0.02
+0.25±0.01
+Shuffled, cited
+0.34±0.02
+0.36±0.02
+0.37±0.02
+0.36±0.02
+Shuffled, duplicates
+1.26±0.08
+1.27±0.07
+1.35±0.04
+1.26±0.06
+4.5. Further Analysis
+Where the gain appears.
+Figure 5 splits the gain by
+question position. A first question has nothing to reuse,
+so its gain on Video-MME (+4.4) reflects better reading
+and allocation alone, and the nearly twice larger gain on
+later questions (+8.3) adds the benefit of reuse. Reuse also
+shows in effort: on later questions Full BiFocal makes 17.6
+to 19.9% fewer calls and about 19 to 22% fewer frames
+than on first questions (Table 7, Appendix A), while the no-
+memory arm makes about the same number of calls on both.
+From first to later questions, accuracy rises by 12.0 points
+for Full BiFocal, 8.1 for the fixed prompt policy, and −0.5
+without memory on Video-MME, and by 7.5, 7.2, and 3.5
+on LVBench (Figure 3(e)), so training adds to reuse mainly
+on Video-MME. On LVBench the gains on first and later
+questions are similar (+2.9 and +3.2), but the first-question
+−5
+0
+5
+10
+Q1
+Q2+
+Short
+Middle
+Long
+Q1
+Q2+
+Δ [95% CI]
+LVBench, question position
++2.9 [−4.2, +10.5]
++3.2 [+0.5, +5.9]
+LVBench, video length (terciles)
++4.1 [−0.7, +8.5]
++3.3 [−1.3, +7.8]
++2.1 [−2.4, +6.5]
+Video-MME, question position
++4.4 [+2.0, +6.9]
++8.3 [+5.8, +10.9]
+Gain over fixed prompt policy (points)
+Figure 5. Where the gain appears. Full BiFocal minus the fixed
+prompt policy at B2; 3-seed mean, bars: 95% interval envelope.
+interval is wide, so reuse is one source of the gain and not
+the only one. By video length the gain falls from +4.1 to
++2.1 as calls rise, but every interval includes zero.
+Memory use.
+Table 9 (Appendix A) follows memory
+items from exposure to citation on LVBench later questions.
+Full BiFocal opens 72.3% of exposed items, checks 62.3%,
+and cites 49.9%, against 66.0%, 55.2%, and 40.4% for the
+fixed prompt policy, so it uses more of the memory it is
+shown, also on first questions (43.0% against 37.4% cited).
+O starts 42.6% of its cited items against 28.7%, so train-
+ing raises O’s own use of memory, not only the harness’s.
+Memory use gets cleaner: episodes citing stale or out-of-
+8
+
+
+scope memory fall from 59 to 22 and unsupported citations
+from 33 to 17 (Table 12, Appendix B). Full BiFocal answers
+920 LVBench questions correctly against 871, and the gain
+comes with fewer memory errors.
+Transfer and stability.
+The gain appears on all four test
+sets at every budget though trained only on MLVU dev. It is
+largest on MLVU test, the in-distribution set, and on Video-
+MME (+7.8 and +7.0 at B2) and smaller but positive on
+LVBench and LongVideoBench (+3.2 and +3.0). All 36
+seed-level gains are positive, std at most 0.6 (Tables 5, 6).
+5. Conclusion
+We presented BiFocal, a multi-agent system for long-video
+reasoning with local Reader memory, a shared global time-
+line, and separate policies for O and the Readers. Under
+matched budgets it is more accurate than the fixed prompt
+policy on four benchmarks in all twelve settings, with 14 to
+20% fewer calls, and removing memory, merging scopes, or
+sharing an adapter lowers mean accuracy.
+LLM Usage Statement
+We used large language models for two purposes:
+re-
+fining and polishing the wording of the manuscript, and
+assisting with coding, using Codex and Claude Code.
+All other content was checked by the authors, who
+take responsibility for the text, code, and reported re-
+sults.
+References
+[1] Vatsal Agarwal, Saksham Suri, Matthew Gwilliam, Pulkit
+Kumar, and Abhinav Shrivastava. Going down memory lane:
+Scaling tokens for video stream understanding with dynamic
+KV-cache memory. In Advances in Neural Information Pro-
+cessing Systems (NeurIPS), 2026. 1, 3, 6
+[2] Mert Cemri, Melissa Z. Pan, Shuyi Yang, Lakshya A.
+Agrawal, Bhavya Chopra, Rishabh Tiwari, Kurt Keutzer,
+Aditya Parameswaran, Dan Klein, Kannan Ramchandran,
+Matei Zaharia, Joseph E. Gonzalez, and Ion Stoica. Why do
+multi-agent LLM systems fail? In Advances in Neural Infor-
+mation Processing Systems (NeurIPS), Datasets and Bench-
+marks Track, 2025. 1
+[3] Boyu Chen, Zhengrong Yue, Siran Chen, Zikang Wang,
+Yang Liu, Peng Li, and Yali Wang. LVAgent: Long video
+understanding by multi-round dynamical collaboration of
+MLLM agents. In Proceedings of the IEEE/CVF Interna-
+tional Conference on Computer Vision (ICCV), 2025. 1, 2
+[4] Boyu Chen, Zikang Wang, Zhengrong Yue, Kainan Yan,
+Chenyun Yu, Yi Huang, Zijun Liu, Yafei Wen, Xiaoxin
+Chen, Yang Liu, Peng Li, and Yali Wang.
+VideoChat-
+M1: Collaborative policy planning for video understanding
+via multi-agent reinforcement learning. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), 2026. 1, 2
+[5] Yeeun Choi, Youngbeom Yoo, Joon-Young Lee, Hyolim
+Kang, and Seon Joo Kim. Keep it simple: Multi-key episodic
+memory retrieval for ultra-long video understanding. In Pro-
+ceedings of the European Conference on Computer Vision
+(ECCV), 2026. 1, 3
+[6] Yang Ding, Xin Lai, Yizhen Zhang, Wei Li, Ruihang Chu,
+and Yujiu Yang. VideoZoomer: Reinforcement-learned tem-
+poral focusing for long video reasoning.
+In International
+Conference on Learning Representations (ICLR), 2026. 1, 2,
+6
+[7] Yue Fan, Xiaojian Ma, Rujie Wu, Yuntao Du, Jiaqi Li, Zhi
+Gao, and Qing Li. VideoAgent: A memory-augmented mul-
+timodal agent for video understanding. In Proceedings of the
+European Conference on Computer Vision (ECCV), 2024. 1,
+3
+[8] Chaoyou Fu, Yuhan Dai, Yongdong Luo, Lei Li, Shuhuai
+Ren, Renrui Zhang, Zihan Wang, Chenyu Zhou, Yunhang
+Shen, Mengdan Zhang, Peixian Chen, Yanwei Li, Shao-
+hui Lin, Sirui Zhao, Ke Li, Tong Xu, Xiawu Zheng, En-
+hong Chen, Caifeng Shan, Ran He, and Xing Sun. Video-
+MME: The first-ever comprehensive evaluation benchmark
+of multi-modal LLMs in video analysis. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), 2025. 5
+[9] Gemini Team. Gemini 2.5: Pushing the frontier with ad-
+vanced reasoning, multimodality, long context, and next gen-
+eration agentic capabilities, 2025. 5, 6
+[10] Edward J. Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-
+Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and Weizhu Chen.
+LoRA: Low-rank adaptation of large language models. In In-
+ternational Conference on Learning Representations (ICLR),
+2022. 5
+[11] Geewook Kim and Minjoon Seo. State-space hierarchical
+compression with gated attention and learnable sampling for
+hour-long video understanding in large multimodal models.
+In Proceedings of the AAAI Conference on Artificial Intelli-
+gence (AAAI), 2026. 1, 2, 6
+[12] Conglin Li, Yang Li, Qi Zhang, Guanhua Chen, Yun Chen,
+and Weifeng Ge. VideoSleuth: A narrative-centric agentic
+system with video-audio native MLLM for long-form video
+understanding. In Advances in Neural Information Process-
+ing Systems (NeurIPS), 2026. 3
+[13] Jiazheng Li, Chi-Hao Wu, Yunze Liu, Kaize Ding, Jun-
+dong Li, and Chuxu Zhang. Bridging modalities, spanning
+time: Structured memory for ultra-long agentic video rea-
+soning. In Advances in Neural Information Processing Sys-
+tems (NeurIPS), 2026. 3
+[14] Keliang Li, Yansong Li, Hongze Shen, Mengdi Liu, Hong
+Chang, and Shiguang Shan. LensWalk: Agentic video un-
+derstanding by planning how you see in videos. In Proceed-
+ings of the IEEE/CVF Conference on Computer Vision and
+Pattern Recognition (CVPR), 2026. 1, 3
+[15] Xinhao Li, Yi Wang, Jiashuo Yu, Xiangyu Zeng, Yuhan
+Zhu, Haian Huang, Jianfei Gao, Kunchang Li, Yinan He,
+Chenting Wang, Yu Qiao, Yali Wang, and Limin Wang.
+VideoChat-Flash: Hierarchical compression for long-context
+video modeling. In International Conference on Learning
+Representations (ICLR), 2026. 6
+9
+
+
+[16] Anjie Liu, Ziqin Gong, Yan Song, Yuxiang Chen, Xiao-
+long Liu, Hengtong Lu, Kaike Zhang, Chen Wei, and Jun
+Wang.
+The perceptual bandwidth bottleneck in vision-
+language models: Active visual reasoning via sequential ex-
+perimental design. In International Conference on Machine
+Learning (ICML), 2026. 1
+[17] Ye Liu, Kevin Qinghong Lin, Chang Wen Chen, and
+Mike Zheng Shou. VideoMind: A chain-of-LoRA agent for
+temporal-grounded video reasoning. In International Con-
+ference on Learning Representations (ICLR), 2026. 1, 3, 6
+[18] Lin Long, Yichen He, Wentao Ye, Yiyuan Pan, Yuan Lin,
+Hang Li, Junbo Zhao, and Wei Li. Seeing, listening, remem-
+bering, and reasoning: A multimodal agent with long-term
+memory. In International Conference on Learning Repre-
+sentations (ICLR), 2026. 1, 3
+[19] Qiushi Lyu, Qianlan Yang, Ziqi Pang, Yu-Xiong Wang, and
+Liangyan Gui.
+PIVOT: A unified agentic framework for
+streaming long-video understanding. In Advances in Neural
+Information Processing Systems (NeurIPS), 2026. 1, 3
+[20] OpenAI. OpenAI GPT-5 system card, 2025. 5, 6
+[21] Chenhao Qiu, Yechao Zhang, Xin Luo, Shien Song, and
+Xusheng Liu. VideoSEAL: Mitigating evidence misalign-
+ment in agentic long video understanding by decoupling an-
+swer authority.
+In International Conference on Machine
+Learning (ICML), 2026. 1, 2, 6
+[22] Qwen Team. Qwen3-VL technical report, 2025. 5, 6
+[23] Weiming Ren, Wentao Ma, Huan Yang, Cong Wei, Ge
+Zhang, and Wenhu Chen. Vamba: Understanding hour-long
+videos with hybrid mamba-transformers. In Proceedings of
+the IEEE/CVF International Conference on Computer Vision
+(ICCV), 2025. 1, 2
+[24] John Schulman, Filip Wolski, Prafulla Dhariwal, Alec Rad-
+ford, and Oleg Klimov. Proximal policy optimization algo-
+rithms, 2017. 4
+[25] Zhihong Shao, Peiyi Wang, Qihao Zhu, Runxin Xu, Junxiao
+Song, Xiao Bi, Haowei Zhang, Mingchuan Zhang, Y. K. Li,
+Y. Wu, and Daya Guo. DeepSeekMath: Pushing the limits of
+mathematical reasoning in open language models, 2024. 4
+[26] Wenhui Tan, Xiaoyi Yu, Jiaze Li, Yijing Chen, Jianzhong Ju,
+Zhenbo Luo, Ruihua Song, and Jian Luan. MSJoE: Jointly
+evolving MLLM and sampler for efficient long-form video
+understanding. In Proceedings of the IEEE/CVF Conference
+on Computer Vision and Pattern Recognition (CVPR), 2026.
+6
+[27] Weihan Wang, Zehai He, Wenyi Hong, Yean Cheng, Xiao-
+han Zhang, Ji Qi, Ming Ding, Xiaotao Gu, Shiyu Huang,
+Bin Xu, Yuxiao Dong, and Jie Tang.
+LVBench: An ex-
+treme long video understanding benchmark. In Proceedings
+of the IEEE/CVF International Conference on Computer Vi-
+sion (ICCV), 2025. 5
+[28] Yuan Wang, Yake Wei, Tianrun Xu, Fengyun Rao, Jing
+Lyu, Xuetao Feng, and Yifan Sun. MEMEVO: A memory-
+evolved video agent for long video understanding. In Ad-
+vances in Neural Information Processing Systems (NeurIPS),
+2026. 1, 3
+[29] Ziyang Wang, Shoubin Yu, Elias Stengel-Eskin, Jaehong
+Yoon, Feng Cheng, Gedas Bertasius, and Mohit Bansal.
+VideoTree:
+Adaptive tree-based video representation for
+LLM reasoning on long videos.
+In Proceedings of the
+IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), 2025. 1
+[30] Zheng Wang, Haoran Chen, Haoxuan Qin, Zhipeng Wei,
+Tianwen Qian,
+and Cong Bai.
+Think,
+then verify:
+A hypothesis–verification multi-agent framework for long
+video understanding.
+In Proceedings of the IEEE/CVF
+Conference on Computer Vision and Pattern Recognition
+(CVPR), 2026. 1, 2
+[31] Haoning Wu, Dongxu Li, Bei Chen, and Junnan Li.
+LongVideoBench:
+A benchmark for long-context inter-
+leaved video-language understanding. In Advances in Neu-
+ral Information Processing Systems (NeurIPS), Datasets and
+Benchmarks Track, 2024. 5
+[32] Yiweng Xie, Bo He, Junke Wang, Xiangyu Zheng, Ziyi Ye,
+and Zuxuan Wu.
+FluxMem: Adaptive hierarchical mem-
+ory for streaming video understanding. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), 2026. 6
+[33] Sosuke Yamao, Natsuki Miyahara, Yuankai Qi, and Shun
+Takeuchi. Question-guided visual compression with memory
+feedback for long-term video understanding. In Proceedings
+of the IEEE/CVF Conference on Computer Vision and Pat-
+tern Recognition (CVPR), 2026. 6
+[34] Haiyang Yan, Hongyun Zhou, Peng Xu, Xiaoxue Feng, and
+Mengyi Liu. Symphony: A cognitively-inspired multi-agent
+system for long-video understanding.
+In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), 2026. 1, 2
+[35] Zhongyu Yang, Zuhao Yang, Shuo Zhan, Tan Yue, Wei Pang,
+and Yingfang Yuan. SVAgent: Storyline-guided long video
+understanding via cross-modal multi-agent collaboration. In
+Proceedings of the IEEE/CVF Conference on Computer Vi-
+sion and Pattern Recognition (CVPR), 2026. 6
+[36] Woongyeong Yeo, Kangsan Kim, Jaehong Yoon, and
+Sung Ju Hwang.
+WorldMM: Dynamic multimodal mem-
+ory agent for long video reasoning.
+In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), 2026. 1, 3, 6
+[37] Ce Zhang, Ziyang Wang, Yulu Pan, Oluwatumininu Ogun-
+tola, Pranav Wagh, Qiyu Wu, Hiromi Wakaki, Mohit Bansal,
+and Gedas Bertasius.
+Searching videos as trees:
+Self-
+correcting agents for grounded long video QA. In Advances
+in Neural Information Processing Systems (NeurIPS), 2026.
+1, 2, 6
+[38] Xiaoyi Zhang, Zhaoyang Jia, Zongyu Guo, Jiahao Li, Bin
+Li, Houqiang Li, and Yan Lu. Deep video discovery: Agen-
+tic search with tool use for long-form video understand-
+ing. In Advances in Neural Information Processing Systems
+(NeurIPS), 2025. 1, 2
+[39] Junjie Zhou, Yan Shu, Bo Zhao, Boya Wu, Zhengyang
+Liang, Shitao Xiao, Minghao Qin, Xi Yang, Yongping
+Xiong, Bo Zhang, Tiejun Huang, and Zheng Liu. MLVU:
+Benchmarking multi-task long video understanding. In Pro-
+ceedings of the IEEE/CVF Conference on Computer Vision
+and Pattern Recognition (CVPR), 2025. 5
+10
+
+
+[40] Yiyang Zhou, Yangfan He, Yaofeng Su, Siwei Han, Joel
+Jang, Gedas Bertasius, Mohit Bansal, and Huaxiu Yao.
+ReAgent-V: A reward-driven multi-agent framework for
+video understanding.
+In Advances in Neural Information
+Processing Systems (NeurIPS), 2025. 6
+[41] Jialong Zuo, Yongtai Deng, Lingdong Kong, Jingkang Yang,
+Rui Jin, Yiwei Zhang, Nong Sang, Liang Pan, Ziwei Liu, and
+Changxin Gao. VideoLucy: Deep memory backtracking for
+long video understanding. In Advances in Neural Informa-
+tion Processing Systems (NeurIPS), 2025. 1, 3, 6
+11
+
+
+A. Evaluation Protocol and Analysis Details
+A.1. Splits, denominators, and exclusions
+Training and validation use MLVU dev. We allocate dev
+at the video level by task type and duration into a train-
+ing pool and a validation block. MLVU dev and MLVU
+test are separate splits of the official release, so neither pool
+overlaps a test set. The training pool trains the adapters.
+The validation block is scored after every round and de-
+cides whether that round’s update is kept. LVBench, Video-
+MME, LongVideoBench, and MLVU test are test sets. The
+harness, prompts, budgets, and arms are fixed before each
+test run, and earlier diagnostic runs are excluded. Mem-
+ory resets at the start of each video and persists across its
+questions. Each test set is scored with the checkpoint fixed
+beforehand, and supplies the test-set accuracy columns in
+the budget, ablation, and further-analysis tables. Every arm
+is run with three seeds. For a trained arm, a seed is an inde-
+pendent training run with its own rollout seeds, followed by
+one greedy test evaluation of each trained adapter. For an
+untrained arm, the three seeds are three test runs. Reported
+values are means over seeds, and each interval spans the
+lowest lower bound and the highest upper bound of the three
+per-seed intervals (Table 6). Validation accuracies are re-
+ported separately. The validation block is never used as test
+data (Table 4). An attempted task episode has valid infras-
+tructure and ends either with a valid terminal or a protocol
+failure. Terminal failure rates use attempted task episodes
+as the denominator, so protocol failures remain visible. Ac-
+curacy also uses attempted episodes: wrong answers, ab-
+stentions, and protocol failures receive zero credit. A com-
+pleted clean episode reaches a valid terminal without har-
+ness recovery, infrastructure failure, or a cut run; clean sta-
+tus is an audit diagnostic and does not change the accuracy
+denominator. Excluded infrastructure and cut episodes are
+counted separately and never pooled into a reported arm.
+Infrastructure failures were re-run, so N is the full question
+count; the failed attempts are excluded from N. For cross-
+question analyses, Q1 denotes the first question in a video
+and Q2+ denotes later questions. Rates for Q1 and Q2+ use
+their own denominators.
+Table 4 lists the benchmark and split counts. MLVU
+dev and MLVU test are disjoint splits of the official release.
+MLVU test has 509 questions on 344 videos, about 1.5 per
+video, and its Q1/Q2+ split is not reported.
+A.2. Training volume
+MLVU dev has 2,593 questions on 1,334 videos, or 1.94
+questions per video. The split gives 935 training videos
+(1,817 questions) and a validation block of 399 videos (776
+questions). Training proceeds in three rounds. A round has
+300 video groups, each two questions of one video, or 600
+questions. The three rounds therefore use 900 video groups
+and 1,800 questions, on 900 of the 935 training videos and
+1,800 of the 1,817 training questions. Each round uses a
+disjoint slice of the training pool, so no training question
+repeats. The unit is a video group with its ordered pair of
+questions, because memory persists across them. For each
+video group the harness samples a rollout group of four in-
+dependent policy rollouts of the pair, and every trained arm
+sees the same video groups in the same order. The shuffled-
+reward control runs the same rollouts, learning rate, and
+compute, with rewards permuted within each rollout group.
+After each round, the validation block checks whether the
+candidate update is safe to keep. With discordance d be-
+tween two policies on n questions, the paired 95% half-
+width is about 1.96
+p
+d/n before clustering. At d = 0.2 and
+n = 776 the conservative pre-run bound is 3.1 points. The
+observed per-seed parent-checkpoint intervals have a half-
+width of about 1.6 points (Table 10 shows their envelope),
+consistent with d ≈0.05. Keeping an update therefore uses
+a predeclared non-regression rule. An accepted disposition
+in Table 10 records that outcome. Because the same block
+selects updates and draws the trend, the test sets carry all
+accuracy claims.
+Before round one, a short calibration run (one arm,
+about 100 training questions, four rollouts per group) mea-
+sures seconds per episode, the share of groups with identi-
+cal rewards, and the discordance d between the calibration
+adapter and the initial policy on the validation block. That
+adapter is discarded. The run sets the keep margin, which is
+then fixed before round one.
+A.3. Training setup and compute
+The supplementary code lists every setting; we give the ones
+needed to read the results.
+Budgets. Every arm has the same per-question caps. B1,
+B2, and B3 allow 10, 20, and 40 calls; 128, 256, and 512
+frames; 60, 180, and 420 seconds; and 16k, 32k, and 64k
+tokens. Gold answers and evidence annotations never enter
+a policy-visible state.
+Adapters and optimizer. Each role has a BF16 LoRA
+adapter on the query, key, value, and output projections
+with the vision encoder frozen (rank 16, alpha 32, dropout
+0.05; 15.3M trainable parameters per role). The shared, O-
+only, and Reader-only ablation adapters use rank 32. We
+use AdamW with learning rate 5×10−7 for O and 1×10−6
+for the Reader, weight decay 0.01, gradient clipping 1.0,
+no scheduler, and two epochs per phase. The PPO ratio
+clip is ϵ = 0.2, the KL weight is β = 0.001, and the
+entropy weight is η = 0.01. Rollouts are generated with
+vLLM replicas that load the current adapters (BF16, 512-
+token completion limit).
+Reward. Both roles are rewarded by task outcome mi-
+nus cost. A correct answer scores +1. A wrong answer,
+an abstention with accepted evidence, a protocol absten-
+12
+
+
+Table 4. Split and denominator inventory. MLVU dev is allocated by task type and duration into training and validation pools; dev
+and test are separate splits of the official release. MLVU test has 509 questions on 344 videos. Test sets are never used for training or
+checkpoint selection.
+Pool
+Source
+Use
+Share of dev
+Videos
+Questions
+Training
+MLVU dev
+Adapter training, three rounds of 600 questions
+70%
+935
+1,817
+Validation
+MLVU dev
+Scored each round; keeps or rolls back
+30%
+399
+776
+MLVU test
+MLVU test
+In-distribution test
+n/a
+344
+509
+LVBench
+LVBench
+Zero-shot transfer test
+n/a
+103
+1,549
+Video-MME
+Video-MME
+Zero-shot transfer test
+n/a
+900
+2,700
+LongVideoBench
+LongVideoBench
+Zero-shot transfer, validation
+n/a
+752
+1,337
+tion, and an incomplete episode score −1, and an absten-
+tion without accepted evidence scores −0.5. A capped call
+and frame cost of at most about 0.10 is subtracted: O’s
+cost for O’s calls and frames, and the Reader’s cost for the
+Reader’s calls and frames, with O frozen. A rollout’s reward
+is the mean over its two questions. Rewards are standard-
+ized within each rollout group of four, and O’s standardized
+advantage is clipped to [−2, 2]. Earlier low-reward turns re-
+main in the training data; only infrastructure-corrupted tran-
+sitions are excluded.
+Schedule. Each round has 300 video groups (600 ques-
+tions) and four rollouts per group.
+Phase A updates O
+with the Reader frozen, and Phase B updates the Reader
+with the new O frozen, using fresh rollouts. Four video
+groups form one optimizer step, so a phase has 75 steps per
+epoch and 150 over two epochs. A round has 300 steps
+and three rounds have 900, 450 per role. One step pro-
+cesses 4 × 4 × 2 = 32 rollout-questions. One training seed
+produces 14,400 role-rollouts (3 rounds × 2 phases × 300
+video groups × 4 rollouts × 2 questions).
+Compute. One seed needs about 169 accelerator-hours
+of teacher-forced training and 258 of rollout collection, or
+427 in total. The three seeds need about 1,281 accelerator-
+hours on RTX 3090 GPUs, about 337 hours on four cards at
+95% end-to-end utilization (about 14 days). Excluding the
+vision encoder, one seed costs about 3.28×1019 training-
+plus-replay FLOPs and 1.46×1019 collection-inference
+FLOPs, so the three seeds cost about 1.42×1020 FLOPs for
+training and rollout collection. Training seeds use distinct
+rollout seeds.
+A.4. Matched-budget analysis
+Within each budget level, Full BiFocal, Fixed prompt pol-
+icy, No memory, and Single agent use the same items,
+prompt revision, question order, decoding settings, call cap,
+frame cap, time cap, and new-token cap. The caps increase
+across budget levels. We report actual calls, frames, tokens,
+and wall-clock time rather than capped values. Paired dif-
+ferences use 95 percent confidence intervals, and a differ-
+ence counts as clear when the whole interval is on one side
+of zero. The budget levels are fixed on MLVU dev before
+any test run, and the same levels apply to all four bench-
+marks.
+Table 5 reports every arm, budget, and benchmark: 1,549
+questions from 103 videos on LVBench, 2,700 from 900 on
+Video-MME, 509 on MLVU test, and 1,337 from 752 on
+LongVideoBench. Intervals are clustered by video (103,
+900, 344, and 752 videos). Full BiFocal has higher accu-
+racy and fewer calls and frames than the fixed prompt pol-
+icy in every cell. Its combined interval excludes zero in
+nine of the twelve cells. The three cells with an interval
+that includes zero are LVBench at B3, LongVideoBench
+at B2, and LongVideoBench at B3. Table 6 lists the per-
+seed contrasts. The gain is positive in all 36 seed-by-cell
+contrasts, and its lower bound is above zero in 29 of them
+(all but LVBench at B3, LongVideoBench at B3, and one
+seed of LongVideoBench at B2). On every benchmark the
+three seeds agree within 1.5 points at every budget, so the
+reported gains are stable under retraining.
+A.5. Paired differences and per-seed contrasts
+Tables 2 and 8 report benchmark accuracy, paired differ-
+ences, and other measures for the ablation arms. Table 5
+gives paired differences for the four budget arms on all four
+benchmarks, with the fixed prompt policy as the reference,
+and Table 6 gives the per-seed contrasts. Full BiFocal ver-
+sus the fixed prompt policy and versus the shared adapter
+are the primary learning contrasts.
+A.6. Memory-use funnel
+An item is exposed when it appears in a role’s visible mem-
+ory list. It is mentioned when the role names it, opened
+when selected for use, and checked when compared with
+its stored frames. The checker then records accepted or
+rejected. A submitted answer cites an item only when it
+names the checked source revision and quote. Every stage
+rate uses exposed items for that arm and question position as
+its denominator. Q1 and Q2+ are reported separately. Each
+opened, checked, and cited step records whether O or the
+harness started it. Harness review is real system memory
+use, but it is not evidence that a learned policy chose mem-
+ory. Exposure alone is not evidence of memory use. Table 9
+gives item-level rates over exposed items.
+The funnel shows that training changes what the team
+13
+
+
+Table 5. Matched-budget results. Within each budget, all arms share items, prompts, order, decoding, and caps. Values are means over
+three seeds; ± is the standard deviation across seeds. Full BiFocal uses the last accepted checkpoint; the other arms use the fixed prompt
+policy (reference). ∆is the paired difference from the reference with a 95% CI, clustered by video. Calls, frames, tokens, and wall time
+are per-question means; abstain and protocol failure are percentages of attempted episodes. Bold: best of accuracy, calls, frames, tokens,
+and wall time within each budget.
+Budget
+Arm
+Acc.
+∆[95% CI]
+Calls/Q
+Frames/Q
+Tokens/Q
+Wall/Q
+Abstain
+Protocol
+fail
+Pairs / clusters
+LVBench
+B1
+Full BiFocal
+55.3±0.5
++4.3 [+1.6, +7.2]
+4.28
+115.7
+9,476
+6.15
+1.44
+0.79
+1,549 / 103
+B1
+Fixed prompt policy
+51.0±0.1
+ref.
+5.28
+125.1
+11,951
+8.11
+1.70
+1.10
+1,549 / 103
+B1
+No memory
+47.6±0.2
+-3.4 [-6.4, -0.5]
+5.75
+127.4
+13,927
+9.01
+2.17
+1.89
+1,549 / 103
+B1
+Single agent
+48.7±0.2
+-2.3 [-5.2, +0.6]
+4.96
+121.3
+10,430
+6.70
+1.89
+1.36
+1,549 / 103
+B2
+Full BiFocal
+59.4±0.6
++3.2 [+0.3, +5.7]
+6.46
+180.2
+14,506
+9.12
+0.69
+0.39
+1,549 / 103
+B2
+Fixed prompt policy
+56.2±0.2
+ref.
+8.07
+237.1
+17,819
+11.15
+0.73
+0.32
+1,549 / 103
+B2
+No memory
+51.8±0.2
+-4.5 [-7.3, -1.5]
+11.24
+254.8
+26,813
+16.46
+1.21
+0.92
+1,549 / 103
+B2
+Single agent
+50.8±0.1
+-5.4 [-8.3, -2.7]
+7.88
+223.7
+17,005
+10.64
+0.92
+0.54
+1,549 / 103
+B3
+Full BiFocal
+59.8±0.5
++1.2 [-1.5, +3.7]
+9.60
+284.6
+21,021
+12.72
+0.54
+0.26
+1,549 / 103
+B3
+Fixed prompt policy
+58.6±0.1
+ref.
+11.57
+351.4
+26,333
+16.05
+0.58
+0.34
+1,549 / 103
+B3
+No memory
+53.9±0.1
+-4.7 [-7.5, -2.0]
+15.68
+414.7
+38,369
+22.23
+0.90
+0.54
+1,549 / 103
+B3
+Single agent
+53.2±0.1
+-5.4 [-8.0, -2.8]
+13.24
+383.0
+27,764
+16.55
+0.69
+0.39
+1,549 / 103
+Video-MME
+B1
+Full BiFocal
+69.3±0.5
++8.2 [+6.0, +10.2]
+3.92
+104.3
+8,422
+5.46
+1.28
+0.84
+2,700 / 900
+B1
+Fixed prompt policy
+61.1±0.1
+ref.
+4.73
+110.3
+10,359
+7.02
+1.56
+1.03
+2,700 / 900
+B1
+No memory
+55.9±0.1
+-5.2 [-7.4, -3.0]
+5.14
+112.4
+12,071
+7.79
+2.08
+1.80
+2,700 / 900
+B1
+Single agent
+57.0±0.1
+-4.1 [-6.5, -2.0]
+4.43
+107.0
+9,039
+5.79
+1.84
+1.16
+2,700 / 900
+B2
+Full BiFocal
+73.2±0.5
++7.0 [+4.9, +9.0]
+6.16
+167.5
+13,415
+8.41
+0.68
+0.29
+2,700 / 900
+B2
+Fixed prompt policy
+66.2±0.1
+ref.
+7.51
+213.4
+16,075
+10.04
+0.81
+0.39
+2,700 / 900
+B2
+No memory
+60.1±0.1
+-6.1 [-8.4, -3.8]
+10.45
+230.2
+24,209
+14.81
+1.14
+0.94
+2,700 / 900
+B2
+Single agent
+59.1±0.1
+-7.1 [-9.4, -5.0]
+7.33
+201.3
+15,340
+9.58
+0.88
+0.52
+2,700 / 900
+B3
+Full BiFocal
+73.7±0.5
++5.0 [+2.8, +7.0]
+9.18
+261.9
+19,501
+11.77
+0.53
+0.22
+2,700 / 900
+B3
+Fixed prompt policy
+68.7±0.1
+ref.
+10.87
+319.5
+23,993
+14.59
+0.62
+0.33
+2,700 / 900
+B3
+No memory
+62.4±0.1
+-6.3 [-8.5, -4.1]
+14.73
+376.9
+34,959
+20.21
+0.86
+0.58
+2,700 / 900
+B3
+Single agent
+61.3±0.1
+-7.4 [-9.6, -5.3]
+12.43
+348.1
+25,296
+15.05
+0.70
+0.42
+2,700 / 900
+MLVU
+B1
+Full BiFocal
+73.5±0.5
++9.1 [+4.1, +14.0]
+3.97
+102.9
+9,063
+5.59
+1.44
+1.11
+509 / 344
+B1
+Fixed prompt policy
+64.4±0.2
+ref.
+4.68
+107.8
+10,898
+7.01
+1.57
+1.38
+509 / 344
+B1
+No memory
+58.2±0.2
+-6.2 [-11.3, -0.8]
+5.09
+109.8
+12,700
+7.80
+2.29
+2.23
+509 / 344
+B1
+Single agent
+59.0±0.3
+-5.4 [-11.0, -0.3]
+4.39
+105.0
+9,510
+5.79
+2.29
+1.38
+509 / 344
+B2
+Full BiFocal
+77.2±0.5
++7.8 [+3.2, +12.7]
+5.86
+155.5
+13,580
+8.09
+0.85
+0.52
+509 / 344
+B2
+Fixed prompt policy
+69.4±0.2
+ref.
+6.94
+194.4
+15,784
+9.37
+0.92
+0.39
+509 / 344
+B2
+No memory
+62.4±0.1
+-6.9 [-11.7, -2.0]
+9.67
+209.9
+23,756
+13.83
+1.51
+0.85
+509 / 344
+B2
+Single agent
+61.4±0.1
+-7.9 [-12.8, -3.1]
+6.78
+183.4
+15,063
+8.94
+0.92
+0.33
+509 / 344
+B3
+Full BiFocal
+77.6±0.5
++5.7 [+0.9, +10.3]
+8.52
+237.9
+19,202
+11.02
+0.52
+0.26
+509 / 344
+B3
+Fixed prompt policy
+71.9±0.2
+ref.
+9.90
+286.7
+23,209
+13.41
+0.65
+0.46
+509 / 344
+B3
+No memory
+64.7±0.3
+-7.2 [-12.2, -2.3]
+13.41
+338.4
+33,817
+18.58
+0.85
+0.79
+509 / 344
+B3
+Single agent
+63.5±0.2
+-8.4 [-13.5, -3.5]
+11.33
+312.5
+24,470
+13.83
+0.72
+0.26
+509 / 344
+LongVideoBench
+B1
+Full BiFocal
+60.6±0.5
++4.1 [+0.9, +7.4]
+3.39
+83.9
+7,395
+4.64
+1.47
+0.82
+1,337 / 752
+B1
+Fixed prompt policy
+56.5±0.1
+ref.
+4.04
+89.2
+8,795
+5.89
+1.73
+1.14
+1,337 / 752
+B1
+No memory
+53.0±0.1
+-3.5 [-6.8, +0.1]
+4.39
+90.8
+9,576
+6.54
+2.20
+1.96
+1,337 / 752
+B1
+Single agent
+54.2±0.1
+-2.3 [-5.5, +1.2]
+3.79
+86.5
+8,251
+4.87
+1.99
+1.38
+1,337 / 752
+B2
+Full BiFocal
+64.9±0.5
++3.0 [-0.4, +6.1]
+5.49
+137.9
+11,973
+7.38
+0.73
+0.26
+1,337 / 752
+B2
+Fixed prompt policy
+61.9±0.1
+ref.
+6.62
+177.9
+14,423
+8.70
+0.70
+0.41
+1,337 / 752
+B2
+No memory
+57.4±0.1
+-4.5 [-7.9, -1.3]
+9.22
+192.1
+20,089
+12.84
+1.32
+0.85
+1,337 / 752
+B2
+Single agent
+56.4±0.1
+-5.5 [-8.9, -2.3]
+6.46
+167.9
+14,084
+8.30
+0.88
+0.59
+1,337 / 752
+B3
+Full BiFocal
+65.3±0.5
++1.2 [-2.0, +4.5]
+8.23
+219.2
+17,931
+10.36
+0.47
+0.15
+1,337 / 752
+B3
+Fixed prompt policy
+64.1±0.1
+ref.
+9.68
+269.0
+21,093
+12.77
+0.62
+0.35
+1,337 / 752
+B3
+No memory
+59.7±0.1
+-4.4 [-7.6, -0.9]
+13.12
+317.4
+28,584
+17.69
+0.94
+0.62
+1,337 / 752
+B3
+Single agent
+58.6±0.1
+-5.5 [-8.8, -2.2]
+11.08
+293.2
+24,136
+13.17
+0.62
+0.38
+1,337 / 752
+does with memory, not only how much it writes.
+On
+LVBench Q2+, where earlier-question memory is available,
+Full BiFocal opens 72.3% of exposed items against 66.0%
+for the fixed prompt policy, checks 62.3% against 55.2%,
+and cites 49.9% against 40.4%. The extra items it checks
+are accepted: the accepted share rises from 47.2% to 54.5%
+while the rejected share stays near 8%. Full BiFocal reaches
+these rates from a smaller exposed set (2,805 items against
+4,916), consistent with the drop in duplicate writes in Sec-
+tion 4.4, so more of what is shown to the team is worth
+using.
+The roles also change who acts. O starts 42.6% of Full
+BiFocal’s cited Q2+ items (596 of 1,400), against 28.7%
+for the fixed prompt policy (570 of 1,986), and 42.6% of its
+14
+
+
+Table 6. Per-seed gain of Full BiFocal over the fixed prompt policy, in points with 95% CI, for three independent seeds. Combined is the
+mean with the lowest lower and highest upper bound, as in Table 5. Bold: lower bound above zero.
+Benchmark
+Budget
+Seed 0
+Seed 1
+Seed 2
+Combined
+LVBench
+B1
++3.6 [+1.6, +6.0]
++4.6 [+2.2, +7.0]
++4.7 [+2.3, +7.2]
++4.3 [+1.6, +7.2]
+B2
++2.6 [+0.3, +5.0]
++3.1 [+0.7, +5.5]
++3.8 [+1.4, +5.7]
++3.2 [+0.3, +5.7]
+B3
++0.7 [-1.5, +3.1]
++1.6 [-0.8, +3.7]
++1.3 [-1.1, +3.7]
++1.2 [-1.5, +3.7]
+Video-MME
+B1
++7.8 [+6.0, +9.5]
++8.7 [+7.0, +10.2]
++8.1 [+6.4, +9.8]
++8.2 [+6.0, +10.2]
+B2
++6.4 [+4.9, +8.1]
++7.1 [+5.4, +8.8]
++7.5 [+5.8, +9.0]
++7.0 [+4.9, +9.0]
+B3
++4.9 [+3.2, +6.6]
++4.6 [+2.8, +6.3]
++5.5 [+3.8, +7.0]
++5.0 [+2.8, +7.0]
+MLVU
+B1
++9.1 [+4.9, +13.3]
++8.7 [+4.1, +12.9]
++9.5 [+5.3, +14.0]
++9.1 [+4.1, +14.0]
+B2
++7.6 [+3.4, +11.8]
++7.3 [+3.2, +11.5]
++8.6 [+4.4, +12.7]
++7.8 [+3.2, +12.7]
+B3
++5.9 [+1.7, +10.1]
++4.9 [+0.9, +9.1]
++6.3 [+2.1, +10.3]
++5.7 [+0.9, +10.3]
+LongVideoBench
+B1
++4.3 [+1.4, +7.2]
++3.4 [+0.9, +6.3]
++4.6 [+1.7, +7.4]
++4.1 [+0.9, +7.4]
+B2
++2.6 [-0.4, +5.5]
++3.5 [+0.6, +6.1]
++2.9 [+0.1, +5.8]
++3.0 [-0.4, +6.1]
+B3
++1.4 [-1.5, +4.3]
++0.5 [-2.0, +3.4]
++1.7 [-1.2, +4.5]
++1.2 [-2.0, +4.5]
+Table 7. Gain by question position and video length. Full Bi-
+Focal minus the fixed prompt policy at B2, in points, with 95% CI
+clustered by video. Calls and frames are per-question means for
+Full BiFocal.
+Stratum
+Pairs
+∆[95% CI]
+Calls/Q
+Frames/Q
+LVBench, question position
+Q1
+103
++2.9 [-4.2, +10.5]
+7.73
+225.9
+Q2+
+1,446
++3.2 [+0.5, +5.9]
+6.37
+177.0
+LVBench, video length (terciles)
+Shortest
+517
++4.1 [-0.7, +8.5]
+5.26
+146.1
+Middle
+516
++3.3 [-1.3, +7.8]
+6.42
+177.3
+Longest
+516
++2.1 [-2.4, +6.5]
+7.69
+217.2
+Video-MME, question position
+Q1
+900
++4.4 [+2.0, +6.9]
+7.10
+191.6
+Q2+
+1,800
++8.3 [+5.8, +10.9]
+5.69
+155.5
+opened items against 29.6%. Training raises O’s own use of
+memory, in addition to the harness’s. The two single-role
+arms each reach about 43% cited on Q2+, and the two-role
+system reaches 49.9%, so the gains from training O and the
+Reader combine. Q1 shows the same ordering, with Full Bi-
+Focal citing 43.0% of exposed items against 37.4%, so the
+effect does not depend on memory from earlier questions
+alone.
+A.7. Self-evolution protocol
+After round r, each arm’s candidate is scored on the val-
+idation block, which is video-disjoint from training, with
+fixed seeds, matched training compute, and a paired inter-
+val against the parent checkpoint. The update is marked
+accepted, rejected, or rolled back. A rollback returns to the
+parent checkpoint, and round r + 1 trains from it on its own
+slice. Every trained arm, including the shuffled-reward con-
+trol, is scored on the same block under the same keep rule,
+and the checkpoint is fixed before the block is scored. The
+checkpoint reported on the test sets is the last accepted one.
+The shuffled-reward control shows how far an update with
+no reward signal moves the policy and how often the keep
+rule accepts it.
+Full BiFocal’s validation accuracy rises from 69.6 to
+73.8, 76.2, and 77.9, a total gain of 8.3 points. The round-1
+and round-2 intervals against the parent exclude zero, so the
+keep rule confirms the first two updates, and round 3 adds a
+further 1.7 points. The single-adapter and single-role arms
+improve more slowly. After three rounds the shared adapter
+gains 3.1 points, Reader-only 2.8, and O-only 1.3, so sep-
+arate O and Reader adapters, updated in turn, produce the
+larger gain. The validation ordering (Full, shared, Reader-
+only, O-only) is the same as the test ordering in Table 2 on
+all four benchmarks. The shuffled-reward control stays be-
+tween 69.6 and 69.9, and the keep rule rejects it in rounds 2
+and 3, so updates without a reward signal are not retained.
+Table 3 shows the memory behavior behind the accuracy:
+cited items per question rise from 0.34 to 1.51 while dupli-
+cate writes fall from 1.26 to 0.25. Accuracy claims rest on
+the test sets, which use the last accepted checkpoint.
+B. Failure Taxonomy and Qualitative Evidence
+B.1. Terminal outcomes
+Terminal outcomes are mutually exclusive over attempted
+task episodes. Correct means the submitted option matches
+the reference answer. Wrong answer means a valid answer
+with the wrong option. Abstention is a valid no-credit ter-
+minal. Protocol failure includes a refusal cap, protocol ab-
+stention, or no valid terminal. Protocol failures stay in the
+terminal denominator; infrastructure failures are excluded
+and counted separately.
+B.2. Overlapping process diagnostics
+Memory and process failures may overlap. Each wrong-
+answer episode receives one primary failure stage in this
+order: policy or protocol, timeline construction, anchor se-
+lection, retrieval or use, review or grounding, citation, an-
+swer reasoning, other. Abstentions and protocol failures are
+terminal outcomes and are not stage-attributed. Infrastruc-
+ture is excluded before assignment. A rule-based pass over
+the run logs assigns the stage using this order; evidence win-
+dows are used only at evaluation. Recovered invalid actions
+15
+
+
+Table 8. Memory ablations by question position and video length at B2. Same arms and conventions as Table 2. One LVBench Q1
+question moves accuracy by 0.97 points, so Q1 values take only a few distinct levels.
+LVBench Q1 (103 questions)
+LVBench Q2+ (1,446)
+Video-MME Long
+Variant
+Acc.
+∆[95% CI]
+Acc.
+∆[95% CI]
+Acc.
+∆[95% CI]
+No memory
+48.5±2.0
+-1.0 [-8.5, +7.2]
+52.0±0.2
+-4.7 [-7.5, -1.7]
+56.1±0.4
+-7.5 [-11.7, -3.8]
+Unrelated memory
+49.5±2.6
++0.0 [-7.5, +7.5]
+54.3±0.2
+-2.4 [-5.4, +0.6]
+59.4±0.5
+-4.2 [-8.4, -0.1]
+Flat memory
+48.5±1.7
+-1.0 [-8.5, +6.4]
+54.9±0.4
+-1.8 [-5.0, +1.4]
+60.2±0.5
+-3.4 [-6.9, -0.2]
+No grounding check
+48.5±2.6
+-1.0 [-8.8, +6.4]
+55.6±0.6
+-1.1 [-4.7, +2.2]
+61.3±0.4
+-2.3 [-6.1, +1.3]
+No revisions
+49.5±2.0
++0.0 [-7.9, +8.2]
+55.9±0.3
+-0.8 [-3.9, +2.5]
+62.0±0.5
+-1.6 [-4.7, +1.5]
+Fixed prompt policy
+49.5±2.6
+ref.
+56.7±0.3
+ref.
+63.6±0.5
+ref.
+Table 9. LVBench memory-use funnel at B2. Each stage is n (%) of exposed items (N), with the number started by O in brackets; the
+rest were harness steps, which are not evidence that a learned policy chose memory. Q1 items come from the current question, Q2+ items
+from earlier ones. Accepted and rejected partition checked items; cited items are a subset of checked. Bold: highest rate per position,
+excluding rejected.
+Arm
+Pos.
+Exp. N
+Mentioned
+Opened
+Checked
+Accepted
+Rejected
+Cited
+Fixed prompt policy
+Q1
+350
+291 (83.1) [78]
+230 (65.7) [64]
+194 (55.4) [52]
+165 (47.1) [44]
+29 (8.3) [8]
+131 (37.4) [35]
+Fixed prompt policy
+Q2+
+4,916
+4,188 (85.2)
+[1,214]
+3,245 (66.0) [961] 2,714 (55.2) [793] 2,321 (47.2) [681]
+393 (8.0) [112]
+1,986 (40.4) [570]
+O-only
+Q1
+254
+215 (84.6) [89]
+170 (66.9) [71]
+143 (56.3) [58]
+124 (48.8) [50]
+19 (7.5) [8]
+106 (41.7) [43]
+O-only
+Q2+
+3,572
+3,065 (85.8)
+[1,271]
+2,468 (69.1) [992] 2,072 (58.0) [821] 1,811 (50.7) [707]
+261 (7.3) [114]
+1,547 (43.3) [604]
+Reader-only
+Q1
+302
+258 (85.4) [107]
+203 (67.2) [84]
+170 (56.3) [70]
+148 (49.0) [59]
+22 (7.3) [11]
+123 (40.7) [49]
+Reader-only
+Q2+
+4,237
+3,652 (86.2)
+[1,512]
+2,924 (69.0)
+[1,191]
+2,441 (57.6) [981] 2,123 (50.1) [843]
+318 (7.5) [138]
+1,830 (43.2) [722]
+Full BiFocal
+Q1
+200
+171 (85.5) [59]
+134 (67.0) [48]
+114 (57.0) [41]
+98 (49.0) [36]
+16 (8.0) [5]
+86 (43.0) [31]
+Full BiFocal
+Q2+
+2,805
+2,463 (87.8)
+[1,032]
+2,028 (72.3) [864] 1,748 (62.3) [742] 1,529 (54.5) [648]
+219 (7.8) [94]
+1,400 (49.9) [596]
+Table 10. Validation rounds on MLVU dev. All rows use the
+same 776-question block, which also selects the kept updates; test
+results are in Section 4.3. Mean±std over three seeds; ∆is the
+paired difference from the parent checkpoint, with the per-seed
+interval envelope. Cited/Q is cited memory items per question.
+Arms follow Table 2. Bold: best in each round.
+Round Arm
+Acc.
+∆[95% CI]
+Cited/Q Disposition
+0
+Fixed prompt policy 69.6±0.2
+ref.
+0.34±0.02 Initial
+1
+Shared adapter
+70.8±0.2 +1.1 [-0.8, +2.9] 0.57±0.03 Accepted
+2
+Shared adapter
+72.1±0.1 +1.3 [-0.4, +3.4] 0.78±0.03 Accepted
+3
+Shared adapter
+72.7±0.1 +0.7 [-1.3, +2.4] 0.91±0.04 Accepted
+1
+O-only
+69.9±0.2 +0.3 [-1.4, +1.8] 0.48±0.01 Accepted
+2
+O-only
+70.6±0.2 +0.7 [-1.4, +2.5] 0.62±0.04 Accepted
+3
+O-only
+70.9±0.3 +0.3 [-1.6, +2.2] 0.66±0.03 Accepted
+1
+Reader-only
+70.4±0.2 +0.8 [-1.3, +2.7] 0.43±0.01 Accepted
+2
+Reader-only
+71.4±0.3 +1.0 [-0.7, +2.9] 0.56±0.01 Accepted
+3
+Reader-only
+72.4±0.2 +1.0 [-0.6, +2.6] 0.73±0.03 Accepted
+1
+Full BiFocal
+73.8±0.2 +4.1 [+2.0, +6.3] 0.70±0.02 Accepted
+2
+Full BiFocal
+76.2±0.3 +2.4 [+0.4, +4.2] 1.11±0.03 Accepted
+3
+Full BiFocal
+77.9±0.3 +1.7 [-0.3, +3.7] 1.51±0.06 Accepted
+1
+Shuffled-reward
+69.9±0.3 +0.3 [-1.6, +2.1] 0.36±0.02 Accepted
+2
+Shuffled-reward
+69.6±0.1
+-0.3 [-2.0, +1.6]
+0.37±0.02 Rejected
+3
+Shuffled-reward
+69.8±0.3
+-0.1 [-2.0, +1.8]
+0.36±0.02 Rejected
+are reported separately and do not replace the eventual ter-
+minal outcome. Unsupported citation means the submitted
+or cited quote or revision failed the checker. Stale or out-of-
+scope memory means the cited revision was superseded or
+did not belong to the current question scope. Global entry
+cited in a wrong later answer is a descriptive count, not a
+causal harm label. Harm requires a no-global-memory fork
+under the same policy, seed, and budget.
+Table 11 reports terminal outcomes and overlapping di-
+agnostics for Full BiFocal at B2.
+Valid terminals domi-
+nate: abstentions and protocol failures together are 1.0% of
+the 4,249 attempted episodes, so the system almost always
+commits to an answer within budget. Accuracy is higher on
+later questions than on first questions on both benchmarks
+(59.9% against 52.4% on LVBench, 77.2% against 65.2%
+on Video-MME), in line with memory being used on Q2+.
+Memory-related diagnostics are rare: unsupported citations
+occur in 1.1% of episodes and stale or out-of-scope memory
+in 1.1%. A global entry is cited in a wrong later answer in
+2.9% of LVBench Q2+ episodes and 2.6% of Video-MME
+Q2+ episodes. Because that row is a count, the fork required
+to read it as harm is left for future work.
+Table 12 compares the four LVBench arms at B2 and
+shows where the extra correct answers come from. Full Bi-
+Focal answers 920 of 1,549 questions correctly, 49 more
+than the fixed prompt policy, and every memory-pipeline
+diagnostic falls: stale or out-of-scope memory by 63% (59
+to 22 episodes), unsupported citations by 48% (33 to 17),
+recovered invalid actions by 47% (53 to 28), and global en-
+tries cited in wrong answers by 41% (71 to 42). Among
+wrong answers, failures attributed to the retrieval, anchor,
+timeline, and grounding stages shrink in each step from the
+fixed prompt policy to O-only, Reader-only, and Full BiFo-
+16
+
+
+Table 11. Full BiFocal terminal outcomes and failure diagnostics at B2. Cells are n (%) of attempted task episodes; accounting
+rows are counts. Values are means over three seeds. Terminal outcomes are exclusive, and each wrong answer gets one primary failure
+stage (Appendix B). Diagnostic rows overlap. “Global entry cited” applies to Q2+ only. MLVU is omitted (1.5 questions per video).
+Infrastructure failures were re-run and are counted outside N; by-arm results are in Table 12.
+LVBench
+Video-MME
+All
+Failure mode
+Q1
+Q2+
+Q1
+Q2+
+Q1 and Q2+
+Terminal outcomes (mutually exclusive)
+Correct (reference row)
+54 (52.4)
+866 (59.9)
+587 (65.2)
+1,389 (77.2)
+2,896 (68.2)
+Wrong answer
+48 (46.6)
+564 (39.0)
+303 (33.7)
+395 (21.9)
+1,310 (30.8)
+Abstention
+1 (1.0)
+10 (0.7)
+7 (0.8)
+11 (0.6)
+29 (0.7)
+Protocol failure
+0 (0.0)
+6 (0.4)
+3 (0.3)
+5 (0.3)
+14 (0.3)
+Primary failure stage (exclusive within wrong answers)
+Policy / protocol
+9 (8.7)
+87 (6.0)
+58 (6.4)
+59 (3.3)
+213 (5.0)
+Timeline construction
+6 (5.8)
+66 (4.6)
+39 (4.3)
+43 (2.4)
+154 (3.6)
+Anchor selection
+8 (7.8)
+96 (6.6)
+51 (5.7)
+67 (3.7)
+222 (5.2)
+Retrieval / use
+4 (3.9)
+104 (7.2)
+24 (2.7)
+74 (4.1)
+206 (4.8)
+Review / grounding
+4 (3.9)
+54 (3.7)
+27 (3.0)
+39 (2.2)
+124 (2.9)
+Citation
+2 (1.9)
+24 (1.7)
+15 (1.7)
+16 (0.9)
+57 (1.3)
+Answer reasoning
+12 (11.7)
+110 (7.6)
+76 (8.4)
+78 (4.3)
+276 (6.5)
+Other or unclassified
+3 (2.9)
+23 (1.6)
+13 (1.4)
+19 (1.1)
+58 (1.4)
+Overlapping diagnostics (episodes containing the event)
+Invalid action, recovered
+2 (1.9)
+26 (1.8)
+16 (1.8)
+32 (1.8)
+76 (1.8)
+Unsupported citation
+1 (1.0)
+16 (1.1)
+10 (1.1)
+20 (1.1)
+47 (1.1)
+Stale or out-of-scope memory
+0 (0.0)
+22 (1.5)
+0 (0.0)
+25 (1.4)
+47 (1.1)
+Global entry cited in wrong later answer
+n/a
+42 (2.9)
+n/a
+46 (2.6)
+n/a
+Accounting rows (counts)
+Attempted task episodes (N)
+103
+1,446
+900
+1,800
+4,249
+Valid-terminal episodes (N)
+103
+1,440
+897
+1,795
+4,235
+Infrastructure failures (outside N)
+1
+4
+2
+4
+11
+Table 12. LVBench failure-stage attribution by arm at B2. Cells are n (%). Values are means over three seeds; counts are rounded
+mean counts, so n/1,549 can differ from the percentage in the last digit. Terminal and diagnostic percentages use attempted episodes;
+primary-stage percentages use wrong-answer episodes. Terminal outcomes are exclusive, diagnostic rows overlap, and stage precedence
+is in Appendix B. Infrastructure failures were re-run and are counted outside N. The table is descriptive and shows no causal effect of
+training. Bold: best per row.
+Failure mode
+Fixed prompt policy
+O-only
+Reader-only
+Full BiFocal
+Terminal outcomes (mutually exclusive)
+Correct
+871 (56.2)
+881 (56.9)
+889 (57.4)
+920 (59.4)
+Wrong answer
+662 (42.7)
+645 (41.6)
+640 (41.3)
+612 (39.5)
+Abstention
+11 (0.7)
+15 (1.0)
+14 (0.9)
+11 (0.7)
+Protocol failure
+5 (0.3)
+8 (0.5)
+6 (0.4)
+6 (0.4)
+Primary failure stage (exclusive within wrong answers)
+Policy / protocol
+120 (18.1)
+110 (17.1)
+104 (16.3)
+96 (15.7)
+Timeline construction
+96 (14.5)
+88 (13.6)
+80 (12.5)
+72 (11.8)
+Anchor selection
+132 (19.9)
+122 (18.9)
+118 (18.4)
+104 (17.0)
+Retrieval / use
+148 (22.4)
+136 (21.1)
+130 (20.3)
+108 (17.6)
+Review / grounding
+74 (11.2)
+68 (10.5)
+62 (9.7)
+58 (9.5)
+Citation
+34 (5.1)
+30 (4.7)
+28 (4.4)
+26 (4.2)
+Answer reasoning
+43 (6.5)
+72 (11.2)
+96 (15.0)
+122 (19.9)
+Other or unclassified
+15 (2.3)
+19 (2.9)
+22 (3.4)
+26 (4.2)
+Overlapping diagnostics (episodes containing the event)
+Invalid action, recovered
+53 (3.4)
+45 (2.9)
+40 (2.6)
+28 (1.8)
+Unsupported citation
+33 (2.1)
+28 (1.8)
+25 (1.6)
+17 (1.1)
+Stale or out-of-scope memory
+59 (3.8)
+37 (2.4)
+34 (2.2)
+22 (1.4)
+Global entry cited in wrong later answer
+71 (4.6)
+60 (3.9)
+54 (3.5)
+42 (2.7)
+Accounting rows (counts)
+Attempted task episodes (N)
+1,549
+1,549
+1,549
+1,549
+Valid-terminal episodes (N)
+1,544
+1,541
+1,543
+1,543
+Infrastructure failures (outside N)
+3
+4
+2
+5
+cal, and the six earlier stages together fall from 604 to 464
+episodes. The single-role arms fall between the two ends on
+nearly every row, in line with the learning ablation.
+B.3. Qualitative evidence
+Table 13 follows two questions through the fixed prompt
+policy, each paired with a no-memory fork of the same
+question, seed, and caps. In both, an item written while an-
+swering an earlier question holds the answer-bearing quote.
+17
+
+
+Table 13. Qualitative memory evidence. Two matched episodes under the fixed prompt policy (no BiFocal training). Each memory run
+is paired with a no-memory fork of the same question, with the same Qwen3-VL-8B model, sampling seed, and call and frame caps (one
+seed). In both, memory turns a wrong answer into a correct one.
+Case
+Benchmark / Q
+Memory path
+Observed evidence and outcome
+What it shows
+1: saves
+frames
+LVBench Q3
+RCAqKnvu P0
+Open memory item L:R15 from Q2,
+check and accept it, cite it, then submit A;
+3 calls, 12 frames.
+Item quote: “everything went smoothly
+because there are so many signages here.” It
+matches option A. The check accepts both the
+item and the citation; A is correct. The
+no-memory fork submits D and is wrong (3
+calls, 32 frames).
+The memory run reuses the exact
+answer-bearing quote in one check, uses fewer
+frames than its no-memory fork, and changes
+D to A.
+2: recovers
+a missing
+score
+LVBench Q5
+VTCDQYYKA9o
+Check L:R2 and L:R5 (both rejected);
+check L:R3 (accepted) and cite it; submit
+C. 7 calls, 36 frames.
+The accepted item, written during Q3, contains
+“Fan Z.D. 9”, which matches option C (“9”).
+The no-memory fork reads B1, which reports
+no scoring details, then guesses A (“7”) and is
+wrong (3 calls, 32 frames).
+Cross-question memory recovers a score
+missing from the no-memory read and changes
+the wrong answer A into the correct answer C,
+at a higher cost (7 against 3 calls).
+The team opens the item, the grounding check accepts it,
+and the final answer cites it. The no-memory fork never
+sees the quote and answers wrongly. In the first case, one
+check reuses the quote and the team answers correctly with
+12 frames instead of 32. In the second, the team rejects two
+items, accepts a third that records the score “Fan Z.D. 9”,
+and cites it to turn a wrong answer into the correct op-
+tion C. Memory therefore carries evidence across questions,
+the grounding check separates usable items from unusable
+ones, and the cited item decides the answer.
+18

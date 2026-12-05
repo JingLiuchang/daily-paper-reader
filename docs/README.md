@@ -48,7 +48,7 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-03</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-05</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
     <strong class="dpr-home-dashboard-count">共 23 篇</strong>
@@ -58,7 +58,7 @@
     <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>9</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>14</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-03 20:18:35 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-05 01:41:22 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,7 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>2026-12-03 日报精选 23 篇论文，其中精读 9 篇、速读 14 篇，重点聚焦近似最近邻检索与智能体长程任务。最值得看的是两篇均获 9.0 分的检索方向论文：它们分别从索引配对和多向量图构建切入，用来突破单索引与可扩展性瓶颈。普通读者可优先读这两篇精读，再顺着速读中的智能体记忆与长程任务基准（DC-Bench、RoboEscape）了解评测思路。</p>
+<p>2026-12-05 日报精选 23 篇论文，精读 9 篇、速读 14 篇，重点关注 Agent 评测与基准建设。最值得看的是两篇 9.0 分精读：Agentic 时代基准最佳实践，以及通过轨迹评估企业 Agent；速读中还有可扩展私有检索与 Agent 记忆演化。普通读者可先看这两篇精读，理解如何设计可信评测，再按兴趣跟进记忆与隐私检索方向。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -81,9 +81,9 @@
     <strong class="dpr-home-dashboard-count">9 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Beyond Standalone Indexes: A Pairing Paradigm for Approximate Nearest Neighbor Search">Beyond Standalone Indexes: A Pairing Paradigm for Approximate Nearest Neighbor Search</span></li><li><span class="dpr-home-dashboard-paper-title" title="ColPiPNN: Lifting Partition-Based Graph Construction for Scalable Multi-Vector Retrieval">ColPiPNN: Lifting Partition-Based Graph Construction for Scalable Multi-Vector Retrieval</span></li><li><span class="dpr-home-dashboard-paper-title" title="Ultra-fast GPU Graph ANNS via Accuracy-Efficiency Co-design">Ultra-fast GPU Graph ANNS via Accuracy-Efficiency Co-design</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="How to Create a Benchmark: Benchmark Best Practices in the Agentic Era">How to Create a Benchmark: Benchmark Best Practices in the Agentic Era</span></li><li><span class="dpr-home-dashboard-paper-title" title="Evaluating Enterprise Agents From the Traces They Leave">Evaluating Enterprise Agents From the Traces They Leave</span></li><li><span class="dpr-home-dashboard-paper-title" title="Trace-Aligned Diagnostics for Agentic AI Pipelines">Trace-Aligned Diagnostics for Agentic AI Pipelines</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">ann-graph <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent <strong>2</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>2</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>1</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-trace <strong>4</strong></span><span class="dpr-home-dashboard-tag">agent <strong>2</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>2</strong></span><span class="dpr-home-dashboard-tag">vq-ann <strong>1</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -94,9 +94,9 @@
     <strong class="dpr-home-dashboard-count">14 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="From Traces to Work Representations: Supporting Sensemaking of Long-Horizon AI Agent Work">From Traces to Work Representations: Supporting Sensemaking of Long-Horizon AI Agent Work</span></li><li><span class="dpr-home-dashboard-paper-title" title="DC-Bench: Does Agent Memory Keep What Decisions Depend On?">DC-Bench: Does Agent Memory Keep What Decisions Depend On?</span></li><li><span class="dpr-home-dashboard-paper-title" title="RoboEscape: Generating Verifiable Escape Rooms for Long-Horizon Robot-Use Agents">RoboEscape: Generating Verifiable Escape Rooms for Long-Horizon Robot-Use Agents</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="SPRINT: Scalable Private Retrieval with Indexed Neighbor Trees">SPRINT: Scalable Private Retrieval with Indexed Neighbor Trees</span></li><li><span class="dpr-home-dashboard-paper-title" title="E2Mem: Learning to Evolve Agentic Memory Efficiently via Reasoning within Semantic Boundaries">E2Mem: Learning to Evolve Agentic Memory Efficiently via Reasoning within Semantic Boundaries</span></li><li><span class="dpr-home-dashboard-paper-title" title="SurvAIval: Measuring Self-Preservation in Multi-Turn, Tool-Using AI Agents">SurvAIval: Measuring Self-Preservation in Multi-Turn, Tool-Using AI Agents</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent <strong>7</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>5</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>2</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent <strong>6</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>2</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>2</strong></span><span class="dpr-home-dashboard-tag">vq-ann <strong>1</strong></span></div>
 </section>
 </div>
 
