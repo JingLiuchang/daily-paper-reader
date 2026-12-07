@@ -48,17 +48,17 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-06</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-07</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">共 17 篇</strong>
+    <strong class="dpr-home-dashboard-count">共 18 篇</strong>
   </div>
   <dl class="dpr-home-dashboard-stats">
     <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>1 次</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>3</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>4</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>14</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-06 00:49:16 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-07 00:54:23 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,9 +69,7 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日完成17篇论文筛选（3篇精读、14篇速读），高分重点落在智能体轨迹采集与可靠性评测。</p>
-<p>最值得优先看的是两篇9分精读：Roller 的跨模型/框架轨迹采集，以及 EnterpriseSim 的事务型智能体可靠性基准。</p>
-<p>普通读者可先读这两篇的摘要与实验设置，再按兴趣从 EmbodiedMonitor、ReViM、MemRR 等7分速读中挑一篇扩展。</p>
+<p>今日筛选 18 篇论文，精读 4 篇、速读 14 篇，重点涉及工具使用智能体效率与具身交互评测。最值得关注的是《Beyond Task Success》对工具使用智能体效率的基准评测（8.0/10），以及《PhysiOmniDuplex-Bench》对真实物理环境中具身交互智能体的基准评测（8.0/10）。建议普通读者先读这两篇精读，建立对“效率”和“真实环境评测”的判断框架，再按需浏览 WebRelay、DUNE、VISTA 等速读论文。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -80,12 +78,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">精读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">3 篇</strong>
+    <strong class="dpr-home-dashboard-count">4 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Roller: Agent Trajectory Collection Across Models and Harnesses">Roller: Agent Trajectory Collection Across Models and Harnesses</span></li><li><span class="dpr-home-dashboard-paper-title" title="EnterpriseSim: A Transactional Gym and Benchmark for AI Agent Reliability">EnterpriseSim: A Transactional Gym and Benchmark for AI Agent Reliability</span></li><li><span class="dpr-home-dashboard-paper-title" title="LongMemOS: Zero-LLM-Write Deterministic Long-Term Memory for Enterprise AI Agents">LongMemOS: Zero-LLM-Write Deterministic Long-Term Memory for Enterprise AI Agents</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Beyond Task Success: A Tool-Use Agent Efficiency Benchmark">Beyond Task Success: A Tool-Use Agent Efficiency Benchmark</span></li><li><span class="dpr-home-dashboard-paper-title" title="PhysiOmniDuplex-Bench: A Benchmark for Embodied Interactive Agents in Real-World Physical Environments">PhysiOmniDuplex-Bench: A Benchmark for Embodied Interactive Agents in Real-World Physical Environments</span></li><li><span class="dpr-home-dashboard-paper-title" title="$ρ$-bench: Evaluating Goal-Directed Initiative in Role-Based Agents">$ρ$-bench: Evaluating Goal-Directed Initiative in Role-Based Agents</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent <strong>1</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>1</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-bench <strong>4</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -96,9 +94,9 @@
     <strong class="dpr-home-dashboard-count">14 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="EmbodiedMonitor: Can Embodied Agents Reliably Assess Their Own Performance?">EmbodiedMonitor: Can Embodied Agents Reliably Assess Their Own Performance?</span></li><li><span class="dpr-home-dashboard-paper-title" title="ReViM: Rethinking the Memory Lifecycle through Associative Memory and Experience Learning for Agentic Long Video Understanding">ReViM: Rethinking the Memory Lifecycle through Associative Memory and Experience Learning for Agentic Long Video Understanding</span></li><li><span class="dpr-home-dashboard-paper-title" title="MemRR: Benchmarking Cross-Modal Referential Reasoning in Long-Term Multimodal Memory">MemRR: Benchmarking Cross-Modal Referential Reasoning in Long-Term Multimodal Memory</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="WebRelay: Plan-First Synthesis of Verifiable Long-Horizon Tasks for Browser Agents">WebRelay: Plan-First Synthesis of Verifiable Long-Horizon Tasks for Browser Agents</span></li><li><span class="dpr-home-dashboard-paper-title" title="DUNE: Keeping Derived Memories Consistent with Changing Facts">DUNE: Keeping Derived Memories Consistent with Changing Facts</span></li><li><span class="dpr-home-dashboard-paper-title" title="VISTA: Verifiable Index Synthesis for Trusted ANN">VISTA: Verifiable Index Synthesis for Trusted ANN</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent <strong>7</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>4</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>2</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-bench <strong>6</strong></span><span class="dpr-home-dashboard-tag">agent <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>3</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>2</strong></span></div>
 </section>
 </div>
 

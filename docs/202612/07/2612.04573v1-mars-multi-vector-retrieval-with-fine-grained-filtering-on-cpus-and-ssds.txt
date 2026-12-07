@@ -1,0 +1,2227 @@
+MARS: Multi-Vector Retrieval with Fine-Grained Filtering on
+CPUs and SSDs
+Juelin Liu
+University of Massachusetts Amherst
+Amherst, Massachusetts, USA
+juelinliu@umass.edu
+Yanqi Chen
+University of Massachusetts Amherst
+Amherst, Massachusetts, USA
+yanqichen@umass.edu
+Qi Qi
+University of Massachusetts Amherst
+Amherst, Massachusetts, USA
+qqi@umass.edu
+Alexandra Meliou
+University of Massachusetts Amherst
+Amherst, Massachusetts, USA
+ameli@cs.umass.edu
+Marco Serafini
+University of Massachusetts Amherst
+Amherst, Massachusetts, USA
+marco@cs.umass.edu
+ABSTRACT
+Multi-vector retrieval, which represents queries and documents as
+sets of vectors, has become an important primitive for text and mul-
+timodal retrieval, with emerging applications in biological sequence
+analysis. However, its high computational cost and large index make
+it expensive to serve. Existing CPU engines mitigate these costs
+by filtering candidates before reranking and compressing embed-
+dings, but their computation still limits their throughput and the
+in-DRAM index becomes costly as corpora grow. We present MARS,
+a CPU engine that can serve its whole index from much cheaper
+SSD with efficient computation and storage access. MARS speeds
+up merging partial scores and scoring candidates with partitioned
+document-score reduction and MaxSim scoring on matrix units, and
+reduces wasted SSD bandwidth with similarity-based placement
+and uncertainty-guided reranking. We evaluate MARS against five
+state-of-the-art in-memory engines on three ColBERTv2 corpora
+and against PLAID on two larger ones. With its whole index on SSD,
+MARS achieves up to 7.9× (4.4× on geometric mean) the through-
+put of the fastest state-of-the-art engine at Recall@100 ≥0.95 while
+using 77–174× less DRAM than that engine. With its whole index
+in DRAM, it achieves up to 30× (20×), and with only its one-bit
+codes in DRAM, it retains 81% of that throughput on geometric
+mean with 29% of the memory on average. On the larger corpora,
+with up to 7.9 billion token vectors, all-SSD MARS achieves 12–19×
+the throughput of PLAID while using at most 13.9 GiB of DRAM.
+1
+INTRODUCTION
+Multi-vector retrievers [55, 62] have emerged as a promising al-
+ternative to single-vector retrievers, which encode each document
+as a single vector and compare documents by the similarity of
+their vectors [29, 37, 59]. A multi-vector model instead represents
+a document as a set of vectors, one per token, each encoded in the
+context of the whole document.1 With late interaction, different
+parts of a document can contribute to its relevance. In ColBERTv2,
+each query token finds its best match among the document to-
+kens, and MaxSim sums those similarities [30, 49]. Single-vector
+embeddings have provable limits on which top-k sets they can
+represent [62], while multi-vector retrievers are more accurate
+and generalize better out of domain [24, 49, 55]. Multi-vector re-
+trieval is now supported in production search engines and vector
+1We use text retrieval terminology throughout the paper; for other data, a document
+can be an image or a protein, and a token one of its patches or residues.
+databases [15, 45, 61], and is spreading beyond text to visual docu-
+ment retrieval [17], video retrieval [32, 47], recommendation [34],
+and protein homolog search [11].
+Compared to traditional single-vector retrieval, multi-vector
+retrieval introduces two systems challenges: its index is larger, be-
+cause it needs to store vectors per token instead of per document,
+and computation is more expensive, because each query and docu-
+ment has multiple vectors to consider. Addressing these challenges
+while keeping high retrieval accuracy has been the topic of several
+recent multi-vector retrieval systems [5, 9, 12, 26, 42, 48, 50, 56].
+Fine-grained filtering and its limitations. Computing MaxSim
+for every document is expensive, so retrieval engines first filter the
+corpus with approximate scores and then rerank the shortlist using
+MaxSim [9, 12, 26, 42, 48]. What the engine scores during filtering
+determines how much work remains for reranking. Some engines
+filter with one vector per document [12, 26], whereas fine-grained
+filtering scores the compressed vectors of individual tokens [9];
+this closer approximation to MaxSim yields a shorter shortlist at
+the same recall. However, existing approaches face two major chal-
+lenges when targeting cost-efficient, large-scale retrieval.
+First, fine-grained filtering adds a cost of its own: merging the par-
+tial scores of token-level filtering into document scores. Chimera [9]
+is a recent system that achieves highly selective filtering using Ra-
+BitQ compression, but relies on GPU acceleration for filtering. In
+our CPU implementation of Chimera’s pipeline (Chimera-CPU),
+this merge takes 42% of the query time on MS MARCO (Figure 1a);
+thus, achieving similarly effective filtering at high throughput on
+commodity CPUs remains a challenge.
+Second, existing engines maintain memory-resident indexes with
+storage requirements proportional to the size of the dataset [5, 9, 12,
+26, 42, 48, 50, 56]. Table 1 summarizes how existing engines filter,
+which processor architecture they are designed for, and which parts
+of their index they keep on SSD. As the dataset grows, these systems
+must either provision additional memory or use more aggressive
+compression. The former increases hardware costs, while the latter
+is likely to reduce filtering accuracy, so a larger shortlist must be
+reranked to maintain a given recall target. Even with one-bit Ra-
+BitQ codes, the filtering index of a million-scale dataset such as MS
+MARCO, which consists of 8.8 million documents, takes 24.8 GiB;
+storing every token at eight bits per coordinate takes 71 GiB (Ta-
+ble 2). This cost grows linearly with the size of the corpus, which
+can in many cases reach hundreds of millions of documents [4, 46].
+arXiv:2612.04573v1  [cs.DB]  2 Dec 2026
+
+
+Token-level:
+IVF search
+Merge
+Document-level
+Reranking
+Time by stage (ms)
+MARS
+Chimera-CPU
+LEMUR
+4.7
+2.3
+1.4 1.3 9.7 ms
+3
+18
+ 4 
+18
+43 ms
+116
+105
+222 ms
+(a) Latency by stage
+Drives MARS
+0
+50
+100
+Read rate (GB/s)
+26.4
+23
+63
+25
+111
+(b) SSD bandwidth
+Figure 1: Mean query latency and SSD bandwidth on
+MS MARCO, Recall@100 ≥0.95. (a) Index in DRAM, with
+48 concurrent queries, one per core. (b) SSD read rate needed
+at MARS’s in-DRAM throughput on 96 threads.
+Supporting efficient fine-grained filtering with an SSD-resident
+index remains an open challenge.
+Documents filtered into the shortlist need to be reranked. When
+their token embeddings reside on SSD, the engine must fetch them
+to compute the final scores. Efficient SSD serving thus requires less
+I/O in both filtering and reranking without losing recall.
+MARS: Fast fine-grained filtering on CPUs and SSDs. In this
+paper, we propose MARS, a system that exploits the benefits of
+fine-grained filtering without incurring prohibitive computation
+and memory costs, enabling high-throughput multi-vector retrieval
+on commodity CPU–SSD servers.
+MARS is based on the insight that a major bottleneck for fine-
+grained filtering on CPU-SSD servers is the data movement cost: the
+matrix units of modern CPUs speed up scoring, but not the move-
+ment of scores between cache and memory. Even with the whole
+index in DRAM, merging token scores into document scores is lim-
+ited by memory accesses, because the merge state far exceeds the
+CPU caches: existing pipelines either update a corpus-sized array
+of document scores in place [9], which causes many small, sparse
+writes, or merge document-sorted lists, which rereads and rewrites
+the partial scores at every merge [50]. MARS instead appends token
+scores sequentially to buffers partitioned by document ID range,
+so that each range’s aggregation state fits in a core’s private cache,
+as in cache-conscious database aggregation [7, 41, 43]. Unlike a
+traditional group-by, MaxSim aggregates at two levels, a maximum
+per query token and then a sum per document; MARS computes
+both in one pass by ordering each range’s scores by query token.
+To score tokens, MARS uses Intel’s AMX matrix units and unpacks
+each compressed document token only once for all query tokens.
+Figure 1 previews key results and motivates our design choices.
+On MS MARCO, Chimera-CPU spends 18 ms per query merging
+token matches and another 18 ms reranking, compared with 105 ms
+of reranking in LEMUR. With faster reduction and scoring, MARS
+takes only 9.7 ms per query (Figure 1a). Sustaining its in-memory
+throughput with all three index tiers on SSD would require 111 GB/s,
+over four times the 26.4 GB/s our six drives deliver with large reads
+(Figure 1b). This gap raises two storage questions: which reads can
+MARS combine, and which can it avoid? During filtering, fetching
+one candidate brings an entire SSD page into memory. Moving a
+fine-grained filtering index to SSD reduces the need for aggressive
+compression but introduces a large number of small, scattered
+reads. During reranking, reading every shortlisted document at full
+System
+Scores
+Processor
+SSD filter
+SSD rerank
+PLAID [48]
+centroids
+CPU or GPU
+✗
+✗
+EMVB [42], IGP [5],
+GEM [56]
+centroids
+CPU
+✗
+✗
+MUVERA [12],
+LEMUR [26]
+single vector
+CPU
+✗
+✗
+WARP [50]
+residual codes∗
+CPU
+✗
+✗
+ESPN [53]
+single vector
+CPU+GPU
+✗
+✓
+STELLAR [23]
+sparse vector
+CPU
+✗
+✓
+Chimera [9]
+RaBitQ codes
+CPU+GPU
+✗
+✗
+MARS
+RaBitQ codes
+CPU
+✓
+✓
+Table 1: Filtering and hardware in multi-vector retrieval en-
+gines. ∗WARP scores only tokens in the probed lists.
+precision can fetch more bits than the engine needs to determine
+the top results.
+Our insight here is that even though multi-vector retrieval per-
+forms separate filtering index lookups for each query token, the
+accessed candidate documents tend to be similar. MARS exploits
+this locality through a placement that needs no query workload: it
+measures the similarity of two documents with symmetric Chamfer
+similarity, a variant of MaxSim, walks a nearest-neighbor graph of
+the documents to order them, and, thus, places documents that one
+query is likely to fetch on the same or adjacent SSD pages. During
+filtering, MARS also scores every document on each fetched page,
+improving recall without additional I/O.
+After filtering, reading document token embeddings from SSD
+during reranking is also expensive. MARS reduces this cost through
+uncertainty-guided reranking. Fine-grained filtering essentially
+produces an estimate of the MaxSim score between query tokens
+and candidate documents. Our key insight is that these MaxSim
+score estimation errors are not independent: query tokens that
+share the same best-matching document token can have correlated
+errors, whose covariance must be accounted for when aggregating
+scores for the entire query. MARS introduces a new reranking
+algorithm that accounts for these correlations when estimating
+score uncertainty and exploits these estimates at two granularities.
+First, it reranks only candidates whose score uncertainty could
+affect the top 𝑘results. Second, it progressively refines individual
+embeddings, fetching the four least significant bits of their residuals
+only when the four most significant bits are not accurate enough.
+We evaluate MARS on three ColBERTv2 corpora against five
+state-of-the-art fully in-memory CPU engines. Even with every tier
+on SSD, MARS achieves 4.4× the throughput of the fastest engine
+on geometric mean at Recall@100 ≥0.95, with only 1.2–1.9 GiB of
+DRAM, 77–174× less than that engine uses. With its whole index in
+memory, it achieves 20×, and with only its filtering index in DRAM,
+it retains 81% of that throughput with 29% of the memory. MARS
+thus lets a deployment trade memory for throughput while staying
+faster than existing engines. On two larger corpora, Wikipedia (21 M
+documents) and MS MARCO v2 (138 M documents, 7.9 B tokens),
+all-SSD MARS serves 12× and 19× the throughput of PLAID, while
+using only 4.1 and 13.9 GiB of DRAM, respectively. PLAID keeps
+2
+
+
+its Wikipedia index in 324 GiB of DRAM and memory-maps its MS
+MARCO v2 index from the same drives.
+Contributions and outline. Section 2 reviews multi-vector re-
+trieval and RaBitQ compression and identifies where fine-grained
+filtering spends its time and I/O; Section 3 presents MARS’s three-
+tier index and search pipeline. We then make four contributions
+that let MARS serve each index tier efficiently from DRAM or SSD:
+• Partitioned document-score reduction: combining token scores
+within cache-sized document ranges. Section 4.1
+• MaxSim scoring on matrix units: an AMX kernel that unpacks
+each document token’s code once for every query token. With
+partitioned reduction, it cuts Chimera-CPU’s in-DRAM mean
+query latency by 4.5–5.5× at the same settings. Section 4.2
+• Similarity-based placement: an SSD layout that makes one query’s
+reads more likely to share pages, cutting SSD requests by 23–39%
+with identical results, plus page-mates that raise recall without
+extra reads. Section 5
+• Uncertainty-guided reranking: an error model for MaxSim scores
+that accounts for query tokens sharing a best match, used to
+decide which candidates to rerank and which low-order bits to
+read. It reads 40–54% less residual data at Recall@100 ≥0.99,
+raising throughput 1.8–2.2× on a single SSD. Section 6
+Section 7 compares MARS with in-memory engines, isolates each
+technique’s contribution, tests whether the shared-winner error
+model is calibrated, and evaluates deployment: transfer to unseen
+queries, scaling with drives and load, and corpora of up to 138 M
+documents. Section 8 reviews related work, and Section 9 sum-
+marizes our findings and discusses limitations and future work.
+2
+BACKGROUND AND MOTIVATION
+This section provides a brief review of multi-vector retrieval (Sec-
+tion 2.1), the RaBitQ token compression that MARS builds on (Sec-
+tion 2.2), and two-stage retrieval (Section 2.3), then identifies the
+costs of fine-grained filtering on CPUs and SSDs (Section 2.4).
+2.1
+Multi-Vector Retrieval
+ColBERTv2 [49], the encoder used in our experiments, represents a
+query 𝑄and a document 𝐷as sequences of 𝑛𝑄and 𝑛𝐷contextual to-
+ken vectors, respectively. It encodes documents offline. ColBERTv2
+scores documents using MaxSim [30]. Each query token contributes
+its highest inner product with any document token, and the docu-
+ment score is the sum of these contributions (Equation 1). This late
+interaction allows different query tokens to draw evidence from
+different parts of the same document.
+𝑆(𝑄, 𝐷) =
+𝑛𝑄
+∑︁
+𝑖=1
+max
+1≤𝑗≤𝑛𝐷⟨𝑞𝑖,𝑑𝑗⟩.
+(1)
+Direct MaxSim scoring computes an 𝑛𝑄× 𝑛𝐷matrix of inner
+products and sums its row maxima. An exhaustive search repeats
+it for every document, although only the top 𝑘are returned.
+2.2
+Token Compression with RaBitQ
+A multi-vector index stores one vector per token rather than per
+document, so it is far larger than a single-vector index. To reduce
+index size, engines compress the vectors. RaBitQ [19, 21] applies a
+Embedding representation
+LoTTE
+HotpotQA
+MS MARCO
+One FP32 vector per document
+1.2 GiB
+2.5 GiB
+4.2 GiB
+One 8-bit vector per token
+31.7 GiB
+33.7 GiB
+71.1 GiB
+Table 2: Storage for 128-dimensional document embeddings.
+random orthogonal rotation to each token embedding and quan-
+tizes each rotated coordinate to a few bits. The leading bit of each
+quantized coordinate records its sign; together, the sign bits for
+all coordinates form the token’s one-bit code, from which inner
+products with a query can be estimated cheaply, with a known error
+bound. The remaining bits form the residual, which restores near
+full precision. MARS uses nine bits per coordinate and splits each
+residual coordinate into its four most significant bits (the high bits)
+and four least significant bits (the low bits), stored in separate high
+and low planes so that the low bits are read only for the documents
+whose scores need them (Section 6.3).
+2.3
+Two-Stage Retrieval
+To avoid scoring every document with MaxSim, multi-vector re-
+trieval engines typically run in two stages [5, 9, 12, 26, 42, 48, 56].
+Filtering selects a shortlist of candidate documents using approx-
+imate scores computed from compact representations. Reranking
+then scores each candidate with MaxSim and returns the top 𝑘.
+How much work filtering saves depends on what it scores. Con-
+sider two state-of-the-art engines: LEMUR [26], a CPU engine that
+filters with one learned vector per document, and Chimera [9], a
+GPU-CPU co-processing engine that performs fine-grained filtering,
+scoring individual token codes to approximate MaxSim (Table 1).
+LEMUR searches an HNSW graph of its document vectors and
+sends the resulting candidates directly to reranking. For each query
+token, Chimera scores the one-bit RaBitQ codes in nearby inverted
+lists to identify candidate documents. It then estimates MaxSim for
+each candidate using the one-bit codes of all its tokens, including
+those outside the probed lists, and shortlists the highest-scoring
+documents for reranking. Both engines then rerank the surviving
+documents, using the original FP32 token vectors in LEMUR and
+the one-bit codes plus full residuals in Chimera.
+Throughout the paper, we compare against Chimera-CPU, our
+port of Chimera’s GPU-based pipeline to the CPU. It runs Chimera’s
+filtering on the CPU with RaBitQ-Library’s AVX-512 kernels [20]
+and score arrays indexed by document ID, then reranks a fixed-
+length shortlist with full residuals. With both indexes in DRAM,
+reranking takes 105 ms per query in LEMUR and 18 ms in Chimera-
+CPU on MS MARCO at Recall@100 ≥0.95 (Figure 1a).
+2.4
+Challenges and Opportunities
+Fine-grained filtering saves reranking time but adds a merge step
+to combine token matches into document scores. On MS MARCO,
+the merge takes 18 of Chimera-CPU’s 43 ms per query. Together,
+merging and reranking account for most of that time (Figure 1a).
+Compute cost on CPUs. Chimera-CPU spends most of its query
+time in two places. First, a query token can match the same doc-
+ument in several inverted lists. Like the GPU implementation of
+Chimera [9], Chimera-CPU keeps each query token’s best match
+per document, and the sums of those maxima, in arrays indexed
+3
+
+
+Index
+/
+IVF
+1 bit
+q
+Records
+1 bit
+4 KiB pages
+Residuals
+4+4 bits
+high
+low
+query
+Search pipeline
+1 Token-level
+filtering
+q1
+q2
+bin by doc-ID range
+max + sum in cache
+Kdoc
+2 Document-level
+filtering
+cand
+cand mate
+one page read;
+page-mates join
+at no extra read
+cand. +
+page-
+mates
+3 Reranking
+θ
+1-bit score ± error
+high
+?
+low
+low only if unsure
+top-k
+max
+Σ
+MaxSim on AMX
+each document-token block is unpacked once
+and reused for every query token
+Section 4.1
+Section 5
+Section 6
+Section 4.2
+Figure 2: MARS index tiers and search stages.
+by document ID. Successive matches can be far apart in document
+ID, so updates scatter across corpus-sized arrays and miss in cache.
+Second, during document-level filtering and reranking, RaBitQ-
+Library’s AVX-512 kernels [20] score a document’s compressed
+tokens against one query token at a time, unpacking the same
+codes once per query token. Section 4 tackles both computation
+costs, making fine-grained filtering fast on commodity CPUs.
+Serving the index from SSD. With the entire index on SSD,
+Chimera-CPU reads 18.5 MB per MS MARCO query, and filtering
+accounts for 75% of those bytes. The candidate records that filter-
+ing reads are scattered across SSD pages: an MS MARCO record
+averages 1.0 KiB, but fetching it in isolation requires a 4 KiB page
+read. Since documents fetched by the same query tend to be simi-
+lar, placing similar records together could let one page read serve
+several candidates (Section 5).
+Reranking offers a different opportunity to save reads. A candi-
+date whose one-bit score falls well below the top-𝑘cutoff may not
+need its residual at all, and for many of the remaining candidates
+the high bits alone may settle whether they enter the top 𝑘. Both
+decisions depend on how much the approximate score could change.
+Section 6 estimates that uncertainty by accounting for a shared
+source of error: when two query tokens match the same document
+token, both scores depend on the same quantized vector.
+3
+MARS ARCHITECTURE
+Three-stage retrieval. Figure 2 shows MARS’s index and search
+pipeline. Each query passes through three stages. Each stage reads
+a different index tier and prunes the candidate documents using
+increasingly complete and precise RaBitQ codes (Section 2.2). Token-
+level filtering scans inverted lists of one-bit token codes to identify
+candidate documents. Document-level filtering scores each candidate
+over the one-bit codes of all its tokens to form a shortlist. Reranking
+scores the shortlisted documents using their residuals, reading only
+the high bits when they suffice.
+Once MARS receives the query tokens from an upstream encoder,
+token-level filtering performs an IVF search for each query token’s
+nearest document tokens. The search starts by routing each query
+token to 𝑛probe nearby IVF leaves (inverted lists). Routing first finds
+the nearest coarse centroids and then the nearest leaf centroids
+within those coarse clusters. Then, it finds each query token’s best
+match per document across leaves and sums those maxima. The 𝐾doc
+highest-scoring documents advance. On the CPU, MARS speeds up
+this step by partitioning partial scores by document-ID range so
+that their aggregation stays in cache (Section 4.1).
+The next step is document-level filtering. Each candidate’s record
+holds the one-bit codes for all its tokens, including those outside the
+probed leaves. MARS unpacks each block of codes once and uses
+AMX to score it against multiple query tokens (Section 4.2). On SSD,
+MARS places similar documents’ records together so one page read
+can serve several candidates. It also scores other documents whose
+records fit on a fetched page, letting these page-mates compete for
+the shortlist without another read (Section 5).
+The final step is reranking. Before reading residuals, MARS uses
+uncertainty in the one-bit scores to choose a shortlist for each query
+(Section 6.2). It then uses AMX to score each shortlisted document
+at higher precision (Section 4.2). Progressive reranking reads the
+high four residual bits first and uses the resulting scores to decide
+which documents need the low bits to resolve top-𝑘membership
+or the order of the leading ten results (Section 6.3).
+Three index tiers. MARS builds one index tier for each stage. In
+the first tier, IVF leaves (inverted lists) group tokens by centroid for
+token-level filtering, which needs nearby tokens grouped across
+documents. In the second tier, document records group tokens by
+document for document-level filtering. The third tier holds the
+higher-precision residuals read during reranking, where tokens are
+grouped by document and by residual plane.
+Each tier can reside in DRAM or on SSD, so its placement deter-
+mines how much memory MARS needs and which stages issue SSD
+reads. Keeping all three tiers in DRAM avoids SSD reads during
+search. Placing all three on SSD saves DRAM but requires reads
+during both filtering and reranking. Because the residual tier alone
+accounts for about three quarters of the index (Section 7.10), the hy-
+brid placement keeps both filtering tiers in DRAM and fetches only
+shortlisted documents’ residuals from SSD. In all three placements
+(all-DRAM, all-SSD, and hybrid), the centroid router, document
+metadata, and execution buffers stay in DRAM (Section 7.1).
+4
+EFFICIENT CPU EXECUTION
+This section presents MARS’s two techniques for speeding up
+CPU execution. Partitioned document-score reduction (Section 4.1)
+speeds up the merge in token-level filtering. MaxSim scoring on
+matrix units (Section 4.2) speeds up candidate scoring in document-
+level filtering and reranking. Together, the merge and scoring steps
+take most of a query’s CPU time in Chimera-CPU (Figure 1a).
+4.1
+Partitioned Document-Score Reduction
+Token-level filtering combines each query token’s matches from
+several IVF leaves into one score per document. This score ap-
+proximates each document’s MaxSim score (Equation 1) because
+filtering visits only the probed leaves. Let L𝑖be the leaves probed
+4
+
+
+leaf l1
+leaf l2
+a1
+c1
+a2
+b1
+d1
+A
+B
+C
+D
+query
+q1
+q2
+doc IDs [0, W)
+q1 a1:5 c1:3
+A:5 A:3
+B:2
+q2 a1:1 c1:4
+A:1 A:4
+B:3
+doc IDs [W, 2W)
+q1 a2:3 b1:2 d1:2
+C′:3
+D′:2
+q2 a2:4 b1:3 d1:4
+C′:4
+D′:4
+1 scan + partition by doc-ID range
+0 …
+q1 5 5
+A
+…
+q1 2 2
+B
+…
+q2 4 9
+q2 3 5
+2 reduce [0, W)
+0 …
+q1 3 3
+C′
+…
+q1 2 2
+D′
+…
+q2 4 7
+q2 4 6
+3 reduce [W, 2W), C′ = C − W
+A:9 C:7 D:6 B:5
+running top-Kdoc
+Kdoc = 2
+Figure 3: An example of partitioned reduction. Steps 2 and 3 make scattered updates to a cache-optimized state array indexed
+by document offset; each slot holds a query token’s ID, its maximum, and the sum. The final sums flow into a running top-𝐾doc.
+by query token 𝑖. Within each such leaf 𝑙, 𝑎𝑙,𝑖,𝐷is the highest score
+that 𝑖assigns to a token of document 𝐷, or zero if the leaf contains
+no token from 𝐷or only negative ones: the scan keeps only posi-
+tive scores, so such a token counts as missing (filled below). The
+resulting document score is
+b𝑆tok(𝑄, 𝐷) =
+𝑛𝑄
+∑︁
+𝑖=1
+max
+𝑙∈L𝑖
+𝑎𝑙,𝑖,𝐷
+(2)
+Every engine with token-level filtering computes this score; they
+differ in how they merge each document’s matches. We first de-
+scribe two existing approaches, then MARS’s partitioned reduction,
+which Figure 3 traces through its three steps.
+Existing approaches. Chimera-CPU follows Chimera [9]: it keeps
+each query token’s best match per document in an array indexed
+by document ID, together with the sum of these maxima. A query
+token’s matches arrive leaf by leaf, not in document order, so con-
+secutive updates touch distant entries. On MS MARCO, the sums
+alone take about 35 MB, far more than a core’s L2 cache, causing
+excessive L2 cache and LLC misses during the merge (Section 7.3).
+WARP [50] instead builds on the idea that once the tokens inside
+each leaf are sorted by document ID, the matches from each leaf
+are already sorted by document ID as well. For each query token,
+it keeps each probed leaf’s matches as pairs of document ID and
+score. It first merges a query token’s lists, keeping each document’s
+maximum, and then merges the per-token lists by summing. Since
+the matches are already sorted by document ID, it can use a sorted
+merge for both steps. This avoids scattered memory accesses but
+reads and writes the partial scores again at every merge.
+Cache-optimized document-score reduction. MARS keeps
+Chimera’s scattered accesses in cache by splitting the per-document
+state into partitions that fit the private CPU cache of each core (e.g.,
+L2). Each partition corresponds to a different document-ID range.
+Three implementation optimizations further improve performance:
+MARS partitions matches during the scan, fuses the maximum and
+the sum into one update, and vectorizes the updates with AVX-512.
+First, as it scans the IVF leaves (step 1), MARS appends each
+match to a bin for its document-ID range and query token, so no
+later pass regroups them; the range width 𝑊(default 216) is set per
+machine so one range’s state fits in a core’s private cache.
+Second, MARS reduces one range at a time (steps 2 and 3), reading
+the range’s bins sequentially in query-token order. Each document’s
+slot holds the current query token, that token’s maximum, and the
+document’s running sum. When a later match raises the maximum,
+MARS adds only the increase to the sum, so one pass computes
+both reductions without writing an intermediate list of maxima. In
+step 2, 𝐴’s first match in the 𝑞1 bin, 5, sets its slot to (𝑞1, 5, 5). The
+second match, 3, does not update the slot because it is smaller than
+5, the running maximum of 𝑞1 for 𝐴. In the 𝑞2 bin, the first match,
+1, changes the token, so MARS starts a new maximum of 1 and
+raises the sum to 6. The next match, 4, raises the maximum by 3, so
+MARS adds 3 and the slot ends at (𝑞2, 4, 9). After each range, MARS
+merges the range’s best documents into the running top 𝐾doc.
+Third, MARS vectorizes the updates with AVX-512 intrinsics.
+Each entry in the partitioned bins packs the document’s offset
+within its range and its quantized score together, so one vector
+register holds many entries. Each slot likewise packs the token
+stamp, the maximum, and the running sum together, so MARS
+fetches the slots of a register’s entries with vector gathers, applies
+the update rule to all of them in registers, and writes them back with
+vector scatters. MARS thus reads the partitioned bins sequentially
+and keeps all of the scattered updates within the cache.
+Filling missing tokens. A query token’s best match in a document
+may lie in an unprobed leaf. Following XTR [33] and WARP [50],
+MARS fills missing scores empirically using a per-token estimate: 𝜙𝑖
+is half the mean partial score observed for query token 𝑖during the
+scan. Because 𝜙𝑖is the same for every document, subtracting it once
+from each observed maximum yields the same ranking as adding
+it for each missing match and requires no extra pass. Compared
+with assigning zero to missing matches, this correction reaches the
+same recall target with fewer candidates (Table 6).
+4.2
+MaxSim Scoring on Matrix Units
+Reusing document blocks. During document-level filtering and
+reranking, every query token is scored against the same candidate’s
+tokens. Chimera-CPU processes the candidate’s compressed codes
+one query token at a time using RaBitQ-Library’s AVX-512 ker-
+nels [1, 20]. MARS uses AVX-512 to prepare 16 document tokens as
+byte operands and reuses that block across query tokens. Intel AMX
+operates on tile registers, each of which holds a small matrix [58].
+One AMX dot-product instruction compares 16 query tokens with
+16 document tokens over 64 embedding coordinates, accumulating a
+16×16 tile of 32-bit partial scores. For ColBERTv2’s 128-dimensional
+embeddings, the kernel accumulates two 64-coordinate chunks. If
+the query has more than 16 tokens, the next group reuses the pre-
+pared document block. During high-plane reranking, MARS packs
+each sign bit and its four high residual bits into one byte so that
+the same matrix product accounts for both.
+5
+
+
+Keeping only the maxima. MaxSim needs only the best document-
+token match for each query token. After scoring a document block,
+MARS updates each query token’s running maximum and discards
+the block’s pairwise scores. Once it has processed all blocks, it
+sums the maxima to obtain the document score. In document-level
+filtering, the kernel keeps only these maxima; during high-plane
+reranking, it also records which document token produced each
+maximum, the query token’s winner, which the error model needs
+(Section 6.3). This avoids writing and rereading the full query-by-
+document score matrix. Fused GPU MaxSim kernels use a similar
+reduction with floats [44, 51].
+Running without AMX. On CPUs without AMX, MARS runs the
+same block reuse on its AVX-512 VNNI kernels, which compute the
+same scores (Figure 5).
+5
+SIMILARITY-BASED PLACEMENT ON SSD
+When document records are stored in document-ID order, the
+records accessed during document-level filtering seldom share a
+page: on the LoTTE dataset [49], 93% of candidates need a separate
+read. Offline, MARS places records likely to be fetched together on
+the same 4 KiB page, so one read can supply several candidates.
+Placing records. On LoTTE, two candidates from the same query
+are more similar under one-bit Chamfer similarity than a randomly
+sampled document pair in 82% of 10,000 sampled comparisons, so
+MARS places similar records together. It builds a nearest-neighbor
+graph over the documents with NN-descent [14], scoring each pair
+with symmetric Chamfer similarity [32]: 𝑐(𝐴, 𝐵) = 1
+2
+ 𝑆(𝐴, 𝐵)/|𝐴| +
+𝑆(𝐵,𝐴)/|𝐵| averages the length-normalized MaxSim scores 𝑆of
+two documents 𝐴and 𝐵in both directions. A greedy depth-first
+walk turns the graph into a file order: from the last placed document,
+it visits the most similar unplaced neighbor, backtracking when
+none remains. A LoTTE record averages 1.8 KiB, so a page holds
+several records; with this order, the share of candidates that need
+a separate read falls from 93% to 65%. Residuals follow the same
+document order, because reranking reads a subset of these candi-
+dates. MARS orders the IVF leaves the same way, placing leaves
+with similar centroids consecutively within each coarse cluster so
+that one request can fetch several leaves a query token probes.
+Page-mates. A page fetched for one candidate can also contain
+a similar document that filtering missed. As in Starling’s block
+search [60], MARS scores documents whose records are wholly
+within the fetched pages and lets these page-mates compete for the
+shortlist. This costs additional scoring but requires no additional
+reads. The resulting recall gain lets MARS reach the same target
+with a smaller 𝐾doc (Table 6). MARS scores only the candidates
+when records reside in DRAM.
+Comparison with prior work. Prior work clusters objects by
+observed access patterns [57], which requires a query trace; reas-
+signs document identifiers to compress posting lists [13, 52], which
+optimizes their size rather than co-access; or packs the neighbors
+of a single-vector search graph into disk blocks [60]. MARS in-
+stead predicts co-access from the index itself, before serving any
+query: candidates of one query tend to have similar token sets, so
+it places records by symmetric Chamfer similarity between docu-
+ments, which applies to multi-vector records of different lengths.
+6
+UNCERTAINTY-GUIDED RERANKING
+In this section, we discuss how MARS models the uncertainty in
+its estimated scores (Section 6.1) and uses the model to make two
+per-query decisions: which candidates need any residual data (Sec-
+tion 6.2) and which shortlisted candidates also need the low bits
+of their residual codes (Section 6.3). Many existing engines instead
+rerank a fixed number of candidates for every query [9, 26, 48, 56]; at
+the same Recall@100 target of 0.99, combining these two decisions
+reduces residual data read per query by 40–54% (Table 7).
+Existing approaches. In single-vector search, RaBitQ bounds the
+error of each estimated inner product and reranks only the candi-
+dates that the bound does not rule out [21]. Its extensions [19, 63]
+use the same bound to decide whether to read the rest of a can-
+didate’s code, in memory or on SSD. RaBitQ [21] shows that the
+quantization error is isotropic, with mean zero and a Gaussian-
+like tail, because it applies a random rotation before quantization.
+MARS’s uncertainty-guided reranking leverages this property for
+multi-vector search, where a MaxSim score adds one inner product
+per query token, and query tokens that share their best-matching
+document token have correlated errors. The shared-winner model
+below accounts for this correlation.
+6.1
+Shared-Winner Error Model
+RaBitQ score estimates. RaBitQ applies the same orthogonal
+rotation 𝑃to each query token and document token and quantizes
+the coordinates of 𝑃𝑑/∥𝑑∥. With 𝐵= 9 bits per coordinate and
+rotated query vector 𝑞′ = 𝑃𝑞, the score estimate is
+⟨𝑞,𝑑⟩≈∥𝑑∥𝑓
+
+2𝐵−1⟨𝑠,𝑞′⟩+ ⟨𝑟,𝑞′⟩−2𝐵−1
+2
+⟨1,𝑞′⟩
+
+,
+(3)
+where 𝑠holds the sign bits of the rotated coordinates, 𝑟the remain-
+ing eight bits of each coordinate, and 𝑓is the document token’s
+rescaling factor. The first inner product scores the sign bits used
+in filtering. The second gives the additional information available
+to reranking [19, 20]. ColBERTv2 embeddings have unit norm, so
+MARS omits the norms. For these embeddings, one-bit filtering
+uses a shared scale per query, while reranking uses the per-token
+factor 𝑓stored in the high plane.
+With ℎand ℓthe high and low four bits of each residual coordi-
+nate, 𝑟= 16ℎ+ ℓ, so the residual contribution has two terms:
+⟨𝑟,𝑞′⟩= 16⟨ℎ,𝑞′⟩+ ⟨ℓ,𝑞′⟩.
+(4)
+With 𝐵= 9, the sign term of Equation 3 and the high term of
+Equation 4 combine as 28⟨𝑠,𝑞′⟩+ 16⟨ℎ,𝑞′⟩= 16⟨16𝑠+ ℎ,𝑞′⟩. One
+byte holding 16𝑠+ ℎ∈[0, 31] per coordinate therefore lets a single
+matrix product compute both terms (Section 4.2).
+Quantization error of a single token. Let 𝑒𝑡denote the quan-
+tization error of a document token 𝑡, the difference between 𝑡and
+the vector its code represents when the code is used at less than
+full precision. We model this error as isotropic, so we assume that:
+(A1) The quantization error 𝑒𝑡of each document token 𝑡has mean
+zero and covariance 𝜎2
+𝑡𝐼.
+The variance 𝜎2
+𝑡depends on which bits of the code are missing.
+For one-bit codes, MARS uses one fitted variance for every token
+(Section 6.2), and for the high plane, the variance follows from the
+unread low bits (Section 6.3). When MARS scores 𝑡against a query
+6
+
+
+token 𝑞𝑖, the error of that score is ⟨𝑞𝑖,𝑒𝑡⟩, which under (A1) has
+mean zero and variance 𝜎2
+𝑡∥𝑞𝑖∥2
+2.
+MaxSim score error. A document’s estimated MaxSim score sums
+one token score per query token. Each query token 𝑞𝑖keeps its best
+match among the quantized document tokens, which we call its
+winner 𝑤(𝑖), so the error of the estimated score is 𝜀= Í
+𝑖⟨𝑞𝑖,𝑒𝑤(𝑖)⟩.
+The variance of this sum includes the covariance of every pair
+of terms, and that covariance depends on whether the two query
+tokens share a winner. When 𝑤(𝑖) = 𝑤(𝑖′) = 𝑡, both terms are
+computed from the same quantized vector, and under (A1) their
+covariance is 𝜎2
+𝑡⟨𝑞𝑖,𝑞𝑖′⟩. The two errors therefore reinforce each
+other when the query tokens point in similar directions and partly
+cancel when they point in opposing directions. To keep only the
+covariance of shared winners, we make two further assumptions:
+(A2) The quantization errors of different document tokens are un-
+correlated, Cov(𝑒𝑡,𝑒𝑢) = 0 for 𝑡≠𝑢.
+(A3) Each query token keeps the same winner when the document
+is scored at higher precision.
+Lemma 6.1. Under (A1)–(A3), the score error 𝜀has variance
+Var(𝜀) =
+∑︁
+𝑖,𝑖′: 𝑤(𝑖)=𝑤(𝑖′)
+𝜎2
+𝑤(𝑖) ⟨𝑞𝑖,𝑞𝑖′⟩.
+(5)
+Proof. By (A3), the winners at higher precision are the same,
+so 𝜀is the error of the MaxSim score. Its variance is the sum of the
+covariances of its terms over all pairs (𝑖,𝑖′). For winners 𝑡= 𝑤(𝑖)
+and 𝑢= 𝑤(𝑖′), each term is 𝑞⊤
+𝑖Cov(𝑒𝑡,𝑒𝑢) 𝑞𝑖′. By (A1), it equals
+𝜎2
+𝑡⟨𝑞𝑖,𝑞𝑖′⟩when 𝑡= 𝑢, and by (A2), it vanishes when 𝑡≠𝑢.
+□
+We call this the shared-winner model. MARS computes the query
+Gram matrix 𝐺𝑖𝑖′ = ⟨𝑞𝑖,𝑞𝑖′⟩once per query, so evaluating Equa-
+tion 5 for a document only requires knowing its winners.
+Reranking and settled ordering. The two decisions of this sec-
+tion, which candidates need residual data (Section 6.2) and which
+also need the low bits (Section 6.3), both compare a candidate with
+the document at a rank cutoff, such as the 𝑘-th result, and ask
+whether reranking could swap the two. Let 𝐴be the one with
+the higher estimated score and 𝐵the other, with estimated scores
+ˆ𝑆𝐴≥ˆ𝑆𝐵and error variances 𝜎2
+𝐴and 𝜎2
+𝐵from Lemma 6.1. Two docu-
+ments share no tokens, so by (A2) the error of the gap ˆ𝑆𝐴−ˆ𝑆𝐵has
+variance 𝜎2
+𝐴+ 𝜎2
+𝐵. We assume:
+(A4) The error of such a gap is approximately normal.
+The order of 𝐴and 𝐵is then settled at confidence 𝐶, meaning that
+reranking swaps them with probability at most 1 −𝐶, when
+ˆ𝑆𝐴−ˆ𝑆𝐵> 𝑧𝐶
+√︃
+𝜎2
+𝐴+ 𝜎2
+𝐵,
+(6)
+where 𝑧𝐶is the standard normal quantile at𝐶. Adaptive shortlisting
+tests one-bit scores with 𝐶= 𝐶shortlist (Section 6.2), and progressive
+reranking checks high-plane scores with 𝐶= 𝐶low (Section 6.3).
+6.2
+Adaptive Shortlist
+Shortlist rule. During filtering, MARS approximates the variance
+of the quantization error for any one-bit token using a constant
+𝛾, such that 𝜎2
+𝑡= 𝛾2. By Lemma 6.1 the one-bit score error of a
+document 𝐷has variance 𝛾2𝑉𝐷, where 𝑉𝐷= Í
+𝑖,𝑖′: 𝑤(𝑖)=𝑤(𝑖′) ⟨𝑞𝑖,𝑞𝑖′⟩.
+A candidate 𝐷below rank 𝑘is reranked when its order is not settled,
+so by Equation 6 its one-bit score satisfies
+ˆ𝑆𝐷≥ˆ𝑆(𝑘) −𝑧𝐶shortlist
+√︃
+𝛾2 𝑉(𝑘) + 𝛾2 𝑉𝐷,
+(7)
+where ˆ𝑆(𝑘) and 𝛾2𝑉(𝑘) belong to the document at rank 𝑘. MARS
+computes 𝑉(𝑘) exactly and estimates 𝑉𝐷by sampling.
+Estimating 𝛾. MARS fits 𝛾once per index on held-out queries
+(Table 3, set 1). For each query’s 600 best candidates by one-bit
+score, it regresses their full-code scores on their one-bit scores;
+𝛾2 is then the mean squared residual divided by 𝑉𝐷, converted to
+one-bit units by the fitted slope. Fitting avoids storing the per-token
+rescaling factor that RaBitQ’s analytical error needs, 4 bytes per
+16-byte one-bit code. MARS uses 𝛾= 0.23, slightly above the fitted
+value of 0.22 on all three corpora.
+Estimating 𝑉𝐷. Computing 𝑉𝐷for all 𝐾doc candidates is expensive,
+so MARS estimates it by sampling: it replaces 𝑉𝐷in Equation 7 by
+¯𝑉, the mean 𝑉𝐷of eight documents uniformly sampled from the
+top 𝑘. Section 7.6 compares it with computing each candidate’s 𝑉𝐷.
+6.3
+Progressive Reranking
+To reduce the residual data read for the shortlist, MARS first reads
+only the high plane of each shortlisted document and uses the same
+error model to decide which documents also need the low plane.
+High-plane variance. Since the shortlist is usually much smaller
+than the 𝐾doc candidates, MARS computes each document’s own 𝜎2
+𝐷
+instead of an estimate, reusing the query Gram matrix. To estimate a
+document’s score without its low plane, MARS models each unread
+four-bit value ℓas uniform and replaces it with its mean, 7.5, giving
+the high-plane score ˜𝑆. The coordinate error 𝑓𝑡(ℓ−7.5) then has
+mean zero and variance 𝜎2
+low𝑓2
+𝑡, where 𝑓𝑡is token 𝑡’s RaBitQ rescal-
+ing factor (Equation 3) and 𝜎2
+low = 21.25 is the variance of a uniform
+four-bit value. (A1) therefore holds with 𝜎2
+𝑡= 𝜎2
+low𝑓2
+𝑡. Unlike 𝛾, this
+variance needs no fitting. Lemma 6.1 then gives document 𝐷the
+high-plane variance
+𝜎2
+𝐷= 𝜎2
+low
+∑︁
+𝑖,𝑖′: 𝑤(𝑖)=𝑤(𝑖′)
+𝑓2
+𝑤(𝑖) ⟨𝑞𝑖,𝑞𝑖′⟩.
+(8)
+Low-plane rule. Let 𝑟𝐷be document 𝐷’s rank by high-plane score.
+MARS skips 𝐷’s low plane when Equation 6, at confidence 𝐶low
+(0.99 by default), indicates that the low plane is unlikely to move 𝐷
+across the cutoff. A document below rank 𝑘is compared with the
+document at rank 𝑘, and a document in the top 𝑘with the document
+at rank 𝑘+ 1:
+
+
+˜𝑆(𝑘) −˜𝑆𝐷> 𝑧𝐶low
+√︃
+𝜎2
+(𝑘) + 𝜎2
+𝐷
+if 𝑟𝐷> 𝑘,
+˜𝑆𝐷−˜𝑆(𝑘+1) > 𝑧𝐶low
+√︃
+𝜎2
+𝐷+ 𝜎2
+(𝑘+1)
+if 𝑟𝐷≤𝑘.
+(9)
+A skipped document can still end up on the wrong side of the cutoff,
+yet Section 7.5 shows empirically that this rarely happens.
+Ordering the leading results. Metrics such as MRR@10 and
+nDCG@10 depend on the order of the leading results, so MARS
+lets the caller choose a number 𝑚of leading results, 10 by default,
+to be ordered by full-code scores even when their membership in
+the top 𝑘is settled. To do so, MARS reads the low plane of every
+7
+
+
+0.85
+0.90
+0.95
+1.00
+101
+102
+103
+104
+QPS
+LoTTE, R@10
+0.90
+0.95
+1.00
+HotpotQA, R@10
+0.90
+0.95
+1.00
+MS MARCO, R@10
+0.90
+0.95
+1.00
+LoTTE, R@100
+0.90
+0.95
+1.00
+HotpotQA, R@100
+0.90
+0.95
+1.00
+MS MARCO, R@100
+MARS:
+all-DRAM
+hybrid
+all-SSD
+In-memory baselines:
+LEMUR
+EMVB
+GEM
+IGP
+PLAID
+Figure 4: Throughput–recall frontiers for Recall@10 (left) and Recall@100 (right).
+Evaluation
+Held-out
+Corpus
+Docs Tokens Query set
+Queries Query set
+Set 1/2
+LoTTE
+2.43 M
+266 M dev search
+2,931 dev forum 3,000/3,000
+HotpotQA
+5.23 M
+283 M test
+7,405 dev
+3,000/2,447
+MS MARCO 8.84 M
+597 M dev.small
+6,980 other dev
+3,000/3,000
+Table 3: Corpora and query sets.
+document in the top 𝑚and of every lower-ranked document whose
+order relative to rank 𝑚is not settled at confidence 𝐶low.
+7
+EVALUATION
+We organize the evaluation around four research questions.
+RQ1 Can MARS serve its token index from SSD at the throughput
+of in-memory engines at the same recall, and with how much
+DRAM? (Section 7.2)
+RQ2 How much do CPU execution (Section 7.3), SSD placement
+(Section 7.4), and uncertainty-guided reranking (Section 7.5)
+each contribute to the speedup?
+RQ3 Is the shared-winner error model calibrated, and does it save
+reads over simpler error models? (Section 7.6)
+RQ4 Is MARS practical to deploy, on unseen queries, across drive
+counts, cores per query, and load, on larger corpora, and in
+index size and build cost? (Sections 7.7–7.10)
+7.1
+Experimental Setup
+Datasets and metrics. We evaluate MARS on LoTTE pooled [49],
+HotpotQA [66], and MS MARCO [4] with ColBERTv2 embed-
+dings [49] (Table 3). Each index partitions the tokens into 4,096
+coarse clusters and 524,288 IVF leaves. Recall@𝑘is the fraction of
+the exhaustive FP32 MaxSim top 𝑘that an engine retrieves in its
+own top 𝑘. Against human judgments, we report Success@5 on
+LoTTE, nDCG@10 on HotpotQA, and MRR@10 on MS MARCO.
+Testbed and implementation. All experiments run on an AWS
+i7i.metal-24xl instance with a 48-core (96-thread) Intel Xeon Plat-
+inum 8559C CPU with AVX-512 and AMX, 768 GiB of DRAM, and
+six 3.75 TB NVMe SSDs that deliver 26.4 GB/s and 3.22 million
+4 KiB reads per second (fio). MARS is written in C++ and compiled
+with GCC 13 at -O3 on Ubuntu 24.04. It reads the SSD tiers with
+io_uring [3], keeping up to 512 reads in flight per worker; each com-
+pleted read is scored in place and replaced by a new one, so reading
+and scoring overlap, and reads of adjacent pages are merged.
+Index placements. All-DRAM keeps the whole index in memory,
+hybrid moves the residuals to SSD, and all-SSD also moves the
+filtering tiers. The router, metadata, and buffers stay in DRAM.
+Baselines. PLAID [48], IGP [5], GEM [56], LEMUR [26], and
+EMVB [42] keep their indexes in DRAM and search the same
+embeddings. For each, we search around its published defaults with
+48 and 96 threads and report the highest throughput that meets
+each recall target. WARP [50] uses its own XTR encoder, so we
+compare it by judged relevance (Table 5). Chimera-CPU follows
+Chimera’s fine-grained filtering pipeline [9]: RaBitQ-Library’s
+AVX-512 kernels [20], aggregation in arrays indexed by document
+ID, and full residuals for a fixed-length shortlist. In Table 4, its
+all-DRAM row uses the settings of Figure 5, and its all-SSD row
+uses the document-ID-ordered index at its Table 6 settings. ESPN
+and STELLAR (Table 1) also read reranking embeddings from SSD,
+but ESPN requires a GPU, and STELLAR retrieves page images
+with its own fine-tuned encoder, beyond the scope of this work on
+text retrieval; we do not include them as baselines.
+Tuning and measurement. For each corpus, placement, and tar-
+get, we tune the leaves probed per query token (𝑛probe), the can-
+didates for document-level filtering (𝐾doc), and the shortlist confi-
+dence (𝐶shortlist), fix the low-bit confidence (𝐶low) at 0.99, and select
+the fastest setting that meets the target on the evaluation queries.
+Throughput is the median of three closed-loop runs, excluding
+query encoding. Because the drives slow down under hours of sus-
+tained reads (Section 9), we rewrite the index files before each SSD
+measurement, for every system. MARS runs one query per thread,
+on 96 threads for all-DRAM and hybrid and 48 for all-SSD, where
+more threads do not help; memory is peak proportional set size.
+7.2
+Comparison with State-of-the-Art Methods
+At Recall@100 ≥0.95, all-DRAM MARS delivers 11.1–29.8× the
+throughput of LEMUR, the fastest in-memory engine, and all-SSD
+MARS still delivers 2.0–7.9× with under 2 GiB (Table 4). Across the
+full frontiers (Figure 4), the advantage narrows at lower recall on
+HotpotQA, where MARS matches LEMUR at about 1,100 queries
+per second at Recall@100 of 0.86.
+CPU work limits in-memory engines. With the index in DRAM,
+an engine’s throughput depends on how much CPU work each
+query takes. Chimera-CPU and MARS use the same fine-grained
+filtering, yet MARS delivers 6.4–7.2× the throughput (Table 4),
+mostly due to its CPU execution (4.5–5.5× lower mean latency
+without uncertainty-guided reranking, Section 7.3).
+8
+
+
+AVX-512
+VNNI
+AMX
+0
+20
+40
+60
+80
+Latency (ms)
+LoTTE
+63
+50 41
+37 26 15
+31 22
+9.2
+1×
+2×
+6×
+AVX-512
+VNNI
+AMX
+0
+50
+100
+HotpotQA
+10593 74
+64 56
+33
+51 46
+20
+1×
+2×
+6×
+AVX-512
+VNNI
+AMX
+0
+20
+40
+60
+MS MARCO
+55
+43
+29
+40 31
+13
+36 29
+9.7
+1×
+2×
+6×
+Speedup
+Sorted-list merge
+Dense arrays
+Partitioned
+Merge
+Figure 5: All-DRAM mean query latency at Recall@100 ≥0.95, with 48 concurrent queries, one per core. Hatching marks the
+time spent merging token matches into document scores. Speedup is relative to Chimera-CPU.
+LoTTE
+HotpotQA
+MS MARCO
+System
+QPS Speedup GiB
+QPS Speedup GiB
+QPS Speedup GiB
+MARS
+all-DRAM 7,400
+25.5×
+44
+3,699
+11.1×
+55
+7,108
+29.8×
+111
+hybrid
+5,396
+18.6×
+15
+3,102
+9.3×
+15
+6,162
+25.9×
+27
+all-SSD
+1,544
+5.3×
+1.2
+668
+2.0×
+1.9
+1,886
+7.9×
+1.8
+Chimera-CPU
+all-DRAM 1,032
+3.6×
+51
+572
+1.7×
+61
+1,112
+4.7×
+120
+all-SSD
+911
+3.1×
+3.1
+216
+0.6×
+7.9
+859
+3.6×
+8.1
+LEMUR
+290
+1.0×
+134
+334
+1.0×
+151
+238
+1.0×
+312
+EMVB
+139
+0.5×
+48
+143
+0.4×
+52
+185
+0.8×
+90
+GEM
+98
+0.3×
+134
+110
+0.3×
+143
+75
+0.3×
+300
+IGP
+72
+0.2×
+117
+51
+0.2×
+123
+100
+0.4×
+175
+PLAID
+87
+0.3×
+31
+80
+0.2×
+41
+106
+0.4×
+46
+Table 4: Throughput at Recall@100 ≥0.95, speedup over
+LEMUR, and peak DRAM (GiB).
+SSD bandwidth limits MARS. Once CPU work is cut, the drives
+become the limit. On MS MARCO, they supply 26.4 GB/s, about a
+quarter of the 111 GB/s that MARS’s all-DRAM throughput would
+need (Figure 1b), so all-SSD MARS keeps 18–27% of its all-DRAM
+throughput, and that throughput grows almost linearly with the
+number of drives (Section 7.8). Keeping only the filtering tiers in
+DRAM (hybrid), which account for most of the bytes read, preserves
+73–87% of all-DRAM throughput with 25–33% of its DRAM.
+DRAM stays flat when serving the index from SSD. All-SSD
+MARS keeps only the router, metadata, and buffers in memory,
+so its footprint stays under 2 GiB from 266 to 597 million tokens,
+77–174× less than LEMUR’s, which grows from 134 to 312 GiB.
+Fine-grained filtering brings its own challenges. Built from
+prior components, Chimera-CPU reaches only 1.7–4.7× LEMUR’s
+throughput in DRAM and falls to 0.6× on HotpotQA with all tiers on
+SSD (Table 4). Its merge takes 18 of 43 ms per query on MS MARCO,
+which MARS’s partitioned reduction cuts to 2.3 ms (one query per
+core). On SSD, HotpotQA needs the most candidates (𝐾doc = 5,200
+versus 1,800–3,200), and their scattered records cost about 7,400
+requests per query. Similarity order cuts this to about 4,600, and
+with page-mates, missing-token fill, and MARS’s CPU execution,
+HotpotQA’s all-SSD throughput rises to 1.9× LEMUR’s, and to
+2.0× with uncertainty-guided reranking (Table 6). Sections 7.3–7.5
+measure each technique’s contribution to the speedup.
+Matched relevance. Against human judgments, the speedup is
+even larger. We select LEMUR’s fastest setting within 0.01 of exhaus-
+tive MaxSim’s judged relevance. At settings that match it, all-SSD
+MARS delivers 4.1–14.0× LEMUR’s throughput (Table 5). LEMUR’s
+LEMUR
+WARP-XTR
+MARS all-SSD
+Corpus
+QPS Speedup Rel.
+QPS Speedup Rel.
+QPS Speedup Rel.
+LoTTE
+1,774
+1.0×
+0.69
+193
+0.1×
+0.67
+7,331
+4.1×
+0.69
+HotpotQA
+349
+1.0×
+0.66
+288
+0.8×
+0.61
+4,893
+14.0×
+0.66
+MS MARCO 1,414
+1.0×
+0.39
+245
+0.2×
+0.37
+9,937
+7.0×
+0.39
+Table 5: Throughput and relevance. All-SSD MARS matches
+or exceeds LEMUR’s relevance; speedups are over LEMUR.
+throughput barely changes with the easier target, from 334 to 349
+queries per second on HotpotQA, whereas MARS’s cost scales with
+how much it searches: matching LEMUR’s nDCG@10 takes 8 leaves
+per query token instead of 81, which significantly reduces search
+time. WARP, with its native XTR encoder, reaches slightly lower
+relevance on every corpus at 0.1–0.8× LEMUR’s throughput.
+7.3
+CPU Execution
+Figure 5 crosses three scoring kernels (AVX-512, as in Chimera-
+CPU; VNNI; and AMX) with three ways to merge token matches
+into document scores: WARP’s two-stage sorted-list merge [50],
+dense arrays indexed by document ID as in Chimera, and MARS’s
+partitioned reduction. All run at fixed search settings with all tiers
+in DRAM. Together, AMX and partitioned reduction cut Chimera-
+CPU’s mean query latency by 4.5–5.5× across the three corpora.
+Faster scoring exposes reduction. With dense arrays, AMX low-
+ers query latency, making the merge the most expensive step: its
+share of query time grows from 22–42% under AVX-512 to 64–77%
+under AMX across the three corpora (Figure 5). A slow merge also
+hides differences between kernels: VNNI delivers 82–93% of AMX’s
+throughput with dense arrays, but only 60–73% with partitioned re-
+duction. Dense arrays beat the sorted-list merge on all three corpora
+by avoiding intermediate lists.
+Partitioning keeps reduction in cache. MARS groups matches
+by document range (Section 4.1), so each range’s updates fit in a
+cache-sized array and one pass computes the maxima and sums.
+On LoTTE, this lowers latency from 22 to 9.2 ms, about 60% below
+dense arrays; on HotpotQA and MS MARCO, it cuts latency by more
+than half, while the merge falls to 1.7–4.0 ms per query. Partitioning
+matches during the scan costs 0.5–1.3 ms per query, which shortens
+the merge by 12–26 ms. Profiled with one query per core, partitioned
+reduction incurs 19–29× fewer L2 misses and 34–67× fewer last-
+level cache misses than dense arrays. Computing the maxima and
+sums in one pass rather than two shortens the merge by 11–27%.
+9
+
+
+LoTTE
+HotpotQA
+MS MARCO
+Recall@100 ≥
+0.95
+0.99
+0.95
+0.99
+0.95
+0.99
+Chimera-CPU
+1.00
+1.00
+1.00
+1.00
+1.00
+1.00
++ AMX, partitioned reduction
+1.29
+1.26
+1.25
+1.04
+1.19
+1.39
++ similarity order
+1.43
+1.42
+1.52
+1.40
+1.43
+1.61
++ page-mates
+1.43
+1.41
+2.33
+1.53
+1.74
+1.76
++ missing-token fill
+1.54
+1.63
+2.88
+2.12
+1.88
+1.99
++ adaptive shortlist
+1.58
+1.74
+2.99
+2.21
+2.08
+2.16
++ progressive reranking
+1.71
+1.87
+3.12
+2.31
+2.18
+2.26
+Table 6: Cumulative throughput speedup over all-SSD
+Chimera-CPU (first row). Each row adds one technique; bold
+marks MARS’s default configuration.
+Technique
+LoTTE
+HotpotQA
+MS MARCO
+Adaptive
+shortlist
+Progressive
+reranking
+Read
+(MB)
+QPS
+Read
+(MB)
+QPS
+Read
+(MB)
+QPS
+✗
+✗
+7.5
+2,448
+14.4
+1,367
+6.3
+2,268
+✓
+✗
+6.9
+2,954
+11.5
+1,510
+4.4
+2,909
+✓
+✓
+4.5
+3,078
+7.3
+1,498
+2.9
+2,812
+Table 7: Reranking in the hybrid at Recall@100 ≥0.99.
+7.4
+SSD Placement
+Table 6 adds MARS’s techniques one at a time to all-SSD Chimera-
+CPU, tuning each to the same recall target; together they deliver
+1.7–3.1× its throughput at Recall@100 ≥0.95 and 1.9–2.3× at 0.99.
+Faster CPU work raises delivered bandwidth. On LoTTE at the
+0.95 setting, MARS’s CPU execution leaves Chimera-CPU’s reads
+unchanged, yet raises delivered bandwidth from 14.7 to 18.9 GB/s
+and throughput by 29%, because each worker spends less time
+computing between reads. Across the corpora and targets, the CPU
+changes alone raise all-SSD throughput by 4–39%.
+Similarity order cuts SSD requests. Across all three corpora,
+ordering both IVF leaves and document records by similarity at
+fixed settings for Recall@100 of 0.99 reduces SSD requests by 23–
+39% and bytes read by 3–9%, raising throughput by 12–26% with
+identical results. Small reads hit the drives’ request limit before
+their bandwidth limit (3.22 million 4 KiB reads per second supply
+only 13.2 of 26.4 GB/s), so fewer requests raise throughput even
+when the bytes read barely change.
+Page-mates and missing-token fill improve recall. At fixed
+settings, page-mates (Section 5) and missing-token fill (Section 4.1)
+each improve recall while changing throughput by less than 3%;
+their gains in Table 6 come when that recall lets a cheaper setting
+reach the target. They matter most on HotpotQA, which needs the
+most candidates (Section 7.2): together they raise its speedup at
+0.95 from 1.5× to 2.9×.
+7.5
+Uncertainty-Guided Reranking
+We evaluate uncertainty-guided reranking in the hybrid, where
+reranking reads residuals from SSD. Adaptive shortlisting and pro-
+gressive reranking together cut residual reads per query by 40–54%
+at Recall@100 ≥0.99 (Table 7), raising hybrid throughput 1.8–2.2×
+MARS
+Fixed shortlist
+All-DRAM MARS
+1
+2
+3
+4
+5
+6
+Drives
+0
+1k
+2k
+3k
+4k
+QPS
+LoTTE
+1
+2
+3
+4
+5
+6
+Drives
+0
+500
+1k
+1.5k
+2k
+HotpotQA
+1
+2
+3
+4
+5
+6
+Drives
+0
+1k
+2k
+3k
+4k
+MS MARCO
+Figure 6: Hybrid throughput at 0.99 Recall@100 by SSD count.
+Shading starts where MARS reaches 95% of its six-drive QPS.
+on a single drive (Figure 6); with all tiers on SSD, where filtering
+reads dominate, they add 8–16% (Table 6).
+Adaptive shortlisting reduces reads and computation. Each
+dropped candidate saves residual reads and scoring work, but drop-
+ping one that belongs in the top 𝑘lowers recall. With fixed and
+adaptive shortlists tuned separately to the same 0.99 Recall@100
+target, adaptive shortlisting reads 8–30% fewer bytes and raises
+hybrid throughput by 10–28% (Table 7).
+Progressive reranking cuts reads without losing recall. At the
+same shortlist settings, progressive reranking reads 34–37% fewer
+bytes than reading every shortlisted document’s full residual (Ta-
+ble 7). With all tiers in DRAM, reading only the high plane would
+lower Recall@100 by 1.0–1.6 points at the 0.95 target. Progressive
+reranking with𝐶low = 0.99 instead reads the low plane for 9–13% of
+shortlisted documents, stays within 0.0001 of full-code Recall@100
+at the 0.95 and 0.98 targets, and returns the same ordered top ten
+for 99.8% of queries. Of the documents whose low plane is skipped,
+at most 0.003% end up on the wrong side of the cutoff on held-out
+queries, affecting 0.3–0.4% of queries. The saved bytes raise through-
+put only when SSD throughput is the limit. In the hybrid with six
+drives, throughput is unchanged on average across the three cor-
+pora, because MARS still scores every shortlisted candidate’s high
+plane and issues extra requests for low planes.
+Uncertainty-guided reranking matters most with few drives.
+We compare MARS with a fixed shortlist that reads every candi-
+date’s full residual, each tuned separately (Figure 6). With one drive,
+both are limited by SSD throughput, and MARS reads 40–54% fewer
+residual bytes per query and serves 1.8–2.2× the queries per second.
+MARS levels off at four drives on LoTTE and HotpotQA and at two
+on MS MARCO (shaded), gaining at most 3.5% beyond that point,
+where CPU computation becomes the bottleneck.
+7.6
+Error Model Calibration
+We compare the shared-winner model (Section 6.1), whose error
+variances drive both read decisions, with two simpler variants that
+treat the errors of all terms as independent, which underestimates
+the uncertainty, or as perfectly correlated, which overestimates it
+(Figure 7). We replay both read decisions offline at each corpus’s
+all-DRAM 0.95 setting, fit error scales and settings on held-out set 1,
+and report set 2 at a 99% confidence level.
+Shared winners keep margins calibrated. For one-bit short-
+listing, both variants reduce to one constant margin, since every
+ColBERTv2 query has 32 unit-length tokens. This margin covers
+only 97.6–97.8% for queries whose top documents share many win-
+ners and up to 99.8% for those that share few. For the high plane,
+10
+
+
+Independent
+Fully correlated
+Shared winners
+Target: 99% coverage (1% miss rate)
+LoTTE HotpotQA MS MARCO
+0.0
+0.5
+1.0
+1.5
+2.0
+2.5
+Miss rate (%)
+(a) Shortlisting miss rate
+LoTTE HotpotQA MS MARCO
+0
+1
+10
+50
+Miss rate (%)
+(b) Low-bit miss rate
+LoTTE HotpotQA MS MARCO
+0
+5
+10
+15
+Extra docs (%)
+12
+14
+7
+(c) Extra shortlisted documents
+LoTTE HotpotQA MS MARCO
+0
+5
+10
+15
+Extra docs (%)
+11
+15
+6 7
+11
+15
+(d) Extra low-bit reads
+Figure 7: Error models on held-out queries. (a, b) Overall miss rate (dot) and its range across four groups ordered by winner
+sharing (ticks). (c, d) Additional documents shortlisted and read at low bits, relative to shared winners at matched recall.
+independent intervals miss far more often than 1% of the time, and
+fully correlated ones never miss because they overestimate the error.
+Shared-winner margins stay close to 99% in every group. Tuned to
+the same recall, the alternatives shortlist 7–14% more documents
+and read low bits for 6–15% more documents.
+How well the assumptions hold. For (A1), RaBitQ shows that
+its random rotation makes the one-bit estimate unbiased with a
+sharp error bound independent of the query’s direction [21]; for
+the high plane, (A1) follows from the uniform model of Section 6.3,
+which the low-bit coverage in Figure 7b tests. For (A2), covariance
+between winners is small for the high plane (1.0–2.0% of a docu-
+ment’s error variance) but not for one-bit codes (17.8–26.3%), mostly
+because similar query tokens select different but similar document
+tokens. Because the one-bit scale 𝛾is fitted to the observed errors,
+it nonetheless absorbs this covariance on average: modeling it ex-
+plicitly changes the shortlist length by less than 1% at matched
+recall, so MARS does not model it. The coverage measurements
+compare against full-code scores with their own winners, so they
+include (A3). For (A4), 𝐶shortlist of 0.99, 0.95, and 0.90 gives margins
+covering 99.0–99.1%, 95.4–95.8%, and 90.9–91.6% of the candidates
+below rank 𝑘. Computing each candidate’s own 𝑉𝐷instead of the
+sampled ¯𝑉would need 0.4–2.2% more candidates at matched recall.
+7.7
+Unseen Queries
+To evaluate whether settings tuned on past queries hold for new
+ones, we tune all-SSD MARS on held-out set 1 (Table 3), selecting for
+each corpus and target the fastest setting whose mean Recall@100
+exceeds the target by at least two standard errors, and measure
+Recall@100 on the disjoint set 2. MARS met five of six targets,
+reaching 0.951–0.955 at 0.95 on all three corpora and 0.981–0.982
+at 0.98 on LoTTE and MS MARCO; on HotpotQA, its 0.98 setting
+reached 0.979. The two-standard-error margin thus transfers well.
+7.8
+Scaling and Latency
+All-SSD throughput scales with drives. We spread the index
+across one to six drives and keep the search settings fixed at the
+0.99 recall target (Figure 8, left). With all tiers on SSD, six drives
+deliver 4.5–5.3× the throughput of one, reading 19.6–22.6 GB/s.
+Tail latency stays under 100 ms under load. With all tiers on
+SSD and Poisson arrivals at 50% and 80% of capacity, p99 latency
+including queueing is 14.6–36.7 ms and 23.1–55.5 ms (Figure 8, mid-
+dle); at full load, it reaches 32.6–93.0 ms.
+Single-query latency drops to a few milliseconds. With all tiers
+in DRAM, at MARS’s tuned 0.95 setting and one query at a time,
+LoTTE
+HotpotQA
+MS MARCO
+1
+2
+3
+4
+5
+6
+SSDs
+1×
+2×
+4×
+6×
+Speedup
+linear
+All-SSD scaling
+50
+80
+Full
+Load (%)
+0
+25
+50
+75
+100
+ms
+All-SSD p99
+1
+2
+4
+8 16 32
+Cores per query
+0
+4
+8
+12
+Latency (ms)
+All-DRAM latency
+Figure 8: Left to right: all-SSD speedup over one SSD, all-SSD
+p99 latency by load, and all-DRAM single-query latency.
+0
+1k
+2k
+QPS
+Wikipedia
+2,193
+670
+348
+55
+0
+1k
+2k
+MS MARCO v2
+1,884
+718
+298
+38
+MARS hybrid
+MARS all-SSD
+Chimera-CPU all-SSD
+PLAID
+Figure 9: Throughput on larger corpora, Recall@100 ≥0.95.
+16 cores per query lower average latency to 1.2–2.3 ms (Figure 8,
+right); more cores barely help, since routing and merging dominate.
+7.9
+Larger Corpora
+We test whether the gains from MARS hold on the two largest cor-
+pora in PLAID’s evaluation [48], with Wikipedia (21.0 M documents,
+2.56 B tokens) and MS MARCO v2 (138 M documents, 7.93 B tokens),
+whose indexes use 4,096 and 8,192 coarse clusters with 2.1 M and
+8.4 M IVF leaves. With every tier on SSD, MARS serves 670 and 718
+queries per second with only 4.1 and 13.9 GiB of DRAM (Figure 9).
+This is 1.9× and 2.4× the throughput of all-SSD Chimera-CPU, in
+line with the 1.7–3.1× on the three smaller corpora (Table 4), and
+12× and 19× that of PLAID, which keeps its Wikipedia index in
+324 GiB of DRAM and memory-maps its MS MARCO v2 index from
+the same drives. The filtering tiers fit in DRAM on both corpora, but
+MS MARCO v2’s 1.1 TiB residual tier exceeds the server’s 768 GiB
+(Table 8). With them in DRAM, the hybrid raises throughput further
+to 2,193 and 1,884 queries per second, 3.3× and 2.6× all-SSD MARS,
+with 112 and 340 GiB of peak DRAM. On these corpora, reaching
+the same recall takes more work: each query token scans about
+three times as many IVF leaves as on MS MARCO, and token-level
+filtering accounts for 76% and 85% of the extra query time, while
+reranking time barely grows. LEMUR is omitted in this evaluation
+because its FP32 vectors (1.2 and 3.7 TiB) exceed our DRAM.
+7.10
+Index Size and Construction Cost
+Table 8 shows the index size and construction cost across corpora.
+The index construction time and peak memory scale with corpus
+11
+
+
+Index size
+Construction
+Corpus
+Router
+Filter
+Rerank
+Total
+Time
+Memory
+LoTTE
+0.13 GiB
+12 GiB
+36 GiB
+49 GiB
+179 s
+16 GiB
+HotpotQA
+0.13 GiB
+12 GiB
+42 GiB
+54 GiB
+197 s
+19 GiB
+MS MARCO
+0.13 GiB
+25 GiB
+85 GiB
+110 GiB
+380 s
+36 GiB
+Wikipedia
+0.49 GiB
+107 GiB
+336 GiB
+444 GiB
+1,714 s
+143 GiB
+MS MARCO v2
+1.95 GiB
+297 GiB
+1.1 TiB
+1.4 TiB
+6,972 s
+483 GiB
+Table 8: On-disk index size and construction cost.
+size. The filtering tiers take 21–25% of each index and the router
+under 0.3%. The filtering tiers set the DRAM cost of the hybrid,
+whereas all-SSD MARS keeps only the router, metadata, and buffers
+in DRAM. Construction time from precomputed ColBERTv2 em-
+beddings covers hierarchical k-means, RaBitQ encoding, similarity
+reordering, and writing to disk. Peak DRAM during construction
+stays about a third of the index size because MARS streams the
+embeddings and keeps intermediate residuals on SSD.
+8
+RELATED WORK
+Multi-vector engines. MARS targets fine-grained multi-vector
+retrieval on CPUs, including when the filtering index resides on
+SSD. Chimera and MARS both use one-bit token codes for token-
+and document-level filtering [9]. Chimera accelerates these stages
+on a GPU. VecFlow-Chamfer [40] runs multi-vector search on GPU
+superchips, and GIGP+ [6] splits it between the CPU and the GPU.
+ESPN, STELLAR, and ColBERT-serve fetch reranking embeddings
+from disk [23, 25, 53]. MARS can also serve its filtering index from
+SSD, including the inverted lists scanned for token matches and
+the document records read to refine candidates (Table 1).
+Other engines differ in what they search to find candidates. Some
+use token centroids [5, 39, 42, 48] or score tokens in the probed
+lists [50]. Others search a graph over documents [56], represent
+each document by a single vector [12, 26], or estimate token-set
+similarity with locality-sensitive hashing [16]. ConstBERT fixes
+the number of vectors per document [38], and FLINT pools both
+query and document vectors to a fixed budget [24]. These models
+reduce the number of vectors produced by the encoder, while MARS
+reduces the cost of searching those vectors.
+Token scoring. Prior work maps vector comparisons to matrix
+products on GPUs [28], tensor cores [36], and Intel AMX [10, 31].
+For MaxSim, Flash-MaxSim and TileMaxSim retain each query
+token’s best match as they score tiles of floating-point embeddings
+on GPUs [44, 51]. CPU scan kernels for product quantization and
+RaBitQ score compressed codes one query vector at a time [1, 2, 19,
+21, 27]. MARS unpacks a block of document codes once, reuses it
+across query tokens on AMX, and keeps per-token maxima.
+Document-score aggregation. Section 4.1 contrasts MARS with
+WARP’s sorted-list merge [50] and dense document arrays [9]. Data-
+base aggregation and joins partition to keep updates local [7, 41, 43],
+though a global hash table can also be competitive [65]; MARS par-
+titions during the IVF scan and fuses maxima and sums.
+SSD-resident vector search. DiskANN, SPANN, and their suc-
+cessors serve single-vector indexes from SSD, keeping compressed
+vectors or centroids in DRAM [8, 22, 54, 64]. Starling stores nodes
+that are neighbors in its search graph in the same disk block [60];
+MARS keeps even its filtering codes on SSD and places records by
+Chamfer similarity between documents, using a nearest-neighbor
+graph built only for placement (Section 5).
+Selective precision and rerank depth. Prior work on database
+scans compares the most significant bits or bytes first and skips
+the rest when those alone determine the result [18, 35]. KatoANN
+computes full 16-bit distances on AMX only for codes that survive a
+high-byte pass [10]. RaBitQ-SSD uses a bound derived from RaBitQ
+codes to avoid SSD reads on single-vector search [21, 63]. MARS’s
+shared-winner model (Section 6.1) accounts for the covariance in
+MaxSim scoring when deciding which candidates need residuals
+and low-order bits.
+9
+DISCUSSION AND FUTURE WORK
+Fine-grained filtering reduces the documents fetched for reranking,
+but the CPU must first turn token matches into document scores.
+Partitioned document-score reduction and MaxSim scoring on ma-
+trix units cut that work, raising all-SSD throughput on LoTTE by
+29% at the same bytes read. Once the CPU was faster, the drives mat-
+tered more: across the three corpora at 0.99 Recall@100, similarity-
+based placement cut SSD requests by 23–39%, and uncertainty-
+guided reranking cut residual bytes by 40–54%, guided by shared-
+winner margins that stay close to their 99% target where simpler
+error models miss or read 6–15% more.
+Against five state-of-the-art in-memory engines on three Col-
+BERTv2 corpora at Recall@100 ≥0.95, MARS with its whole index
+on SSD achieved up to 7.9× (4.4× on geometric mean) the through-
+put of the fastest engine while using 77–174× less DRAM, with
+p99 latency below 100 ms even at full load; its throughput grows
+4.5–5.3× from one to six SSDs, and settings tuned on past queries
+held on new ones. With its whole index in DRAM, it achieved up to
+30× (20×), and with only its one-bit codes in DRAM, it retained 81%
+of that throughput on geometric mean with 29% of the memory on
+average. On two larger corpora, all-SSD MARS held its speedup,
+achieving 12× the throughput of in-memory PLAID on Wikipedia
+and 19× that of disk-resident PLAID on MS MARCO v2.
+Limitations and future work. First, MARS orders its records of-
+fline. New documents can be appended out of order without chang-
+ing results, but they cost extra reads until the records are reordered;
+whether to reorder online as documents arrive or periodically in
+batches remains open. Second, IVF search remains expensive on
+larger corpora, which need many more leaves per query token at
+the same recall (Section 7.9); a token index that lowers this cost is a
+direction for future work. Third, our SSD measurements start from
+freshly written index files: under hours of continuous reads, the
+drives’ bandwidth fell until the files were rewritten, so keeping a
+deployed on-disk index fast, for example by periodic background
+rewrites, remains future work. Finally, we calibrated the shared-
+winner error model only on ColBERTv2 text embeddings (54–110
+tokens per document); whether it holds for visual document retriev-
+ers such as ColPali [17], with about a thousand patch embeddings
+per page, or STELLAR [23] remains open.
+12
+
+
+ACKNOWLEDGMENTS
+This work was partially supported by the NSF through awards IIS-
+2453461 and IIS-2615959 and CAREER award IIS-2541319, and by a
+Google DANI award. We thank Xiao Yan and Qiang Yue for their
+valuable suggestions.
+REFERENCES
+[1] Fabien André, Anne-Marie Kermarrec, and Nicolas Le Scouarnec. 2015. Cache
+Locality Is Not Enough: High-Performance Nearest Neighbor Search with Prod-
+uct Quantization Fast Scan. Proceedings of the VLDB Endowment 9, 4 (2015),
+288–299. https://doi.org/10.14778/2856318.2856324
+[2] Fabien André, Anne-Marie Kermarrec, and Nicolas Le Scouarnec. 2017. Acceler-
+ated nearest neighbor search with Quick ADC. In Proceedings of the 2017 ACM on
+International Conference on Multimedia Retrieval. Association for Computing Ma-
+chinery, New York, NY, USA, 159–166. https://doi.org/10.1145/3078971.3078992
+[3] Jens Axboe. 2019. Efficient IO with io_uring. https://kernel.dk/io_uring.pdf.
+[4] Payal Bajaj, Daniel Campos, Nick Craswell, Li Deng, Jianfeng Gao, Xiaodong
+Liu, Rangan Majumder, Andrew McNamara, Bhaskar Mitra, Tri Nguyen, Mir
+Rosenberg, Xia Song, Alina Stoica, Saurabh Tiwary, and Tong Wang. 2016.
+MS MARCO: A Human Generated MAchine Reading COmprehension Dataset.
+arXiv:1611.09268 https://arxiv.org/abs/1611.09268
+[5] Zheng Bian, Man Lung Yiu, and Bo Tang. 2025. IGP: Efficient Multi-Vector
+Retrieval via Proximity Graph Index. In Proceedings of the 48th International
+ACM SIGIR Conference on Research and Development in Information Retrieval.
+Association for Computing Machinery, New York, NY, USA, 2524–2533. https:
+//doi.org/10.1145/3726302.3730004
+[6] Zheng Bian, Man Lung Yiu, and Bo Tang. 2026.
+GIGP+: A CPU-GPU Co-
+Processing Engine for Multi-Vector Retrieval. In Proceedings of the 49th Inter-
+national ACM SIGIR Conference on Research and Development in Information
+Retrieval. Association for Computing Machinery, New York, NY, USA, 88–98.
+https://doi.org/10.1145/3805712.3809743
+[7] Peter A. Boncz, Stefan Manegold, and Martin L. Kersten. 1999. Database Ar-
+chitecture Optimized for the New Bottleneck: Memory Access. In Proceedings
+of the 25th International Conference on Very Large Data Bases (VLDB). Morgan
+Kaufmann Publishers Inc., San Francisco, CA, USA, 54–65.
+[8] Qi Chen, Bing Zhao, Haidong Wang, Mingqin Li, Chuanjie Liu, Zengzhong Li,
+Mao Yang, and Jingdong Wang. 2021. SPANN: Highly-efficient Billion-scale
+Approximate Nearest Neighbor Search. arXiv:2111.08566 https://arxiv.org/abs/
+2111.08566
+[9] Yanqi Chen, Juelin Liu, Alexandra Meliou, and Xiao Yan. 2026. Chimera: Efficient
+Multi-Vector Retrieval via GPU–CPU Co-Processing. arXiv:2608.23553 https:
+//arxiv.org/abs/2608.23553v2
+[10] Soobin Cho and Gyuyeong Kim. 2026. KatoANN: Enabling Near-Exact Vector
+Search at the Speed of Lossy Scans with CPU Matrix Engines. arXiv:2610.27508
+https://arxiv.org/abs/2610.27508
+[11] Gabrielle Cohn, Rohan Gumaste, Minh Hoang, and Vihan Lakshman. 2026. Pro-
+toCol: Late Interaction Retrieval for Protein Homolog Search. arXiv:2605.29158
+https://arxiv.org/abs/2605.29158 ICML 2026 Workshop on Generative and
+Agentic AI for Biology.
+[12] Laxman Dhulipala, Majid Hadian, Rajesh Jayaram, Jason Lee, and Vahab Mir-
+rokni. 2024. MUVERA: Multi-Vector Retrieval via Fixed Dimensional Encodings.
+arXiv:2405.19504 https://arxiv.org/abs/2405.19504
+[13] Laxman Dhulipala, Igor Kabiljo, Brian Karrer, Giuseppe Ottaviano, Sergey
+Pupyrev, and Alon Shalita. 2016. Compressing Graphs and Indexes with Recursive
+Graph Bisection. In Proceedings of the 22nd ACM SIGKDD International Conference
+on Knowledge Discovery and Data Mining. Association for Computing Machinery,
+New York, NY, USA, 1535–1544. https://doi.org/10.1145/2939672.2939862
+[14] Wei Dong, Moses Charikar, and Kai Li. 2011. Efficient K-Nearest Neighbor
+Graph Construction for Generic Similarity Measures. In Proceedings of the 20th
+International Conference on World Wide Web (WWW). Association for Computing
+Machinery, New York, NY, USA, 577–586. https://doi.org/10.1145/1963405.1963
+487
+[15] Elastic. 2025. Rank Vectors Field Type. https://www.elastic.co/docs/reference/
+elasticsearch/mapping-reference/rank-vectors Elasticsearch documentation;
+preview since 9.0; accessed 2026-11-01.
+[16] Joshua Engels, Benjamin Coleman, Vihan Lakshman, and Anshumali Shrivastava.
+2023. DESSERT: An Efficient Algorithm for Vector Set Search with Vector Set
+Queries. In Advances in Neural Information Processing Systems, Vol. 36. Curran
+Associates, Inc., Red Hook, NY, USA, 67972–67992. https://doi.org/10.52202/075
+280-2974
+[17] Manuel Faysse, Hugues Sibille, Tony Wu, Bilel Omrani, Gautier Viaud, Céline
+Hudelot, and Pierre Colombo. 2025. ColPali: Efficient Document Retrieval with
+Vision Language Models. In Proceedings of the International Conference on Learn-
+ing Representations (ICLR). OpenReview.net. arXiv:2407.01449.
+[18] Ziqiang Feng, Eric Lo, Ben Kao, and Wenjian Xu. 2015. ByteSlice: Pushing
+the Envelop of Main Memory Data Processing with a New Storage Layout.
+In Proceedings of the ACM SIGMOD International Conference on Management
+of Data. Association for Computing Machinery, New York, NY, USA, 31–46.
+https://doi.org/10.1145/2723372.2747642
+[19] Jianyang Gao, Yutong Gou, Yuexuan Xu, Yongyi Yang, Cheng Long, and Raymond
+Chi-Wing Wong. 2024. Practical and Asymptotically Optimal Quantization of
+High-Dimensional Vectors in Euclidean Space for Approximate Nearest Neighbor
+Search. arXiv:2409.09913 https://arxiv.org/abs/2409.09913
+[20] Jianyang Gao, Yutong Gou, Yuexuan Xu, Yongyi Yang, Cheng Long, and Raymond
+Chi-Wing Wong. 2026. RaBitQ-Library. https://github.com/VectorDB-NTU/Ra
+BitQ-Library. GitHub repository.
+[21] Jianyang Gao and Cheng Long. 2024. RaBitQ: Quantizing High-Dimensional
+Vectors with a Theoretical Error Bound for Approximate Nearest Neighbor
+Search. arXiv:2405.12497 https://arxiv.org/abs/2405.12497
+[22] Hao Guo and Youyou Lu. 2025. Achieving Low-Latency Graph-Based Vector
+Search via Aligning Best-First Search Algorithm with SSD. In 19th USENIX
+Symposium on Operating Systems Design and Implementation (OSDI 25). USENIX
+Association, Boston, MA, 171–186. https://www.usenix.org/conference/osdi25
+/presentation/guo
+[23] Yuxiang Guo, Zhonghao Hu, Yuren Mao, Yuhang Liu, Congcong Ge, Xiaolu
+Zhang, Jun Zhou, and Yunjun Gao. 2026. Stellar: Scalable Multimodal Document
+Retrieval for Natural Language Queries. arXiv:2606.19960 https://arxiv.org/abs/
+2606.19960
+[24] Himank Handa, Negar Arabzadeh, and Matei Zaharia. 2026. FLINT: Fixed-budget
+Late Interaction. arXiv:2610.27273 https://arxiv.org/abs/2610.27273
+[25] Kaili Huang, Thejas Venkatesh, Uma Dingankar, Antonio Mallia, Daniel Campos,
+Jian Jiao, Christopher Potts, Matei Zaharia, Kwabena Boahen, Omar Khattab,
+Saarthak Sarup, and Keshav Santhanam. 2025. ColBERT-Serve: Efficient Multi-
+Stage Memory-Mapped Scoring. In Advances in Information Retrieval (ECIR)
+(Lecture Notes in Computer Science), Vol. 15575. Springer Nature Switzerland,
+Cham, Switzerland, 21–30. https://doi.org/10.1007/978-3-031-88717-8_3
+[26] Elias Jääsaari, Ville Hyvönen, and Teemu Roos. 2026. LEMUR: Learned Multi-
+Vector Retrieval. arXiv:2601.21853 https://arxiv.org/abs/2601.21853
+[27] Hervé Jégou, Matthijs Douze, and Cordelia Schmid. 2011. Product quantization
+for nearest neighbor search. IEEE transactions on pattern analysis and machine
+intelligence 33, 1 (2011), 117–128.
+[28] Jeff Johnson, Matthijs Douze, and Hervé Jégou. 2021. Billion-Scale Similarity
+Search with GPUs. IEEE Transactions on Big Data 7, 3 (2021), 535–547.
+[29] Vladimir Karpukhin, Barlas Oguz, Sewon Min, Patrick Lewis, Ledell Wu, Sergey
+Edunov, Danqi Chen, and Wen-tau Yih. 2020. Dense Passage Retrieval for Open-
+Domain Question Answering. In Proceedings of the 2020 Conference on Empirical
+Methods in Natural Language Processing (EMNLP). Association for Computational
+Linguistics, Online, 6769–6781.
+https://doi.org/10.18653/v1/2020.emnlp-
+main.550
+[30] Omar Khattab and Matei Zaharia. 2020. ColBERT: Efficient and Effective Passage
+Search via Contextualized Late Interaction over BERT. arXiv:2004.12832 https:
+//arxiv.org/abs/2004.12832
+[31] Minho Kim, Houxiang Ji, Jaeyoung Kang, Hwanjun Lee, Daehoon Kim, and
+Nam Sung Kim. 2025. CABANA: Cluster-Aware Query Batching for Accelerating
+Billion-Scale ANNS with Intel AMX. IEEE Computer Architecture Letters 24, 2
+(2025), 289–292. https://doi.org/10.1109/LCA.2025.3596970
+[32] Giorgos Kordopatis-Zilos, Symeon Papadopoulos, Ioannis Patras, and Ioannis
+Kompatsiaris. 2019. ViSiL: Fine-Grained Spatio-Temporal Video Similarity Learn-
+ing. In Proceedings of the IEEE/CVF International Conference on Computer Vision
+(ICCV). IEEE, Piscataway, NJ, USA, 6351–6360.
+[33] Jinhyuk Lee, Zhuyun Dai, Sai Meher Karthik Duddu, Tao Lei, Iftekhar Naim,
+Ming-Wei Chang, and Vincent Zhao. 2023. Rethinking the Role of Token Retrieval
+in Multi-Vector Retrieval. In Advances in Neural Information Processing Systems,
+Vol. 36. Curran Associates, Inc., Red Hook, NY, USA, 15384–15405.
+https:
+//doi.org/10.52202/075280-0677
+[34] Chao Li, Zhiyuan Liu, Mengmeng Wu, Yuchi Xu, Huan Zhao, Pipei Huang,
+Guoliang Kang, Qiwei Chen, Wei Li, and Dik Lun Lee. 2019. Multi-interest
+network with dynamic routing for recommendation at Tmall. In Proceedings of
+the 28th ACM international conference on information and knowledge management.
+2615–2623.
+[35] Yinan Li and Jignesh M. Patel. 2013. BitWeaving: Fast Scans for Main Memory
+Data Processing. In Proceedings of the ACM SIGMOD International Conference
+on Management of Data. Association for Computing Machinery, New York, NY,
+USA, 289–300. https://doi.org/10.1145/2463676.2465322
+[36] Zihan Liu, Wentao Ni, Jingwen Leng, Yu Feng, Cong Guo, Quan Chen, Chao
+Li, Minyi Guo, and Yuhao Zhu. 2024. JUNO: Optimizing High-Dimensional
+Approximate Nearest Neighbour Search with Sparsity-Aware Algorithm and Ray-
+Tracing Core Mapping. In Proceedings of the 29th ACM International Conference on
+Architectural Support for Programming Languages and Operating Systems, Volume
+2 (ASPLOS). Association for Computing Machinery, New York, NY, USA, 549–565.
+https://doi.org/10.1145/3620665.3640360
+13
+
+
+[37] Xueguang Ma, Liang Wang, Nan Yang, Furu Wei, and Jimmy Lin. 2024. Fine-
+Tuning LLaMA for Multi-Stage Text Retrieval. In Proceedings of the 47th Inter-
+national ACM SIGIR Conference on Research and Development in Information
+Retrieval. Association for Computing Machinery, New York, NY, USA, 2421–2425.
+https://doi.org/10.1145/3626772.3657951
+[38] Sean MacAvaney, Antonio Mallia, and Nicola Tonellotto. 2025. Efficient Constant-
+Space Multi-Vector Retrieval. arXiv:2504.01818 https://arxiv.org/abs/2504.01818
+[39] Silvio Martinico, Franco Maria Nardini, Cosimo Rulli, and Rossano Venturini.
+2026. Efficient Multivector Retrieval with Token-Aware Clustering and Hi-
+erarchical Indexing. In Proceedings of the 49th International ACM SIGIR Con-
+ference on Research and Development in Information Retrieval (SIGIR). Asso-
+ciation for Computing Machinery, New York, NY, USA, 3982–3987.
+https:
+//doi.org/10.1145/3805712.3809927
+[40] Chenghao Mo, Ben Karsin, Philip Adams, and Minjia Zhang. 2026. VecFlow-
+Chamfer: A GPU-based Data Management System for High-Performance Multi-
+Vector Search on Superchips. Proceedings of the ACM on Management of Data 4,
+1, Article 92 (2026). https://doi.org/10.1145/3786706
+[41] Ingo Müller, Peter Sanders, Arnaud Lacurie, Wolfgang Lehner, and Franz Färber.
+2015. Cache-Efficient Aggregation: Hashing Is Sorting. In Proceedings of the 2015
+ACM SIGMOD International Conference on Management of Data. Association for
+Computing Machinery, New York, NY, USA, 1123–1136. https://doi.org/10.1145/
+2723372.2747644
+[42] Franco Maria Nardini, Cosimo Rulli, and Rossano Venturini. 2024. Efficient
+Multi-Vector Dense Retrieval Using Bit Vectors. arXiv:2404.02805 https://arxiv.
+org/abs/2404.02805
+[43] Orestis Polychroniou and Kenneth A. Ross. 2014. A Comprehensive Study of
+Main-Memory Partitioning and Its Application to Large-Scale Comparison- and
+Radix-Sort. In Proceedings of the 2014 ACM SIGMOD International Conference
+on Management of Data. Association for Computing Machinery, New York, NY,
+USA, 755–766. https://doi.org/10.1145/2588555.2610522
+[44] Roi Pony, Daniel Ezer, Adi Raz Goldfarb, Idan Friedman, Oshri Naparstek, and Udi
+Barzelay. 2026. FLASH-MAXSIM: IO-Aware Fused Kernels for Late-Interaction
+Retrieval. arXiv:2605.29517 https://arxiv.org/abs/2605.29517
+[45] Qdrant. 2024. Multivector Representations for Reranking in Qdrant.
+https:
+//qdrant.tech/documentation/tutorials-search-engineering/using-multivector-
+representations/ Qdrant documentation; accessed 2026-11-01.
+[46] Qdrant. 2026. PubMed-MV. Hugging Face Datasets. https://huggingface.co/dat
+asets/Qdrant/PubMed-MV
+[47] Arun Reddy, Alexander Martin, Eugene Yang, Andrew Yates, Kate Sanders, Ken-
+ton Murray, Reno Kriz, Celso M. de Melo, Benjamin Van Durme, and Rama
+Chellappa. 2025. Video-ColBERT: Contextualized Late Interaction for Text-
+to-Video Retrieval. In Proceedings of the IEEE/CVF Conference on Computer Vi-
+sion and Pattern Recognition (CVPR). IEEE, Piscataway, NJ, USA, 19691–19701.
+https://doi.org/10.1109/CVPR52734.2025.01834
+[48] Keshav Santhanam, Omar Khattab, Christopher Potts, and Matei Zaharia. 2022.
+PLAID: An Efficient Engine for Late Interaction Retrieval. arXiv:2205.09707
+https://arxiv.org/abs/2205.09707
+[49] Keshav Santhanam, Omar Khattab, Jon Saad-Falcon, Christopher Potts, and Matei
+Zaharia. 2022. ColBERTv2: Effective and Efficient Retrieval via Lightweight Late
+Interaction. In Proceedings of the 2022 Conference of the North American Chapter
+of the Association for Computational Linguistics: Human Language Technologies.
+Association for Computational Linguistics, Seattle, United States, 3715–3734.
+https://doi.org/10.18653/v1/2022.naacl-main.272
+[50] Jan Luca Scheerer, Matei Zaharia, Christopher Potts, Gustavo Alonso, and
+Omar Khattab. 2025. WARP: An Efficient Engine for Multi-Vector Retrieval.
+arXiv:2501.17788 https://arxiv.org/abs/2501.17788
+[51] Ashutosh Sharma. 2026. TileMaxSim: IO-Aware GPU MaxSim Scoring with
+Dimension Tiling and Fused Product Quantization. arXiv:2606.26439 https:
+//arxiv.org/abs/2606.26439
+[52] Wann-Yun Shieh, Tien-Fu Chen, Jean Jyh-Jiun Shann, and Chung-Ping Chung.
+2003. Inverted File Compression through Document Identifier Reassignment.
+Information Processing & Management 39, 1 (2003), 117–131. https://doi.org/10.1
+016/S0306-4573(02)00020-1
+[53] Susav Shrestha, Narasimha Reddy, and Zongwang Li. 2023. ESPN: Memory-
+Efficient Multi-Vector Information Retrieval. arXiv:2312.05417 https://arxiv.org/
+abs/2312.05417
+[54] Suhas Jayaram Subramanya, Fnu Devvrit, Harsha Vardhan Simhadri, Ravishankar
+Krishnawamy, and Rohan Kadekodi. 2019. DiskANN: Fast Accurate Billion-point
+Nearest Neighbor Search on a Single Node. In Advances in Neural Information
+Processing Systems, Vol. 32. Curran Associates, Inc., Red Hook, NY, USA, 13748–
+13758. https://proceedings.nips.cc/paper_files/paper/2019/hash/09853c7fb1d3f
+8ee67a61b6bf4a7f8e6-Abstract.html
+[55] Nandan Thakur, Nils Reimers, Andreas Rücklé, Abhishek Srivastava, and Iryna
+Gurevych. 2021. BEIR: A Heterogeneous Benchmark for Zero-shot Evaluation of
+Information Retrieval Models. In Proceedings of the Neural Information Processing
+Systems Track on Datasets and Benchmarks, Vol. 1. Curran Associates, Inc., Red
+Hook, NY, USA, 1–16. https://datasets-benchmarks-proceedings.neurips.cc/pap
+er/2021/hash/65b9eea6e1cc6bb9f0cd2a47751a186f-Abstract-round2.html
+[56] Yao Tian, Zhoujin Tian, Xi Zhao, Ruiyuan Zhang, and Xiaofang Zhou. 2026.
+GEM: A Native Graph-based Index for Multi-Vector Retrieval. arXiv:2603.20336
+https://arxiv.org/abs/2603.20336
+[57] Manolis M. Tsangaris and Jeffrey F. Naughton. 1991. A Stochastic Approach
+for Clustering in Object Bases. In Proceedings of the ACM SIGMOD International
+Conference on Management of Data. Association for Computing Machinery, New
+York, NY, USA, 12–21. https://doi.org/10.1145/115790.115792
+[58] Alberto Villarreal. 2024. Code Sample: Intel Advanced Matrix Extensions (Intel
+AMX)—Intrinsics Functions.
+https://www.intel.com/content/www/us/en/
+developer/articles/code-sample/advanced-matrix-extensions-intrinsics-
+functions.html Intel developer documentation; accessed 2026-10-16.
+[59] Liang Wang, Nan Yang, Xiaolong Huang, Linjun Yang, Rangan Majumder, and
+Furu Wei. 2024. Improving Text Embeddings with Large Language Models. In
+Proceedings of the 62nd Annual Meeting of the Association for Computational
+Linguistics (Volume 1: Long Papers). Association for Computational Linguistics,
+Bangkok, Thailand, 11897–11916. https://doi.org/10.18653/v1/2024.acl-long.642
+[60] Mengzhao Wang, Weizhi Xu, Xiaomeng Yi, Songlin Wu, Zhangyang Peng, Xi-
+angyu Ke, Yunjun Gao, Xiaoliang Xu, Rentong Guo, and Charles Xie. 2024.
+Starling: An I/O-Efficient Disk-Resident Graph Index Framework for High-
+Dimensional Vector Similarity Search on Data Segment.
+arXiv:2401.02116
+https://arxiv.org/abs/2401.02116
+[61] Weaviate. 2025. Multi-Vector Embeddings. https://docs.weaviate.io/weaviate/tu
+torials/multi-vector-embeddings Weaviate documentation; since version 1.29;
+accessed 2026-11-01.
+[62] Orion Weller, Michael Boratko, Iftekhar Naim, and Jinhyuk Lee. 2026. On the
+Theoretical Limitations of Embedding-Based Retrieval. In Proceedings of the
+International Conference on Learning Representations (ICLR). OpenReview.net.
+arXiv:2508.21038 https://arxiv.org/abs/2508.21038
+[63] Yuexuan Xu, Jianyang Gao, Michael Norris, Alibek Zhakubayev, Pankaj Singh,
+Junjie Qi, Matthijs Douze, and Cheng Long. 2026. RaBitQ-SSD: Split Codes
+and Pipelined I/O for SSD-Resident Vector Search.
+arXiv:2610.02652 https:
+//arxiv.org/abs/2610.02652
+[64] Yuming Xu, Hengyu Liang, Jin Li, Shuotao Xu, Qi Chen, Qianxi Zhang, Cheng Li,
+Ziyue Yang, Fan Yang, Yuqing Yang, et al. 2023. SPFresh: Incremental In-Place
+Update for Billion-Scale Vector Search. In Proceedings of the 29th Symposium on
+Operating Systems Principles. Association for Computing Machinery, New York,
+NY, USA, 545–561.
+[65] Daniel Xue and Ryan Marcus. 2025. Global Hash Tables Strike Back! An Analysis
+of Parallel GROUP BY Aggregation. Proceedings of the VLDB Endowment 19, 3
+(2025), 523–535. https://doi.org/10.14778/3778092.3778110
+[66] Zhilin Yang, Peng Qi, Saizheng Zhang, Yoshua Bengio, William W. Cohen, Ruslan
+Salakhutdinov, and Christopher D. Manning. 2018. HotpotQA: A Dataset for
+Diverse, Explainable Multi-hop Question Answering. In Proceedings of the 2018
+Conference on Empirical Methods in Natural Language Processing. Association for
+Computational Linguistics, Brussels, Belgium, 2369–2380. https://doi.org/10.186
+53/v1/D18-1259
+14

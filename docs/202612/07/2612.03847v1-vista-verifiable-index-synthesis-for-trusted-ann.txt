@@ -1,0 +1,1445 @@
+VISTA: Veriﬁable Index Synthesis for Trusted ANN
+Zipeng Qiu1,∗, Chenyue Li1,∗, Fengmei Jin1, Binhang Yuan1,†
+1HKUST, Hong Kong, China
+∗Equal contribution, †Corresponding author
+Abstract
+Zero-knowledge (ZK) proofs can be used by a vector-search service to verify approximate nearest-
+neighbor (ANN) search over a committed index without revealing private vectors. However, these
+query proofs do not verify how the index was constructed: a provider can omit records and still pass
+every subsequent query proof. To address this gap, we present VISTA, Veriﬁable Index Synthesis for
+Trusted ANN, which enables a client to verify that a random projection forest (RPF) was faithfully con-
+structed from a committed raw database without accessing the data or rebuilding the index. Rather
+than verifying construction step by step, VISTA directly veriﬁes the resulting index by organizing
+the RPF into ﬁxed-capacity buckets: bucket proofs verify each record’s splitting constraints, while
+order-independent record summaries verify that each tree holds exactly the committed records. For
+subsequent queries, VISTA reuses the resulting construction certiﬁcate to verify routing and candi-
+date reranking, linking search results back to the committed database. On SIFT1M and GIST1M, our
+Plonky2 prototype keeps per-proof memory within server RAM, scales parallel proving by up to 6.8×,
+and keeps query proofs under 10 MiB with 0.13–2.7 s veriﬁcation. Routing via public PCA further
+lifts GIST recall, while folding its linear map into the record summary cuts construction proving work
+by up to 57%.
+Email: zqiuao@connect.ust.hk, clieh@connect.ust.hk, fmjin@ust.hk, biyuan@ust.hk
+Artifact availability: https://github.com/TabibitoQZP/zkRPF
+1
+Introduction
+Dense retrieval over embedding vectors is a standard primitive for semantic search, recommendation, and
+retrieval-augmented generation [18, 19]. At million-vector scale, providers serve queries through approxi-
+mate nearest-neighbor (ANN) indexes such as IVF-PQ, HNSW, and random projection forests (RPFs) [7, 14,
+16, 24]. When retrieval is outsourced to an untrusted service, clients need assurance that returned results
+reﬂect honest search rather than skipped, stale, or manipulated answers. Because the underlying corpus
+and embeddings are often proprietary or sensitive, they cannot simply be handed over to clients for audit-
+ing. Recent zero-knowledge (ZK) retrieval systems address query integrity by letting a provider prove that it
+executed the agreed search over a committed index without revealing private vectors [3, 15, 22, 28]. Their
+guarantee, however, is strictly index-relative: it certiﬁes the search, not the index.
+This leaves a gap, i.e., was the committed index itself built from the promised raw data? Consider a company
+that publishes a private archive of product reports and serves an ANN index over it. A user investigating a
+recurring fault relies on every released report being searchable. If the provider silently drops failure reports
+during indexing, builds the new index from a stale snapshot, or biases how records are partitioned, every
+subsequent query proof still veriﬁes. We therefore study the construction-audit problem: given a committed
+raw database snapshot, public construction rules, and a published ANN index, prove that the index was built
+faithfully from that snapshot against a malicious provider that may drop, substitute, duplicate, or misplace
+1
+arXiv:2612.03847v1  [cs.DB]  2 Dec 2026
+
+
+1 Fix inputs
+2 Build and commit index
+3 Prove and verify
+Raw snapshot, partitioned into chunks
+chunk 0
+1
+( 𝜋1, 𝑥1)
+2
+( 𝜋2, 𝑥2)
+3
+( 𝜋3, 𝑥3)
+chunk 1
+4
+( 𝜋4, 𝑥4)
+5
+( 𝜋5, 𝑥5)
+6
+( 𝜋6, 𝑥6)
+𝐶0
+chunk hash
+𝐶1
+chunk hash
+Projection setup
+digests Tproj = {𝐴}
+Chunking is independent of forest layout.
+Fixed-shape RPF (𝐻=2, 𝑆=2; one tree shown)
+𝑢0
+𝑢1
+𝑢2
+(𝑎, 𝜃, 𝑝)
+per node
+1
+⊥
+4
+2
+5
+⊥
+3
+6
+𝐶idx
+𝑅rt, 𝑅bk
+route tree
+bucket tree
+Padded leaves (hatched = ⊥); colors trace source chunks.
+Every raw record appears exactly once in each tree.
+Fixed-shape ZK tasks, executed in any order
+P1: Chunk proofs (×2)
+Open 𝐶𝑏; output 𝑃𝑏(shared)
+P2: Bucket proofs (×4)
+Check path & count;
+output summary 𝑃𝜏,𝜆
+Public verifier checks
+• Coverage, valid counts & roots (𝐶idx)
+• Preservation per tree: ∏
+𝜆𝑃𝜏,𝜆= ∏
+𝑏𝑃𝑏
+Published once; reusable by any verifier.
+Accepted 𝐶idx →reused by Query Audit (P3, P4)
+Raw chunk commitments {𝐶𝑏} feed P1
+accepted {𝐴}
+Figure 1 Overview of VISTA. Color-coded records (blue: chunk 0; orange: chunk 1) trace from raw chunks into padded
+buckets; one tree is shown. Accepted projection digests ﬁx the directions used by the builder. Chunk and bucket proofs
+connect the two layouts through record-preservation and placement checks; accepted roots are reused by query audit.
+records.
+Solving this problem yields a publicly veriﬁable construction certiﬁcate, produced once per index version and
+reusable by any subsequent client or auditor without exposing private data or requiring anyone to rebuild
+the index. Once the index is certiﬁed, the service can answer ordinary queries without generating proofs,
+while allowing clients to request query veriﬁcation on demand against the certiﬁed index. This accountability
+matters most when dense retrieval informs high-stakes decisions over proprietary corpora, such as patent,
+news, and legal search [4, 17, 20, 29].
+Auditing construction is fundamentally harder than auditing a query because construction has no locality. A
+query touches only a small set of clusters, graph nodes, or candidates, keeping its proof small. Index con-
+struction must account for all N records of dimension D (ND private values). Proving the entire build in one
+monolithic circuit is infeasible because ZK memory scales with circuit size: extrapolating our measurements,
+a single proof over 220 GIST records requires tens of terabytes, far exceeding a 944 GiB server (Section 5.3).
+Yet splitting construction into small independent tasks is insufﬁcient alone, because locally valid partitions
+can still omit or repeat records without a global coverage check.
+Mainstream ANN structures also resist ﬁxed-shape decomposition. HNSW construction depends on sequential
+insertion history [24], while IVF-PQ relies on global model training before assigning records [14, 16]; proving
+either builder step by step entails tracing long, data-dependent states. Existing veriﬁable retrieval systems
+therefore place construction outside their proof boundary: authenticated-index methods return veriﬁcation
+objects tied to an already trusted root [6, 23, 34], and recent ZK-ANN systems certify search only after the
+index is committed [3, 15, 22, 28]. To our knowledge, no prior system audits million-vector ANN index
+construction relative to a committed raw snapshot.
+We present VISTA, Veriﬁable Index Synthesis for Trusted ANN, which audits the ﬁnished index rather than
+the builder’s execution trace. Unlike HNSW and IVF-PQ, an RPF needs neither insertion-order history nor
+data-dependent global training: each internal node splits its records by comparing projections along a ﬁxed
+public random direction [30, 33] against a local threshold. Much like checking a database partition without
+re-running the sort, VISTA organizes the RPF into ﬁxed-depth trees with equal-capacity leaf buckets and
+directly veriﬁes two properties on the ﬁnished buckets: placement (every record in a bucket satisﬁes the split
+conditions along its root-to-leaf path) and preservation (across each tree, the union of all buckets matches
+the committed raw database). Combined with balanced left/right counts at every split and deterministic
+tie-breaking by unique record ID, these two checks uniquely determine which records belong in each bucket,
+eliminating any need to prove how the builder sorted the data.
+To turn this formulation into memory-bounded, parallelizable proofs, VISTA decouples snapshot veriﬁcation
+2
+
+
+from tree veriﬁcation into ﬁxed-size tasks (Figure 1). On the data side, the committed raw database is divided
+into ﬁxed-size chunks, each summarized once into an order-independent ﬁngerprint that is reused across all
+trees in the forest. On the index side, each leaf bucket is veriﬁed independently by a ﬁxed-shape circuit
+that checks its path placement and contributes a matching bucket ﬁngerprint; combining chunk and bucket
+ﬁngerprints across a tree conﬁrms global preservation without loading the full dataset into one circuit. The
+resulting committed tree roots then anchor on-demand query proofs for routing and candidate reranking.
+We implement VISTA in Plonky2 and evaluate it on million-vector SIFT1M and GIST1M benchmarks. Task
+decomposition keeps per-proof memory within commodity server RAM and scales parallel proving by up
+to 6.8× under a ﬁxed CPU budget. While full-forest proving remains an ofﬂine, once-per-version job, an
+independent veriﬁer checked our complete eight-tree SIFT1M construction certiﬁcate in 20.27 s and veriﬁed
+ten audited queries in 0.13 s on average (with query audits on raw vectors staying under 10 MiB and one
+second across all evaluated shapes). We also study how forest shape, proof packaging, and PCA routing trade
+accuracy against cost, showing that PCA routing lifts high-dimensional recall while folding its public linear
+map into the chunk summary cuts construction proving work by up to 57%.
+In summary, we make three key contributions:
+• Audit-by-ﬁnal-partition formulation. We show that checking ﬁnished leaf buckets via local placement, bal-
+anced counts, and snapshot preservation certiﬁes an RPF with ﬁxed-size tasks, without proving step-by-step
+sorting.
+• End-to-end veriﬁable RPF design and implementation. We design and implement four ﬁxed-shape Plonky2
+circuits linking raw-data chunks, committed index roots, and audited top-k queries under one accepted
+index version.
+• Systematic empirical evaluation. We evaluate retrieval accuracy, memory bounds, ﬁxed-core parallel proof
+serving, and PCA routing trade-offs on SIFT1M and GIST1M.
+2
+Preliminaries and Related Work
+2.1
+ZK Proofs
+A ZK proof certiﬁes a public claim without revealing private witnesses [11]. VISTA builds directly on three
+standard ZK primitives without modifying Plonky2: commit-then-prove to bind private data, multiset ﬁnger-
+prints to equate reordered layouts, and parallel/batched proving to scale to million-record indexes.
+Algebraic constraints and commit-then-prove.
+To make a claim checkable, ZK systems express it as alge-
+braic constraints over a ﬁnite ﬁeld F [9, 12]. Consider SELECT x FROM T WHERE i = b over private rows
+(0, x0), (1, x1), with public selector b and result y. Without binding the table beforehand, a prover could in-
+vent arbitrary rows producing y. Publishing a hash commitment h = H(x0, x1) before the query and checking
+both selection and commitment inside the proof gives:
+b(b −1) = 0,
+y = (1 −b)x0 + bx1,
+h = H(x0, x1).
+Unlike a conventional program that branches dynamically or loops over variable-length lists at runtime, a ZK
+circuit must unroll all branches and loop bounds statically at compile time: both rows appear in the same
+constraint pattern (a reusable gadget), with b selecting their contribution. This ﬁxed structure is why regular
+record layouts matter for database proofs. For large tables, a Merkle tree applies the same commit-then-
+prove pattern by checking a private authentication path from the selected record up to the committed Merkle
+root [25].
+Multiset ﬁngerprints and Fiat–Shamir challenges. Binding chunks and buckets alone is insufﬁcient: construction
+auditing must also check that these two differently ordered layouts hold the exact same records without
+sorting them in-circuit. ZK protocols use multiplicative ﬁngerprints: each record r maps to a linear factor
+Φα,β(r) evaluated at random challenges (α, β), so by commutativity of multiplication, Q
+r Φα,β(r) is order-
+independent. Because distinct record sets deﬁne different polynomials in (α, β), they collide at a random
+challenge only with negligible probability. To keep veriﬁcation non-interactive and public, the prover commits
+3
+
+
+Payload 𝜋
+Vector 𝑥
+Score 𝑠= ⟨𝑎, 𝑥⟩
+projection 𝑎= (1, 1)
+1
+2
+3
+(1, 2)
+(2, 1)
+(3, 1)
+3
+3
+4
+tied scores
+(a) Scalar split
+𝜃= 3
+𝑠< 𝜃
+𝑠≥𝜃
+∅
+0 records
+1
+2
+3
+3 records
+Equal scores go right (0/3 split)
+(b) VISTA adapted split
+key 𝜅= (𝑠, 𝜋)
+𝑡= (3, 2)
+𝜅< 𝑡
+𝜅≥𝑡
+1
+⊥
+1 + dummy
+2
+3
+2 records
+Balanced 1/2 split; padded to 𝑆= 2
+Figure 2
+The same records under two split rules.
+(a) Scalar median with equal scores routed right: 0/3 records.
+(b) Lexicographic pivot (3, 2): 1/2 records, padded to S = 2. Panel (a) illustrates this tie convention, not all RPF
+implementations.
+to both layouts ﬁrst and then derives (α, β) by hashing all public commitments (Fiat–Shamir), letting any
+veriﬁer recompute the challenges and check that the layout products match.
+Parallel and batched proofs. Once construction splits into uniform chunk and bucket circuits, prover memory
+and throughput become the bottleneck. Each ﬁxed circuit compiles once for reuse; in Plonky2, gates pad
+to a power-of-two domain M, with memory scaling as O(M) and proving time as O(M log M). VISTA uses
+standard execution levers directly—parallel workers across tasks for core utilization, and batching B tasks
+per proof to shrink certiﬁcate size and veriﬁcation time—and evaluates both separately.
+2.2
+Random Projection Forests
+A vector database stores records as payload/vector pairs (πi, xi), where xi is the encoded vector used for
+distance computation and πi ∈F is a unique integer record ID (encoded as a ﬁeld element). Throughout this
+paper, we assume that payloads are unique, i.e., πi̸ = πj for i̸ = j. An ANN index uses the query q to retrieve
+a smaller candidate set and then reranks those candidates by the target distance, returning ranked payloads
+rather than exposing the private vectors [10, 16, 24]. A proof over such an index is therefore algorithm-
+relative: it certiﬁes faithful execution of the speciﬁed approximate search, not global exact nearest-neighbor
+optimality.
+Random projection forests. A random projection tree recursively partitions a vector set by choosing a projection
+vector a at each internal node and comparing the score ⟨a, xi⟩with a threshold θ [7, 8]. Records with scores
+below the threshold go to the left child, while records with scores at or above the threshold go to the right
+child under a ﬁxed tie-breaking rule. A query follows the same comparisons from the root to one leaf, and
+a random projection forest repeats this process over multiple independently built trees; the union of the
+4
+
+
+Table 1 Closest approaches to auditing ANN retrieval and their support for construction audit.
+Approach
+Support for construction audit
+VO-based ANN
+Assumes a correctly set-up root; VO schemes often leak access metadata
+Veriﬁable/ZK SQL
+No ANN-speciﬁc ordering or high-dimensional vector support
+TEE retrieval
+Depends on hardware trust and attestation
+ZK query proofs (ANN)
+Start after construction; certify search over a given index
+VISTA
+ZK proof that the index follows the committed raw database
+reached leaf buckets forms the candidate set that is reranked by the target distance. Figure 2 shows a one-
+node example. With a = (1, 1) and θ = 3, the three records have scores 3, 3, and 4. Under the illustrated
+score-only convention, equality goes right, so all three enter the right child.
+From plain RPFs to a veriﬁable layout. Unlike IVF-PQ (which trains shared codebooks [14, 16]) and HNSW
+(which updates graph links sequentially during insertion [24]), an RPF builds each tree top-down from
+independent random directions without global training or insertion-order dependence. Two properties of a
+plain RPF still conﬂict with ﬁxed-shape circuits. First, the tree is data-dependent: leaf sizes vary, so bucket
+proofs would need data-dependent loop bounds. Second, a scalar threshold sends all records tied at the
+threshold to the same child; Figure 2(a) gives an empty left child and three records on the right.
+VISTA therefore ﬁxes the number of trees L, the depth H, and the hard capacity S of every leaf bucket
+so each bucket compiles into a uniform circuit. To make each split balanced, it orders records by the key
+(⟨a, xi⟩, πi) and chooses a separating boundary (θ, p) between the two halves. Unique payloads make this
+order strict even when projection scores tie. In Figure 2(b), the boundary (3, 2) sends payload 1 left and
+payloads 2, 3 right, and the smaller side is padded with a canonical dummy record. This sacriﬁces adaptivity
+for regular loops, a uniform memory layout, a ﬁxed candidate budget L · S, and identical proof tasks. The
+same record can fall in the leaves of several trees, and leaves may hold padding, so LS counts candidate slots,
+not distinct candidates. Akin to subspace-based ANN methods [2], an optional extension applies one public
+PCA map [1, 26] for routing while reranking in the original space (Section 4.7).
+2.3
+Related Work
+Prior veriﬁable retrieval and authenticated-structure systems either trust the index root, certify search only
+after construction, or target single-tree indexes; none links a committed raw snapshot to a reusable multi-tree
+ANN certiﬁcate (Table 1).
+Veriﬁable query processing and retrieval integrity. Authenticated index methods return veriﬁcation objects (VOs)
+tied to a signed structure [6, 23, 34] (e.g., ANNProof [23] over HNSW), which often leak access metadata
+without obfuscation [6] and assume a trusted root. Veriﬁable/ZK SQL systems—vSQL [35], zkSQL [21], and
+PoneglyphDB [13]—certify relational operators rather than ANN, while TEE-based retrieval [5, 32] relies on
+hardware trust and attestation.
+ZK proofs for vector search. Recent ZK-ANN systems certify search relative to an already committed index:
+V3DB [28] audits IVF-PQ search on demand; zkRAG [15] proves HNSW traversal and priority queues; Veri-
+RAG [22] covers RAG top-k selection and chunking; and Atlas [3] restructures HNSW traversal with graph-
+relative preprocessing. VISTA keeps V3DB’s audit-on-demand model and certiﬁes the upstream link from the
+agreed raw snapshot to the committed index so construction and query proofs compose. Whereas prior work
+proves search traces over a ﬁxed index, VISTA veriﬁes ﬁnished partitions directly.
+Auditing data-structure construction. TAP [31] uses ZK proofs to audit authenticated tree construction. VISTA
+targets ANN where each record enters multiple projection partitions, so its construction certiﬁcate must certify
+whole-snapshot coverage per tree, balanced root-to-leaf placement, and reusable routing commitments.
+5
+
+
+3
+System Overview
+We ﬁrst outline the plaintext ANN workﬂow, then formalize the threat model and audit goals under an
+untrusted provider, and ﬁnally present VISTA’s two-stage architecture.
+3.1
+Outsourced ANN Setting and Plaintext Workﬂow
+We consider an outsourced vector-search setting with three logical roles. The snapshot authority releases a
+static, versioned snapshot—records pairing unique payloads with vectors—and public indexing parameters
+(forest shape, integer encoding, and an optional public PCA map). The provider holds the private vectors,
+builds the ANN index ofﬂine per version, and answers online queries. The veriﬁer is a client or auditor that
+queries the index or checks public audit artifacts without receiving raw vectors. One party may play multiple
+roles (e.g., a data owner auditing an external host, or clients auditing a published archive).
+Without zero-knowledge proofs, the plaintext workﬂow has two phases. In the ofﬂine indexing phase, the
+provider builds an L-tree ﬁxed-shape RPF over the released snapshot using the agreed projection directions
+(and optional PCA routing space), splitting each node into balanced halves and padding leaves to capacity
+S (Section 2.2).
+In the online query phase, given a query q, the provider routes q to one leaf per tree,
+deduplicates the reached candidates by payload, reranks them by original-space squared Euclidean distance,
+and returns the top-k payloads while keeping all raw vectors private from clients.
+3.2
+Threat Model and Audit Goals
+Adversary. Because clients never see raw vectors or internal execution, a malicious provider can cheat in either
+phase:
+• Index-time tampering: During construction, the provider may omit, substitute, or duplicate records, index a
+stale snapshot, or misplace records and bias splits so targeted items become unreachable. Once published,
+even honest search over such an index returns corrupted answers.
+• Serving-time tampering: During search, the provider may route a query to the wrong leaf, answer from an
+uncertiﬁed index, drop candidates, or alter their distance-based ranking.
+Audit goals (contract). To close both attack surfaces without exposing raw vectors or rebuilding the index,
+auditing must enforce:
+• Construction contract: Every tree contains exactly the announced snapshot’s records, each in its prescribed
+balanced partition under the accepted directions (and, under PCA routing, using features faithfully derived
+from the public PCA map).
+• Query contract: Any audited query returns the payload order produced by faithful RPF routing and original-
+space reranking over that certiﬁed index’s committed thresholds and buckets.
+Across both contracts, private vectors, routing paths, and candidate distances must remain hidden from
+clients and auditors.
+Trust assumptions and scope. The veriﬁer accepts the authority’s announced snapshot version and public setup
+(indexing parameters, unbiased public-randomness directions, and any public PCA model) as its audit tar-
+get; proofs constrain the provider’s faithful use of those inputs. Snapshot completeness for the upstream
+application, statistical quality of random directions, PCA training soundness, and denial of service lie out-
+side the guarantee. VISTA targets static versioned snapshots: updates create a new version requiring fresh
+certiﬁcation.
+3.3
+VISTA Architecture and Workﬂows
+To enforce both contracts while leaving ordinary queries untouched, VISTA splits auditing into an ofﬂine,
+once-per-version construction audit and an online, audit-on-demand query audit across four ﬁxed-shape proof
+relations (Section 4):
+6
+
+
+• P1 (chunk proof) authenticates one raw-data chunk and outputs its record summary.
+• P2 (bucket proof) checks one leaf bucket’s placement and outputs its record summary.
+• P3 (route proof) authenticates a query’s path in one tree and computes bucket distances.
+• P4 (merge proof) veriﬁes the deduplicated, distance-ordered candidate list across trees.
+P1 and P2 form the ofﬂine construction audit, yielding a reusable construction certiﬁcate (accepted proofs and
+public checks) that P3 and P4 reuse on demand.
+Construction audit workﬂow. Figure 1 shows its three stages:
+• Stage 1 (ﬁx inputs): The authority splits the snapshot into disjoint ﬁxed-size chunks with unique IDs and
+publishes chunk commitments {Cb} plus the projection setup Tproj ﬁxing node directions via digests (from
+unbiased public randomness; Section 4.3). Chunking is independent of forest layout.
+• Stage 2 (build and commit): The provider builds the ﬁxed-shape RPF and commits all routing parameters
+and padded buckets in Cidx before audit challenges are derived, preventing challenge-adaptive tampering.
+• Stage 3 (prove and verify): P1 opens each Cb in-circuit and outputs an order-independent multiplicative ﬁn-
+gerprint (record summary) reused across all trees. P2 veriﬁes each bucket’s path constraints and valid count
+and outputs its summary over the slot witnesses in Cidx. The veriﬁer checks complete chunk/bucket cov-
+erage, shared node parameters and roots, and per-tree product equality against the combined raw-chunk
+summary. Under public linear PCA routing, VISTA folds the map into the multiset challenge (Section 4.7),
+certifying projected features without trusting the authority to preprocess them.
+On-demand query audit workﬂow. Once the certiﬁcate is accepted, ordinary queries run plaintext ANN search
+with zero proof overhead. When a client requests veriﬁcation (a challenged request), P3 proves each tree’s
+route, opens the reached bucket against Cidx, and computes original-space distances; public candidate digests
+link P3 to P4, which certiﬁes the ﬁxed-length public payload list (distinct real candidates in nondecreasing
+distance order, followed by padding), from which the client reads the top-k ranked result payloads.
+Guarantee boundaries and public metadata. Subject to commitment binding, proof soundness, and the accepted
+setup, P1–P4 catch index-time and serving-time tampering whenever checked, and binding snapshot/index
+IDs blocks stale-version replay. Because balanced partitioning ﬁxes leaf membership while allowing any
+threshold in the gap between adjacent keys, queries are deﬁned relative to committed thresholds; VISTA
+does not guarantee identical routes across valid thresholds or exact nearest-neighbor optimality. The public
+statement includes dimensions, chunk/bucket labels, valid counts, commitments, projection digests, audit
+summaries, the query, and the full candidate payload order (plus the PCA map, centering vector, and reduced
+query when enabled); ZK protects private witnesses, not this public metadata or request timing.
+4
+Veriﬁable RPF System
+This section describes how VISTA realizes the construction and query audits as ZK circuits. The construction
+statement is the contract of Section 3.2: given the accepted raw-chunk commitments, the projection setup,
+and the index commitment Cidx, the provider shows that every tree holds exactly the committed records in
+their prescribed balanced partitions. The witnesses are the private records and routing parameters. We ﬁrst
+compare three candidate audit units and explain why VISTA audits leaf buckets directly. We then ﬁx the RPF
+semantics, deﬁne the four relations P1–P4, and ﬁnally describe how the resulting tasks are served.
+4.1
+Choosing the Audit Unit
+The unit of proof determines both how large a single circuit is and what must be linked across circuits. Three
+choices are natural.
+One monolithic circuit. The provider proves the entire build: hash all N0 records, then sort and split them at
+every node of every tree. This needs no linking, but the circuit holds N0D private values at once, together
+with the comparisons that implement sorting. Its size grows with the database.
+Per-node build trace. A natural decomposition follows the recursive tree-building algorithm one internal node
+7
+
+
+Table 2 Audit units for proving one index construction. N0 records, L trees of depth H, bucket capacity S, dimension D.
+Projection costs O(LN0HD) for the two build traces and O(LNHD) for leaf audits, where N = 2HS includes padding.
+Audit unit
+Largest vector input
+Linked across circuits
+Monolithic build
+Ω(N0D)
+none
+Per-node build trace
+Ω(N0D) at each root
+O(LN0H) record slots
+Leaf buckets (VISTA)
+O((S + H)D)
+per-tree summaries, node hashes
+Table 3 Principal workload parameters. Capacity counts include padding; record counts do not.
+Symbol
+Meaning
+N0, N
+Raw records; padded capacity per tree N = 2HS
+D, d
+Raw dimension; optional reduced routing dimension
+L, H, S
+Trees, depth, and slots per leaf bucket
+C = LS
+Candidate slots per query before deduplication
+wch
+Records allocated to a raw-chunk task
+B, W, T
+Tasks per proof, workers, and total thread budget
+at a time: each node’s circuit scores its incoming records, sorts them, and splits them into left and right child
+arrays. This fails on two fronts. First, it still cannot bound peak circuit size, because the root node of every
+tree must ingest and sort all N0 records in a single circuit. Second, every parent node must commit to its two
+output arrays for the child circuits to read; since each of the H tree levels hands all N0 records down to the
+next level, L trees link O(LN0H) intermediate record slots across circuits.
+Leaf buckets (VISTA). Rather than prove intermediate sorting states, VISTA audits the completed leaf buckets
+directly: once the index is built, every record resides in a leaf bucket associated with a ﬁxed root-to-leaf path.
+Each proof task checks one leaf bucket’s records against every split predicate along its path, replacing the
+construction trace with shared commitments to node parameters and leaf buckets. Each bucket task takes S
+record vectors and H path-routing vectors (each of dimension D), giving O((S + H)D) vector inputs, and
+evaluates S × H dot products of dimension D, giving O(SHD) coordinate arithmetic for its path checks.
+Table 2 summarizes the comparison: all three designs evaluate projections along each record’s path, but the
+build traces must also sort intermediate records, whereas a leaf audit checks only the slots of one padded
+bucket. Since proof memory grows with circuit size (Section 5.3), the ﬁrst two choices are bounded by the
+database size, whereas VISTA’s is bounded by leaf capacity, routing dimension, and tree depth. The tradeoff
+is a global obligation. Independently valid buckets could omit a raw record or repeat one that ﬁts their paths,
+and a permutation of the complete database could preserve every record while putting them in incorrect
+buckets. VISTA therefore checks placement and preservation on the same slot witnesses. Balanced counts
+then ﬁx the rank split at every node, so neither a proof of the builder’s sort nor a proof that a threshold
+belongs to the database is needed.
+4.2
+Fixed-Shape RPF Semantics
+We ﬁrst pin down exactly what index a veriﬁer expects. The snapshot holds N0 records (πi, xi) with unique
+payloads πi̸ = π⊥and encoded vectors xi ∈FD; π⊥is a reserved dummy payload used for padding. The
+snapshot description ﬁxes the vector encoding, the integer ranges, the chunk width wch, and the nch =
+⌈N0/wch⌉chunk commitments. The forest has L trees of depth H with S ≥⌈N0/2H⌉slots per leaf, and
+H ≤⌊log2 N0⌋so that every internal node has records to split. Scores and squared distances are computed
+over range-constrained integers, and the public bounds must rule out ﬁeld wraparound. Table 3 lists the
+parameters.
+Balanced splits. For tree τ and internal node u, the accepted setup ﬁxes a vector aτ,u through its digest Aτ,u.
+Let Iτ,u be the records reaching that node. The builder orders their keys
+κτ,u(πi, xi) = (⟨aτ,u, xi⟩, πi)
+8
+
+
+Algorithm 1 Fixed-shape RPF materialization
+Require: records R; L, H, S; accepted vectors aτ,u
+Ensure: thresholds tτ,u and padded buckets Yτ,λ
+1: for each tree τ do
+2:
+Iτ,ϵ ←R
+3:
+for depth h = 0, . . . , H −1 do
+4:
+for each node u at depth h do
+5:
+sort Iτ,u by (⟨aτ,u, x⟩, π)
+6:
+m ←|Iτ,u|; r ←⌊m/2⌋
+7:
+tτ,u ←κ(r)
+8:
+Iτ,u0 ←records at ranks 0, . . . , r −1
+9:
+Iτ,u1 ←records at ranks r, . . . , m −1
+10:
+end for
+11:
+end for
+12:
+for each leaf λ do
+13:
+Yτ,λ ←Iτ,λ padded to S slots
+14:
+end for
+15: end for
+lexicographically. Let κ(0) < · · · < κ(m−1) be this strict order and r = ⌊m/2⌋. A valid boundary tτ,u =
+(θτ,u, pτ,u) satisﬁes
+κ(r−1) < tτ,u ≤κ(r).
+Keys below the boundary go left and the others go right, so the lower r records form the left child no
+matter which boundary in the gap is chosen. Algorithm 1 picks κ(r), but the veriﬁcation relation accepts any
+separating boundary with the prescribed counts.
+Each bucket slot is Yτ,λ,j = (v, π, x) with a validity bit v; an invalid slot is the canonical (0, π⊥, 0). Because
+every split takes ⌊m/2⌋records left, the veriﬁer can compute each leaf’s expected count cτ,λ from N0 alone.
+Bucket membership is thus fully prescribed, while the order of slots inside a bucket is free and does not affect
+queries.
+Query semantics. A query carries no payload, so it routes by score alone: at each node it goes left if ⟨aτ,u, q⟩<
+θτ,u and right otherwise. Each tree contributes the S slots of one bucket. A valid candidate gets the squared
+distance ∆(q, x) = P
+r(qr −xr)2 in the original space, and padding gets a public ∆pad larger than every valid
+distance. The C = LS candidates are then deduplicated by payload and sorted by distance, with dummies
+ﬁlling the tail; equal-distance candidates may appear in either order.
+Construction and query use different keys on purpose. In Figure 2, payloads split equal-score records between
+the children, but a query with score 3 goes right. Two valid boundaries can give the same construction
+partition and still route a later query differently, so query correctness is deﬁned relative to the committed
+thresholds, not to some canonical median.
+4.3
+Binding the Snapshot and Index
+A construction certiﬁcate must connect two layouts that are organized independently: raw chunks on the
+input side and routed buckets on the index side. The authority publishes one salted hash Cb per raw chunk
+before any audit challenge is sampled, and P1 ties its record summary to this digest without per-record
+authentication paths. The index side commits to routing parameters and padded bucket contents:
+PHτ,u = H(Aτ,u, θτ,u, pτ,u),
+hτ,λ,j = H(vj, πj, H(xj)),
+BHτ,λ = H(hτ,λ,0, . . . , hτ,λ,S−1).
+A route-tree node hashes its parameter digest with its children’s hashes, and a leaf hashes its path bits. A
+separate binary Merkle tree places the bucket hashes at the same leaf addresses. The two trees give roots Rrt,τ
+9
+
+
+and Rbk,τ, and the index commitment Cidx binds all roots, the snapshot identiﬁer, and the public parameters.
+The design keeps construction cheap: P2 hashes its bucket directly instead of verifying per-record Merkle
+paths, while queries authenticate only visited buckets.
+Projection setup.
+The circuits take accepted digests Aτ,u = H(aτ,u) as the projection boundary and check
+only that each routing vector matches its digest. Any public-randomness source that the provider cannot
+bias alone—such as a randomness beacon [30] or distributed randomness protocol [33]—can expand a short
+public seed via an agreed PRG into the node vectors and digests (optionally with a separate setup proof); we
+treat this as an existing building block outside our proof scope. VISTA’s contribution is the other half: once
+directions are accepted, the construction relation ﬁxes which records land in each bucket.
+4.4
+Construction Audit
+A common record summary. After the raw-chunk commitments {Cb}, the accepted projection setup Tproj, and
+the index commitment Cidx (together with Cmap when reduced-dimensional routing is enabled) are ﬁxed, the
+audit challenges α ∈F and β ∈FD are derived deterministically from this public transcript via Fiat–Shamir
+hashing so that any veriﬁer can recompute them independently. Deﬁne
+Φα,β(π, x) = 1 −απ −⟨β, x⟩.
+The product of these factors over a set of records is an order-independent summary of that multiset. Two
+different multisets of the same size give different polynomials in (α, β), so their summaries agree at random
+challenges only with the usual polynomial-identity-testing error. The payload term separates identical vectors,
+and a dummy slot contributes the multiplicative identity factor 1.
+P1: raw chunks. For chunk b, let Mb encode a domain tag, snapshot identiﬁer, chunk identiﬁer, actual record
+count, and dimension. The authority chooses a private four-ﬁeld salt σb and publishes the chunk digest
+Cb = H
+ Mb, σb, (πi, xi)i∈b
+
+.
+Records are encoded in chunk order, each payload followed by its coordinates. P1 recomputes this hash and
+the following product from the same witness:
+Pb =
+min((b+1)wch,N0)−1
+Y
+i=bwch
+Φα,β(πi, xi).
+The public inputs are α, β, Pb, Cb and the snapshot and chunk identiﬁers, count, and dimension; records
+and salt stay private. The veriﬁer matches these inputs to its accepted snapshot and challenges, so a prover
+cannot substitute a digest of its own choosing, even one that veriﬁes. Hashing uses Poseidon. Hashing and
+the product both take O(wchD) work, once per chunk and shared by all trees; a ﬁnal partial chunk covers
+only its real records.
+P2: individual buckets. A bucket task is identiﬁed by (τ, λ); its witness is the S slots and the routing parameters
+along that leaf’s path. The circuit makes four connected checks:
+• Parameters: hash each routing vector and its full threshold key, exposing Aτ,u and PHτ,u for public consis-
+tency checks.
+• Shape: constrain validity bits, canonical dummy records, and exclusion of the dummy ID from valid slots;
+expose the valid record count P
+j vj.
+• Placement: enforce the strict lexicographic predicate for every valid record at every node on the path.
+• Binding: use those same slot witnesses for BHτ,λ and Pτ,λ = Q
+j(1 −vj + vjΦα,β(πj, xj)).
+Outside the circuit, the veriﬁer compares the exposed projection digests with the accepted setup and the valid
+count with cτ,λ. For a record with score s, the right-side predicate is (s > θ)∨(s = θ ∧π ≥p) and the left-side
+predicate is its complement. The circuit computes the comparison and equality bits, selects the predicate that
+the path bit requires, and gates a failure by v. Padding therefore faces no routing requirement, whereas a
+10
+
+
+valid record with a tied score cannot pick its side independently of its payload. No witness for the threshold
+record is needed.
+Assembling the certiﬁcate.
+The veriﬁer requires every designated raw chunk and all L2H distinct bucket
+positions to be covered, so repeated labels cannot stand in for missing tasks. It checks the common challenges,
+expected counts, shared node hashes, and consistency with the published index roots. For every tree τ it then
+checks that the bucket summaries multiply to the raw summary:
+2H−1
+Y
+λ=0
+Pτ,λ =
+nch−1
+Y
+b=0
+Pb.
+Why the checks sufﬁce. Assume binding commitments and accepting proofs. Preservation: for a ﬁxed tree,
+the product equality identiﬁes the tree’s valid-record multiset with the authenticated raw multiset, up to the
+ﬁngerprint error. Raw payloads are unique, so every raw record occurs exactly once in the tree. Placement:
+complete task coverage and shared node hashes mean that these records are checked against one common set
+of path predicates. At the root, the descendant counts put exactly r = ⌊N0/2⌋records on the left; their keys
+all lie below the common boundary and all right-side keys lie at or above it. Since each raw record occurs
+once and keys are strictly ordered, the left set must be the r lowest keys, wherever the boundary falls in its
+gap. Repeating the argument in each child ﬁxes the rank partition down to every leaf. Committed boundary
+values and in-leaf slot order remain free.
+The work thus divides as follows. P1 supplies the reference records once, P2 establishes placement and local
+counts, and public checks tie identities and products together. No task needs the sorting trace of the whole
+forest. Chunk width and batch shape set each circuit’s size, and the snapshot and forest layout set the task
+count. This bounds per-task resources, but total construction work remains, as Section 5 measures.
+Example: local placement and global coverage. Consider four records ri = (i, xi) with x1 = (1, 2), x2 = (2, 1),
+x3 = (3, 1), x4 = (0, 4), raw chunks (r1, r3) and (r2, r4), and L = 2, H = 1, S = 2. Tree 0 uses a0 = (1, 1)
+and boundary (4, 0), giving leaves (r1, r2) and (r3, r4); Tree 1 uses a1 = (1, −1) and boundary (0, 0), giving
+(r4, r1) and (r2, r3). Writing fi = Φα,β(i, xi), both trees reproduce the same raw product from different local
+partitions:
+P0P1 = (f1f3)(f2f4) = f1f2f3f4
+= P0,0P0,1 = (f1f2)(f3f4) = P1,0P1,1 = (f4f1)(f2f3).
+Suppose the provider replaces tree 0’s right leaf by (r3, r3): its slots still pass path and count checks, but
+the tree product becomes f1f2f 2
+3 , which differs from the raw product except in a ﬁngerprint collision. Swap-
+ping the two correct leaves preserves the product but fails placement. For q = (1, 2), the two trees select
+(r1, r2) and (r4, r1). P4 certiﬁes the public list (1, 2, 4, π⊥) by checking that it covers exactly the distinct real
+candidates and that their private squared distances 0, 2, 5 are in nondecreasing order.
+4.5
+Query Audit
+P3: route and candidates. P3 ties a public query q to one tree’s selected bucket and to a candidate digest Gτ.
+Its witness holds the route bits, the node parameters (a, θ, p), authentication paths, and the bucket records.
+The circuit rebuilds both roots, which the veriﬁer compares with the accepted index, and uses the route bits
+to select children and to enforce the scalar query rule: a score below θ goes left, a score at least θ goes right.
+Routing does not compare payloads, but the route hash still includes p so that parameters keep the identity
+ﬁxed at construction. The authenticated slots then give bounded squared distances ∆τ,j and item keys
+gτ,j = H(πτ,j, ∆τ,j),
+Gτ = H(gτ,0, . . . , gτ,S−1).
+Invalid slots yield the canonical key K⊥= H(π⊥, ∆pad). P3 passes the public candidate digests Gτ to P4 while
+keeping the record vectors, path bits, and distances private.
+P4: merge and rerank. The input of P4 is the concatenation of the L candidate lists, i.e., a length-C sequence
+of pairs (π, ∆) in which padding appears as (π⊥, ∆pad). Its output is a public payload sequence Out of length
+11
+
+
+C: a preﬁx of distinct real payloads, then only π⊥. The veriﬁer checks this shape directly, since Out is public.
+The circuit must still prove two things about the hidden distances:
+1. Same pairs. The pairs (Outr, ∆′
+r) with real payloads are exactly the distinct real pairs of the input, for a
+hidden distance array ∆′.
+2. Sorted. ∆′
+0 ≤∆′
+1 ≤· · · ≤∆′
+C−1, with ∆′
+r = ∆pad on dummy outputs and ∆′
+r < ∆pad on real ones.
+Write g′
+r = H(Outr, ∆′
+r) for the output keys and gi for the input keys opened from the digests Gτ. Since a
+record can be selected by several trees, input keys can repeat while the output is deduplicated, so multiset
+equality between {gi} and {g′
+r} would be wrong. What we need is equality of supports: every non-dummy
+key on either side occurs on the other side, regardless of multiplicity. Because payloads are unique and ∆is
+a function of the payload and the query, equal supports make the output the distinct input pairs.
+Support-inclusion gadget. We implement one direction of this check, from an array X to an array Y of equal
+padded length, and apply it twice, to (X, Y ) and to (Y, X). The prover supplies permutations X′′ of X and
+Y ′′ of Y such that equal values are adjacent in X′′ and the ﬁrst element of each non-dummy group is aligned
+with an equal element of Y ′′. The circuit checks
+(X′′
+0 −K⊥)(X′′
+0 −Y ′′
+0 ) = 0,
+(X′′
+i −K⊥)(X′′
+i −X′′
+i−1)(X′′
+i −Y ′′
+i ) = 0
+(i > 0).
+Each factor guards one case: an entry is a dummy (exempt), a repeat of the previous entry (it reuses that
+group’s match), or equal to its aligned entry of Y ′′. The ﬁrst occurrence of every non-dummy value must
+therefore match some entry of Y . For example, X = (a, b, a) and Y = (a, b, K⊥) have the same real support.
+The forward witness X′′ = (a, a, b), Y ′′ = (a, K⊥, b) matches both block starts, and the repeated a needs
+no second copy in Y . The reverse direction exempts the dummy. Thus an output may gain padding after
+deduplication even when the inputs held none.
+Fixing the auxiliary arrays before the challenge. Each claimed permutation is checked at a random ﬁeld point
+ρ, e.g., Q
+i(ρ −Xi) = Q
+i(ρ −X′′
+i ), so the provider must commit to the four permutation arrays A before it
+learns ρ. VISTA uses one salted commitment,
+Caux = H(taga, C, σ, ∆′, A),
+where σ is private randomness. Including ∆′ ﬁxes the output keys too; the input keys are already bound by
+the accepted Gτ. The challenge is derived from the public transcript,
+ρ = H(tagρ, ctx, L, C, π⊥, ∆pad, G0, . . . , GL−1, Out, Caux),
+where ctx names the accepted index and query. The circuit recomputes Caux from the arrays it uses, and the
+veriﬁer recomputes ρ from the public inputs, so a proof with a freely chosen challenge is rejected. This adds
+hashing work linear in C and leaves the circuit shape ﬁxed. The client reads the ﬁrst k real payloads of the
+certiﬁed order as the top-k answer.
+4.6
+Workload and Proof Serving
+The relations above translate into the task counts of Table 4. Construction tasks scale with the size of the
+materialized index, and query tasks with the visited paths and the candidate budget. We separate index
+parameters (ﬁxing logical workload) from serving parameters (controlling packaging and scheduling).
+The counts ﬁx integer encodings and comparison widths.
+They show which workload grows with each
+parameter and do not predict latency, since hashing, range checks, and circuit padding add cost; Section 5
+measures these costs.
+Index shape at a ﬁxed candidate budget. Let N = 2HS be the padded capacity per tree and C = LS the
+candidate-slot budget. Substituting S = C/L into the bucket count gives
+Jbucket = L2H = LN
+S
+= L2N
+C
+.
+12
+
+
+Table 4
+Core task counts and arithmetic work for raw routing. Work describes vector coordinates or merge items,
+excluding hashing, proof-system overhead, and certiﬁcate integration. C = LS.
+Task
+Count
+Records / task Work / task
+P1: raw chunk ⌈N0/wch⌉≤wch
+O(wchD)
+P2: bucket
+L2H
+S slots
+O(SHD)
+P3: tree query
+L
+S slots
+O((H + S)D)
+P4: merge
+1
+C items
+O(C)
+At ﬁxed N and C, more trees give smaller buckets but quadratically more bucket tasks. For N = 220 and
+C = 8192, going from L = 8 to L = 64 changes S from 1024 to 128 and H from 10 to 13, and multiplies the
+bucket tasks by 64. Each task is cheaper, so 64 is a task-count ratio, not a proving-time ratio. Construction
+costs O(LNHD) coordinates, while a query costs O(LHD + CD) for routing and distances. Fixing C ﬁxes
+distance work, while construction and routing still depend on forest shape.
+Reusable contexts, batches, and workers. P2 and P3 repeat across many tasks, so the server compiles a circuit
+once for a ﬁxed shape, such as B buckets with parameters (B, S, D, H), and keeps its circuit data. Later
+requests only supply fresh witnesses.
+Circuit synthesis and build are startup costs; witness preparation,
+proving, veriﬁcation, and serialization recur with every request.
+Two mechanisms change the packaging. Batching places B independent tasks in one circuit with one proof,
+so J tasks need J/B proofs. If a batch takes tB to prove and occupies sB bytes, its per-task costs are tB/B
+and sB/B, and batching helps a metric only when this falls below the B = 1 value. The batch must also ﬁt in
+memory. Veriﬁcation time and proof size can shrink even when per-task proving time grows, so throughput
+alone cannot choose B. Parallel serving gives each of W workers its own reusable context and T/W of a ﬁxed
+thread budget T, trading parallelism within a request for concurrent requests; replicated contexts also cost
+memory. Section 5 varies B at W = 1 and W at B = 1, so the effects of granularity and scheduling can be
+separated.
+Assembly and reuse. Proofs may arrive in any order, but the veriﬁer places each at its logical position (a chunk
+index or a bucket address (τ, λ)) before multiplying summaries or rebuilding roots. Arrival order, worker
+identity, and batch boundaries do not change the statement, and a retried task takes the place of the failed
+one. Two kinds of reuse follow. Compiled circuit data depend only on a relation’s shape and serve any witness
+of that shape. A construction certiﬁcate depends on a particular snapshot and index commitment and serves
+many queries against that version; changing records or setup requires a new certiﬁcate even when the circuit
+shape remains unchanged.
+4.7
+Reduced-Dimensional Routing
+The PCA extension separates routing features from the original distance space. Let the accepted public model
+be M = (U, µ, enc), where U ∈Fd×D, µ ∈FD, and enc ﬁxes the numerical interpretation. The implemented
+transform is the encoded centered map
+zi = U(xi −µ),
+zq = U(q −µ).
+(1)
+The encoding retains integer numerators without in-circuit division or rounding. The authority ﬁxes the
+model commitment
+Cmap = H(tag, enc, D, d, µ, U).
+The accepted index description binds this digest to its raw snapshot and roots. Application of the ﬁxed map
+is certiﬁed; PCA training and the choice of its dimension are not.
+P1: folding the public linear map into the record summary. The raw commitment Cb covers only (πi, xi), while
+P2 binds (πj, xj, zj) before the Fiat–Shamir challenges (α, βx, βz) are derived and evaluates
+Φα,βx,βz(π, x, z) = 1 −απ −⟨βx, x⟩−⟨βz, z⟩.
+13
+
+
+Naively expanding zi = U(xi −µ) inside P1 costs O(wchDd) arithmetic plus hashing Cmap. Because U, µ are
+public and Equation (1) is an exact ﬁeld-linear map without rounding, substituting zi = U(xi −µ) yields
+Φα,βx,βz(π, x, U(x −µ)) = c −απ −⟨bβ, x⟩,
+with bβ = βx + U ⊤βz and c = 1 + ⟨βz, Uµ⟩. The veriﬁer computes (bβ, c) once per construction transcript
+outside the circuit in O(Dd) ﬁeld operations from the public (U, µ) matching Cmap and supplies them as P1’s
+public inputs. P1 then opens Cb on (πi, xi) and evaluates Q
+i(c −απi −⟨bβ, xi⟩) in O(wchD) work—matching
+raw P1 and reused across all trees. As a polynomial in (α, βx, βz), this folded product is identical to explicit
+in-circuit projection, certifying {(πj, xj, zj)} = {(πi, xi, U(xi−µ))} with the same soundness and no authority
+preprocessing trust.
+P2: bind both spaces. Construction compares (⟨a, z⟩, π) with the committed threshold key. P2 evaluates the
+augmented factor Φα,βx,βz(π, x, z) on its slot witnesses and binds each slot as H(v, π, H(x), H(z)); invalid slots
+have both vectors zero. Binding z before the preservation challenge is essential even though distances later
+use x. Complete coverage and the per-tree product equality then connect the routed features to those derived
+from the raw snapshot. Path arithmetic becomes O(SHd), while authentication and summaries still process
+the raw coordinates.
+P3: a publicly checked query transform. Since q, U, and µ are public, the ordinary veriﬁer computes zq and
+checks the actual proof inputs against (q, zq, Cmap) and the accepted roots. The P3 circuit contains neither
+U nor its multiplication by q. It routes with zq, opens a bucket containing H(x) and H(z), and computes
+distances from q and x. It need not recompute the candidates’ features because construction has already
+bound them. P4 uses the same original-space distances and requires no new relation.
+Scope of folding. Folding requires a public, exact linear map over F; nonlinear/rounded extractors or private
+U require explicit in-circuit P1 projection (evaluated as an ablation in Section 5.5) or authority-committed
+(π, x, z). Model training and ﬂoating-point rounding remain outside the proof boundary.
+5
+Experiments
+Our evaluation answers four system questions. Sections 5.2–5.4 evaluate raw-vector routing over SIFT1M
+and GIST1M across plaintext serving, construction audit, and query audit (with PCA rows also recorded in
+Tables 5–7 for cross-reference), while Section 5.5 isolates reduced-dimensional PCA routing as a focused
+high-dimensional case study:
+• RQ1 (Plaintext ﬁdelity): Does VISTA’s circuit-friendly integer RPF match the retrieval quality of ﬂoating-
+point RPF while keeping plaintext query latency in the millisecond range?
+• RQ2 (Construction audit): How does decomposition make million-record construction feasible, and where
+do the costs go?
+• RQ3 (Query audit): Once an index is certiﬁed, how lightweight is auditing a challenged query?
+• RQ4 (PCA case study): On high-dimensional data, how much do PCA routing and linear-map folding improve
+recall and construction audit cost?
+5.1
+Experimental Setup
+Platform and retrieval workloads. All experiments run on a dual-socket AMD EPYC 9754 server (256 phys-
+ical cores, 944 GiB RAM) over SIFT1M (106 base vectors, D = 128, 10k queries) and GIST1M (106 base
+vectors, D = 960, 1k queries). We evaluate four forest shapes at the same candidate budget LS = 8,192:
+(L, H, S) ∈{(8, 10, 1024), (16, 11, 512), (32, 12, 256), (64, 13, 128)}. Plaintext indexing and top-100 reranking
+follow Section 4’s exact integer rules, rescaling and rounding coordinates and routing coefﬁcients so that dot
+products and squared Euclidean distances avoid ﬁeld wraparound. Plaintext build time and single-query la-
+tency are timed on one CPU core with vectors in memory. For GIST PCA routing (d = 128), a 128-component
+integer projection matrix is ﬁt on the GIST learning split.
+Proof implementation and measurement. We implement P1–P4 in Rust with Plonky2 1.1.0 [27] and validate the
+complete pipeline on an eight-tree SIFT1M index: a separate veriﬁer checks the full construction certiﬁcate
+14
+
+
+Table 5 Plaintext retrieval quality (Recall@100 / Hit@100, %, where Hit@100 is the fraction of queries whose top-100
+contains the true nearest neighbor) and single-core timing (Build s / Query ms) at ﬁxed candidate budget LS = 8,192
+(ﬁve-seed means against original ground truth).
+Workload
+Metric
+L = 8
+S = 1024
+L = 16
+S = 512
+L = 32
+S = 256
+L = 64
+S = 128
+Floating-point references (Recall / Hit, %)
+SIFT
+Recall / Hit 34.9 / 58.2 43.1 / 69.4 51.5 / 79.2 59.7 / 86.6
+GIST
+Recall / Hit 12.2 / 22.7 15.0 / 27.7 18.1 / 33.0 21.4 / 39.6
+GIST rand-128 Recall / Hit 12.0 / 21.9 14.5 / 26.7 17.4 / 31.4 20.5 / 37.6
+GIST PCA-128
+Recall / Hit 16.7 / 29.6 20.5 / 37.2 24.9 / 44.1 29.3 / 50.6
+Integer VISTA (Recall / Hit, %; Build s / Query ms)
+SIFT
+Recall / Hit 34.8 / 57.9 43.1 / 69.2 51.6 / 79.0 59.7 / 86.6
+Build / Q
+28 / 2.50
+59 / 2.68
+129 / 3.01
+275 / 3.70
+GIST
+Recall / Hit 12.3 / 22.0 15.0 / 28.5 18.0 / 32.9 21.3 / 38.6
+Build / Q
+91 / 8.84
+199 / 7.76
+417 / 8.18
+872 / 9.28
+GIST PCA-128
+Recall / Hit 17.0 / 30.6 20.8 / 37.0 24.9 / 42.8 29.4 / 51.4
+Build / Q
+52 / 8.92
+104 / 7.66
+211 / 8.09
+452 / 8.89
+and the ﬁrst ten benchmark queries, whose certiﬁed top-100 ID lists are compared against plaintext search on
+the same index. Across our P1–P4 sweeps over chunk width, batch size, and bucket capacity at the endpoint
+shapes (L ∈{8, 64}), we report means over eight veriﬁed ZK proofs per setting using a single worker allocated
+256 Rayon threads (Peak RSS includes circuit setup). To measure multi-worker concurrency at a ﬁxed core
+budget, we split the same 256 Rayon threads equally across W ∈{1, 2, 4, 8} workers over three matched
+64-request trials (B = 1, startup excluded).
+Cost aggregation. Alongside the full SIFT1M end-to-end run, Table 7 aggregates serial full-forest (N = 220)
+and per-query costs across the remaining shapes by summing the measured single-worker per-proof means,
+excluding circuit startup, authority hashing, and certiﬁcate assembly.
+5.2
+Plaintext Utility and Baseline Speed
+Table 5 compares VISTA’s circuit-friendly integer RPF against ﬂoating-point RPF across four forest shapes at
+ﬁxed candidate budget LS = 8,192 (ﬁve-seed means). Growing the forest from 8 to 64 trees lifts integer
+recall@100 from 34.8% to 59.7% on SIFT and from 12.3% to 21.3% on GIST. Across all four shapes, integer
+and ﬂoating-point mean recall@100 stay within 0.32 percentage points of each other, showing that inte-
+gerization introduces negligible loss while high-dimensional raw GIST beneﬁts from the PCA routing studied
+in Section 5.5.
+On the plaintext path, building a million-vector index takes 0.5–14.5 min on one core, while mean top-100
+query latency stays under 10 ms (2.5–3.7 ms on SIFT; 7.8–9.3 ms on GIST) because ﬁxed-budget reranking
+dominates online work. This establishes the fast plaintext serving path that VISTA leaves untouched for
+ordinary, unchallenged queries.
+Answer to RQ1. Integer VISTA matches ﬂoating-point RPF recall@100 within 0.32 pp across all shapes, beneﬁts
+from deeper forests, and serves unchallenged queries with sub-10 ms mean latency on a single CPU core without proof
+overhead.
+5.3
+Construction Audit: P1 and P2
+Decomposition makes million-record audits ﬁt in server RAM. Table 6 summarizes the representative per-proof
+cost of each circuit. Every raw P1–P4 proof is compact (132–216 KiB) and veriﬁes in 13–30 ms regardless
+of dimension, so the binding systems constraint is prover memory rather than veriﬁer cost. Because Peak
+RSS scales nearly linearly with task size, extrapolating our measured operating points to a monolithic proof
+shows why naive proving fails (Figure 3): authenticating 220 GIST records in one P1 proof requires 13–18 TiB,
+15
+
+
+Table 6 Representative per-proof costs for P1–P4 (means over eight veriﬁed proofs, one worker). P1 lists chunk width;
+P2 batches eight buckets at S = 1,024; P3 proves one tree.
+Rel.
+Workload
+Gates
+(×103)
+Prove
+(s)
+Size
+(KiB)
+Verify
+(ms)
+RSS
+(GiB)
+P1
+SIFT raw (8K)
+185.8
+10.1
+162.5
+16.4
+18.0
+P1
+GIST raw (8K)
+1,378.5
+102.3
+192.1
+19.3
+101.8
+P1
+GIST PCA expl. (256)
+1,645.4
+90.4
+194.4
+29.3
+102.7
+P1
+GIST PCA fold (8K)
+1,378.5
+98.7
+193.3
+18.6
+99.6
+P2
+SIFT raw (8 bkt)
+1,010.9
+48.3
+182.2
+19.8
+52.7
+P2
+GIST raw (8 bkt)
+5,960.6
+503.9
+215.6
+30.1
+363.7
+P2
+GIST PCA (8 bkt)
+2,782.4
+208.8
+208.0
+24.5
+186.9
+P3
+SIFT raw (S = 1,024)
+33.5
+3.1
+147.6
+13.9
+4.4
+P3
+SIFT raw (S = 128)
+4.5
+1.1
+132.1
+13.4
+1.2
+P3
+GIST raw (S = 1,024)
+226.6
+11.3
+170.7
+18.7
+16.2
+P3
+GIST raw (S = 128)
+30.4
+3.1
+154.0
+15.0
+4.4
+P3
+GIST PCA (S = 1,024)
+225.1
+11.5
+173.1
+43.2
+16.1
+P4
+Merge (LS = 8,192)
+53.3
+3.0
+208.9
+17.7
+5.1
+Table 7 Audit costs at LS = 8,192 and B = 8 for construction. The ﬁrst row reports the full SIFT1M end-to-end run
+(mean over ten queries); remaining rows sum component means at N = 220 (L unbatched P3 proofs plus P4 per query).
+Build audit (once/ver.)
+Query audit (per query)
+Workload
+Prove
+(h)
+Cert.
+(GiB)
+Ver.
+(min)
+Prove
+(s)
+Cert.
+(MiB)
+Ver.
+(s)
+SIFT raw, L = 8 (meas.)
+11.6
+0.20
+0.3
+25.7
+1.35
+0.13
+SIFT raw, L = 8 (est.)
+14.1
+0.20
+0.4
+27.8
+1.36
+0.13
+SIFT raw, L = 64
+177.3
+10.37
+18.2
+76.0
+8.46
+0.87
+GIST raw, L = 8
+147.0
+0.23
+0.6
+93.8
+1.54
+0.17
+GIST raw, L = 64
+875.0
+11.72
+22.0
+202.5
+9.83
+0.98
+GIST PCA expl., L = 8
+162.3
+0.96
+2.4
+95.3
+1.56
+0.36
+GIST PCA expl., L = 64
+536.2
+12.16
+22.1
+193.2
+9.85
+2.67
+GIST PCA fold, L = 8
+62.9
+0.23
+0.5
+95.3
+1.56
+0.36
+GIST PCA fold, L = 64
+436.8
+11.42
+20.2
+193.2
+9.85
+2.67
+and proving a single depth-10 tree in one P2 proof requires 46–52 TiB—more than an order of magnitude
+beyond our 944 GiB server even before accounting for multiple trees. Chunking P1 and leaf-splitting P2 turn
+prover memory into a tunable knob, keeping Peak RSS within 18–364 GiB in Table 6 (and down to 52 GiB for
+unbatched GIST P2).
+Batching compresses certiﬁcates; splitting ﬁxed cores across workers boosts throughput. Within our RAM bud-
+get, batching and multi-worker concurrency serve distinct roles. Batching eight buckets per P2 proof is the
+primary lever for certiﬁcate footprint: because each Plonky2 proof’s size and veriﬁcation time grow only mod-
+estly with circuit size, merging eight buckets cuts the proof count eightfold, reducing per-bucket proof bytes
+by 85–86% and veriﬁcation time by 81–85% across workloads. Its effect on proving throughput and memory
+(Figure 4) depends on power-of-two domain padding. On SIFT (S = 1,024), B = 2 and B = 4 ﬁt inside
+the same 219-row domain, absorbing unused rows and reducing per-bucket proving time to 0.64× at B = 8.
+On GIST (S = 1,024), increasing B from 1 to 8 doubles the domain M at each step from 220 to 223; across
+the four batch means, proving time ﬁts aM log2 M + b (R2 = 0.9993), rising from 44.3 to 503.9 s per proof
+(+42% per bucket).
+Concurrency addresses CPU utilization instead. Because a single Plonky2 proof saturates well below 256
+threads, dividing the same 256-thread budget across eight independent workers (32 threads each) accelerates
+P2 queues by 4.9–6.3× with no extra cores (Figure 5, left). The trade-off is aggregate memory provisioning:
+on GIST (S = 1,024), summed worker peak RSS grows from 58 GiB at W = 1 to 310 GiB at W = 8.
+Bucket proofs dominate, making build audits ofﬂine and reusable. In a full end-to-end run on SIFT1M (L = 8),
+one worker proved the entire index in 11.64 h—123 P1 proofs covering one million records and 1,024 batched
+16
+
+
+210
+213
+220
+Records / P1 proof
+4
+64
+1K
+16K
+Peak RSS (GiB)
+944 GiB
+1
+8
+1024
+Buckets / P2 proof
+4
+64
+1K
+16K
+944 GiB
+SIFT
+GIST
+Figure 3 Measured Peak RSS (solid) and linear extrapolations (dashed/shaded) versus 944 GiB server RAM. P2’s right
+endpoint covers a single tree, not a forest.
+P2 proofs (B = 8) covering all 8,192 buckets—and a separate veriﬁer checked the 0.20 GiB certiﬁcate in
+20.27 s. This measured time is 17% faster than Table 7’s 14.1 h sum of small-sample means, showing that the
+component sum is conservative on this full-scale workload.
+For raw routing in Table 7, shared P1 chunks account for under 3% of eight-tree build work on both datasets;
+P2 bucket proofs dominate. At ﬁxed LS = 8,192, growing from 8 to 64 trees adds three levels per tree and
+increases the bucket count 64× (from 8,192 to 524,288). Despite smaller buckets, total serial build work
+rises 12.6× on SIFT (14.1 to 177.3 h) and 6.0× on GIST (147.0 to 875.0 h), with 64-tree certiﬁcates reaching
+10.4–11.7 GiB (18–22 min to verify). Because the certiﬁcate is published once per index version and reused
+by all veriﬁers without exposing raw vectors, its cost amortizes over the index’s lifetime (e.g., 42 ms per query
+for the measured SIFT1M index over 106 queries), and independent proofs can be compressed via recursive
+aggregation at extra prover cost.
+Answer to RQ2. Decomposition turns infeasible tens-of-terabyte monolithic proofs into RAM-bounded tasks that also
+unlock multi-core utilization (splitting 256 ﬁxed threads across 8 workers speeds P2 by 5–6×), while batching trims
+per-bucket certiﬁcate size by 85–86%. Nevertheless, P2 bucket proofs still dominate total work, making full-forest
+auditing an ofﬂine, once-per-version investment reused across all veriﬁers and clients.
+5.4
+Query Audit: P3 and P4
+Once a construction certiﬁcate is accepted, auditing a challenged query pays only for L per-tree route/dis-
+tance proofs (P3) plus one cross-tree merge (P4). Because P4 operates solely on the ﬁxed budget of C =
+LS = 8,192 candidate (π, ∆) pairs rather than raw vectors, it is invariant to vector dimension and forest
+shape, requiring 3.0 s proving, 208.9 KiB per proof, 17.7 ms veriﬁcation, and 5.1 GiB peak RSS across all eval-
+uated shapes (Table 6). Query audit cost therefore tracks the L P3 proofs, taking 3.1–11.3 s (4.4–16.2 GiB)
+at S = 1,024 and 1.1–3.1 s (1.2–4.4 GiB) at S = 128.
+On the certiﬁed eight-tree SIFT1M index, audited queries averaged 25.65 s of proving and 0.13 s veriﬁcation,
+with all ten certiﬁcates passing and every top-100 ID list matching plaintext search in rank order. Across
+17
+
+
+1
+2
+4
+8
+Buckets / proof
+0
+200
+400
+600
+Prove (s / proof)
+1
+2
+4
+8
+Buckets / proof
+0
+100
+200
+300
+400
+Worker peak RSS (GiB)
+SIFT
+GIST
+PCA-128
+Figure 4 P2 batching sweep (S = 1,024, H = 10): mean ± SD proving time over eight proofs and worker peak RSS.
+PCA-128 curves are analyzed in Section 5.5.
+all raw-routing shapes in Table 7, a query audit requires 28–76 s of serial proving on SIFT and 94–203 s
+on GIST, 1.4–9.8 MiB of proofs, and under one second of veriﬁcation (0.13–0.87 s on SIFT; 0.17–0.98 s on
+GIST)—three to four orders of magnitude lighter in proving time than construction. Moving from 8 to 64
+trees raises serial query time because it requires eight times as many P3 invocations, yet both batching and
+concurrency mitigate this growth effectively: at S = 128, P3 circuits are small enough that batching eight
+trees absorbs padding and cuts per-tree proving time to 0.34–0.46×, while splitting the same 256 threads
+across eight workers ﬁts easily in RAM and speeds P3 queues by 5.3–6.8× (Figure 5, right) before the 3 s
+merge.
+Answer to RQ3. On the certiﬁed SIFT1M index, audited queries average 25.7 s of serial proving and 0.13 s veriﬁcation;
+across all raw-routing shapes, query audits stay within 28–203 s serial proving, 1.4–9.8 MiB, and under one second of
+veriﬁcation, with eight ﬁxed-budget workers speeding P3 queues by 5.3–6.8×.
+5.5
+Case Study: Reduced-Dimensional PCA Routing
+PCA lifts recall and halves P2, without slowing query proving. On 960-dimensional GIST, projecting routing
+features to d = 128 via integer PCA while keeping 960-dimensional reranking improves both utility and
+plaintext speed (Table 5): recall@100 rises from 12.3% to 17.0% at L = 8 and from 21.3% to 29.4% at
+L = 64 (in the ﬂoating-point reference, PCA-128 reaches 29.3% vs. only 20.5% for random-128, conﬁrming
+that the gain comes from the learned PCA subspace), while Hit@100 climbs from 22.0% to 30.6% at L = 8
+and from 38.6% to 51.4% at L = 64, and plaintext build time drops by nearly half (872 to 452 s). Shorter
+routing vectors also cut batched P2 proving from 503.9 to 208.8 s and peak RSS from 363.7 to 186.9 GiB
+(Table 6 and Figure 4). On the query path (Table 7, right), because the veriﬁer checks the query projection
+zq = U(q −µ) publicly while P3 still authenticates buckets and computes 960-dimensional distances, PCA
+leaves query proving time essentially unchanged (95.3 vs. 93.8 s at L = 8; 193.2 vs. 202.5 s at L = 64) and
+increases per-tree P3 veriﬁcation modestly (43.2 ms at S = 1,024 in Table 6, including per-proof public model
+and query checks, giving 0.36–2.67 s total query veriﬁcation).
+Linear-map folding eliminates the P1 projection bottleneck. Figure 6 and Table 7 (left) compare explicit in-circuit
+projection against VISTA’s linear-map folding (Section 4.7):
+18
+
+
+1
+2
+4
+8
+Workers
+1
+2
+4
+6
+8
+Paired speedup
+P2: bucket
+1
+2
+4
+8
+Workers
+P3: tree query
+SIFT
+GIST
+PCA-128
+S = 1024
+S = 128
+Figure 5 Matched-work P2 and P3 worker scaling (64 requests, B = 1, 256 total threads). Solid: S = 1,024; dashed:
+S = 128; gray: ideal scaling.
+• Explicit in-circuit PCA (ablation): Expanding the dense 960×128 matrix multiply inside P1 consumes roughly
+6.4k gates per record, with 102.7 GiB peak RSS at the largest tested chunk of 256 records (Table 6), raising
+total P1 work from 3.6 h (raw) to 102.9 h. At L = 8, this ﬁxed P1 cost outweighs the P2 reduction and
+makes total build work 10% higher (162.3 vs. 147.0 h). At L = 64, however, P1 amortizes across 64 trees
+and cheaper buckets cut total build work by 39% (536.2 vs. 875.0 h).
+• Folded linear PCA (VISTA): Folding U ⊤βz into bβ removes the matrix multiply from P1 with no extra authority
+trust. P1 returns to 8,192-record chunks with the exact same gate count as raw P1 (1,378.5k gates, 98.7 s,
+and 99.6 GiB peak RSS per proof in Table 6), lowering total P1 work 29× to 3.5 h and total GIST build
+work by 57% at L = 8 (62.9 h) and 50% at L = 64 (436.8 h). Restoring 8,192-record chunks also cuts P1
+proof count 32× (4,096 to 128 at N = 220), shrinking the L = 8 certiﬁcate from 0.96 to 0.23 GiB (2.4 to
+0.5 min to verify), matching raw routing’s size.
+Answer to RQ4. PCA-128 lifts GIST recall (+8.1 pp at L = 64) and halves P2 cost without slowing query proving.
+Folding the public linear map cuts P1 work 29× over explicit in-circuit projection (102.9 to 3.5 h) with no extra trust,
+reducing total GIST build work over raw routing by 57% (L = 8) and 50% (L = 64).
+19
+
+
+P2 (buckets)
+P1 (chunks)
+𝐿= 8 (𝑆= 1,024)
+Recall@100: 12.3% →17.0%
+0
+50
+100
+150
+200
+Serial build audit (hours)
+147 h
+Raw
+162 h
+(+10%)
+Explicit
+PCA
+63 h
+(−57%)
+Folded
+PCA
+𝐿= 64 (𝑆= 128)
+Recall@100: 21.3% →29.4%
+0
+250
+500
+750
+1000
+875 h
+Raw
+536 h
+(−39%)
+Explicit
+PCA
+437 h
+(−50%)
+Folded
+PCA
+Figure 6 GIST1M (D = 960 →d = 128) full-forest construction audit breakdown into P1 (chunks) and P2 (buckets) at
+N = 220, B = 8. Bar labels give total serial hours and change relative to raw routing.
+6
+Conclusion
+We presented VISTA, a system that enables clients to verify that a vector index was constructed faithfully
+from a committed raw database without accessing private vectors or rebuilding the index. By organizing
+an RPF into ﬁxed-capacity leaf buckets and checking local placement, balanced counts, and whole-snapshot
+record preservation, VISTA certiﬁes construction without proving step-by-step sorting and reuses the result-
+ing construction certiﬁcate for audit-on-demand query proofs. Ordinary queries run with zero proof overhead
+at sub-10 ms latency, while challenged queries reuse the certiﬁcate for sub-second veriﬁcation on raw work-
+loads.
+Our Plonky2 prototype veriﬁes million-vector construction and queried top-k answers end-to-end
+within server RAM, scales parallel proving under a ﬁxed thread budget, and eliminates in-circuit PCA projec-
+tion overhead via linear-map folding—verifying an eight-tree SIFT1M certiﬁcate in 20.27 s, audited queries
+in 0.13 s, and cutting GIST build work by 50–57%.
+VISTA takes the released raw snapshot as authoritative and leaves projection randomness and PCA training to
+setup; linear-map folding likewise requires a public, exact linear map, whereas private or nonlinear extractors
+stay outside folding. Because independent chunk and bucket tasks parallelize across machines while total
+ofﬂine work grows with forest size, VISTA best ﬁts long-lived snapshots where many queries amortize one
+certiﬁcate. Looking ahead, accelerating per-tree proving, compressing certiﬁcates via recursive aggregation,
+supporting incremental updates without re-certiﬁcation, and extending audit-by-ﬁnal-partition to other ANN
+indexes remain key open challenges.
+References
+[1] Hervé Abdi and Lynne J Williams. 2010. Principal component analysis. Wiley interdisciplinary reviews: computa-
+tional statistics 2, 4 (2010), 433–459.
+[2] Amirali Abdullah, Alexandr Andoni, Ravindran Kannan, and Robert Krauthgamer. 2014. Spectral approaches to
+20
+
+
+nearest neighbor search. In 2014 IEEE 55th Annual Symposium on Foundations of Computer Science. IEEE, 581–
+590.
+[3] Nikolay Avramov, Hidde Lycklama, Alexander Viand, and Anwar Hithnawi. 2026. Atlas: Efﬁcient Veriﬁable Seman-
+tic Search. arXiv:2609.11841 https://arxiv.org/abs/2609.11841
+[4] Clarivate. 2024. Clarivate Launches AI-Powered Patent Search Solution in Derwent.
+https://clarivate.com/
+news/clarivate-launches-ai-powered-patent-search-solution-in-derwent/ Accessed: 2026-02-06.
+[5] Victor Costan and Srinivas Devadas. 2016. Intel SGX explained. Cryptology ePrint Archive (2016).
+[6] Ningning Cui, Kang Qian, Taotao Cai, Jianxin Li, Xiaochun Yang, Jie Cui, and Hong Zhong. 2023. Towards Multi-
+User, Secure, and Veriﬁable k NN Query in Cloud Database. IEEE Transactions on Knowledge and Data Engineering
+35, 9 (2023), 9333–9349.
+[7] Sanjoy Dasgupta and Yoav Freund. 2008. Random projection trees and low dimensional manifolds. In Proceedings
+of the fortieth annual ACM symposium on Theory of computing. 537–546.
+[8] Aman Dhesi and Purushottam Kar. 2010. Random projection trees revisited. Advances in Neural Information Pro-
+cessing Systems 23 (2010).
+[9] Ariel Gabizon, Zachary J Williamson, and Oana Ciobotaru. 2019. PLONK: Permutations over Lagrange-bases for
+oecumenical noninteractive arguments of knowledge. Cryptology ePrint Archive (2019).
+[10] Aristides Gionis, Piotr Indyk, and Rajeev Motwani. 1999. Similarity search in high dimensions via hashing. In VLDB.
+518–529.
+[11] S Goldwasser, S Micali, and C Rackoff. 1985. The knowledge complexity of interactive proof-systems. In Proceedings
+of the seventeenth annual ACM symposium on Theory of computing. 291–304.
+[12] Jens Groth. 2016. On the size of pairing-based non-interactive arguments. In Advances in Cryptology–EUROCRYPT
+2016: 35th Annual International Conference on the Theory and Applications of Cryptographic Techniques. 305–326.
+[13] Binbin Gu, Juncheng Fang, and Faisal Nawab. 2025. PoneglyphDB: Efﬁcient Non-interactive Zero-Knowledge Proofs
+for Arbitrary SQL-Query Veriﬁcation. Proceedings of the ACM on Management of Data 3, 1 (2025), 1–27.
+[14] Herve Jegou, Matthijs Douze, and Cordelia Schmid. 2011. Product quantization for nearest neighbor search. IEEE
+transactions on pattern analysis and machine intelligence 33, 1 (2011), 117–128.
+[15] Yanze Jiang, Xinyang Yang, Xuanming Liu, Yanpei Guo, and Jiaheng Zhang. 2026. zkRAG: Efﬁciently Proving RAG
+Retrieval in Zero Knowledge. Cryptology ePrint Archive, Report 2026/709 (2026).
+https://eprint.iacr.org/
+2026/709
+[16] Jeff Johnson, Matthijs Douze, and Hervé Jégou. 2021. Billion-scale similarity search with GPUs. IEEE Transactions
+on Big Data 7, 3 (2021), 535–547.
+[17] Dow
+Jones.
+2026.
+Factiva
+News
+Search
+APIs.
+https://developer.dowjones.com/documents/
+site-docs-factiva_apis-factiva_workflow_apis_rest-factiva_news_search Accessed: 2026-02-06.
+[18] Vladimir Karpukhin, Barlas Oguz, Sewon Min, Patrick Lewis, Ledell Wu, Sergey Edunov, Danqi Chen, and Wen-tau
+Yih. 2020. Dense passage retrieval for open-domain question answering. In Proceedings of the 2020 conference on
+empirical methods in natural language processing (EMNLP). 6769–6781.
+[19] Patrick Lewis, Ethan Perez, Aleksandra Piktus, Fabio Petroni, Vladimir Karpukhin, Naman Goyal, Heinrich Küttler,
+Mike Lewis, Wen-tau Yih, Tim Rocktäschel, et al. 2020. Retrieval-augmented generation for knowledge-intensive
+NLP tasks. Advances in neural information processing systems 33 (2020), 9459–9474.
+[20] LexisNexis. 2026. Lexis API. https://www.lexisnexis.com/en-us/products/lexis-api.page Accessed: 2026-
+02-06.
+[21] Xiling Li, Chenkai Weng, Yongxin Xu, Xiao Wang, and Jennie Rogers. 2023. zkSQL: Veriﬁable and efﬁcient query
+evaluation with zero-knowledge proofs. Proceedings of the VLDB Endowment 16, 8 (2023).
+[22] Chenqi Lin, Yubo Cui, Zhelei Zhou, Cheng Hong, Yufei Wang, Zhaohui Chen, and Meng Li. 2026. VeriRAG: Efﬁcient
+Zero-Knowledge Proofs for Veriﬁable Retrieval-Augmented Generation. Cryptology ePrint Archive, Report 2026/637
+(2026). https://eprint.iacr.org/2026/637
+21
+
+
+[23] Lingling Lu, Zhenyu Wen, Ye Yuan, Qinming He, Jianhai Chen, and Zhenguang Liu. 2024. ANNProof: Building a
+veriﬁable and efﬁcient outsourced approximate nearest neighbor search system on blockchain. Future Generation
+Computer Systems 156 (2024), 206–220.
+[24] Yu A Malkov and Dmitry A Yashunin. 2020. Efﬁcient and robust approximate nearest neighbor search using hier-
+archical navigable small world graphs. IEEE transactions on pattern analysis and machine intelligence 42, 4 (2020),
+824–836.
+[25] Ralph C Merkle. 1987. A digital signature based on a conventional encryption function. In Conference on the theory
+and application of cryptographic techniques. Springer, 369–378.
+[26] Karl Pearson. 1901. LIII. On lines and planes of closest ﬁt to systems of points in space. The London, Edinburgh, and
+Dublin philosophical magazine and journal of science 2, 11 (1901), 559–572.
+[27] Polygon Zero. 2026. Plonky2. https://github.com/0xPolygonZero/plonky2 Version 1.1.0; accessed October 8,
+2026.
+[28] Zipeng Qiu, Wenjie Qu, Jiaheng Zhang, and Binhang Yuan. 2026. V3DB: Audit-on-Demand Zero-Knowledge Proofs
+for Veriﬁable Vector Search over Committed Snapshots. Proceedings of the VLDB Endowment 19, 10 (2026), 2604–
+2616.
+[29] Questel. 2026. Sophia Search: AI-Powered Semantic Search.
+https://intelligence.help.questel.com/en/
+support/solutions/articles/77000587553-sophia-search-ai-powered-semantic-search
+Accessed: 2026-
+02-06.
+[30] Michael O. Rabin. 1983. Transaction protection by beacons. J. Comput. System Sci. 27, 2 (1983), 256–267. https:
+//doi.org/10.1016/0022-0000(83)90042-9
+[31] Daniel Reijsbergen, Aung Maw, Zheng Yang, Tien Tuan Anh Dinh, and Jianying Zhou. 2023. TAP: Transparent and
+Privacy-Preserving Data Services. In 32nd USENIX Security Symposium (USENIX Security 23). USENIX Association,
+6489–6506. https://www.usenix.org/conference/usenixsecurity23/presentation/reijsbergen
+[32] Mohamed Sabt, Mohammed Achemlal, and Abdelmadjid Bouabdallah. 2015. Trusted execution environment: What
+it is, and what it is not. In 2015 IEEE Trustcom/BigDataSE/Ispa, Vol. 1. IEEE, 57–64.
+[33] Ewa Syta, Philipp Jovanovic, Eleftherios Kokoris Kogias, Nicolas Gailly, Linus Gasser, Ismail Khofﬁ, Michael J.
+Fischer, and Bryan Ford. 2017.
+Scalable bias-resistant distributed randomness. In IEEE Symposium on Security
+and Privacy (S&P). 444–460. https://doi.org/10.1109/SP.2017.45
+[34] Chenzhao Wang, Jilian Zhang, Xuyang Liu, Kaimin Wei, and Bingwen Feng. 2024. Veriﬁable Graph-Based Approx-
+imate Nearest Neighbor Search. In International Conference on Advanced Data Mining and Applications. Springer,
+3–17.
+[35] Yupeng Zhang, Daniel Genkin, Jonathan Katz, Dimitrios Papadopoulos, and Charalampos Papamanthou. 2017.
+vSQL: Verifying arbitrary SQL queries over dynamic outsourced databases. In 2017 IEEE Symposium on Security and
+Privacy (SP). IEEE, 863–880.
+22

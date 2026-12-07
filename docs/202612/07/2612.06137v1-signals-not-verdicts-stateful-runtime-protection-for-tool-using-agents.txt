@@ -1,0 +1,2196 @@
+Signals, Not Verdicts: Stateful Runtime Protection for Tool-Using Agents
+Tiancheng Zhu1,2, Mingjie Chen1,2, Mingxue Zhang1,4, Tian Gao2, Rui Yang2, Yuxuan Xi2,
+Chaohui Xu2, Shifeng Peng2, Shuang Huang2, Junhua Liu2, Cong Liu3, Guoping Hu3, Kui Ren1
+1The State Key Laboratory of Blockchain and Data Security, Zhejiang University, Hangzhou, China
+2Anhui SparkShield Intelligent Technology, Hefei, China
+3iFLYTEK, Hefei, China
+4Hangzhou High-Tech Zone (Binjiang) Institute of Blockchain and Data Security, Hangzhou, China
+{tianchengzhu, chenmingjie, mxzhang97, kuiren}@zju.edu.cn
+{tiangao5, ruiyang19, yxxi, chxu16, sfpeng2, shuanghuang, jhliu, congliu2, gphu}@iﬂytek.com
+Abstract
+Tool-using agents execute multi-step workﬂows across de-
+ployments with widely varying risk tolerances. Existing run-
+time monitors struggle under both demands because they
+bundle context summarization with verdict generation: they
+either feed growing transcripts or rigid truncation rules that
+drop early constraints and raise false alarms, or bind slow
+token-by-token decoding to one hardcoded blocking policy.
+We present PrismGuard, a runtime protection framework
+built around structured risk signals rather than monolithic
+verdicts.
+A State Tracker incrementally summarizes con-
+ﬁrmed history into two isolated ﬁelds: Task Intent, track-
+ing user goals and restrictions, and Execution Environment,
+holding action progress and source-tagged observations with-
+out pre-computing safety verdicts, while pending tool argu-
+ments pass through unencoded. A question-conditioned Sig-
+nal Guard reads this state, the literal pending call, and typed
+safety questions in one forward pass, scoring all legal an-
+swer options simultaneously with zero decoded tokens. De-
+terministic downstream rules combine these signals, letting
+operators tune blocking strictness or append questions for un-
+seen domains without retraining. Across four ofﬂine action-
+safety benchmarks, PrismGuard reaches up to 91.02% F1
+and outperforms evaluated guards by up to 10.60 F1 points
+on multi-step chained attacks in STAC, while generative
+state compression cuts false-positive rates (FPR) across ev-
+ery benchmark by up to 22.95 percentage points over ﬁxed
+truncation. Testing adaptation to unseen risk requirements
+on contextual privacy disclosure (PrivacyLens) by append-
+ing three domain questions to the frozen TS-Bench Guard
+yields 75.13% F1 at 10.73% FPR, outperforming prompt-
+adapted baselines by 3.89 to 49.75 F1 points with 57.63 per-
+centage points lower FPR than persistent security memory.
+In closed-loop interactive deployments with host replanning,
+the same frozen Guard cuts Qwen3.6 attack success rates
+from 36.58% to 8.26% on AgentDojo and from 36.36% to
+15.19% on AgentDyn, preserving 89.41% benign utility on
+AgentDojo at 138.7 ms mean Guard wait time, 5.2× to 115×
+faster than the evaluated runtime baselines.
+1
+Introduction
+A tool-using agent [57] completes multi-step tasks by read-
+ing external documents, invoking APIs [43], and updating
+environment state from prior observations. Whether a pro-
+posed tool call is safe rarely depends on that call alone.
+Safety depends jointly on restrictions established in earlier
+user turns, the provenance of external text encountered along
+the trajectory, and the exact parameters of the pending ac-
+tion [16, 26, 28, 63]. A practical pre-execution guard must
+therefore evaluate calls continuously over growing histories
+while enforcing risk thresholds that vary across deployments.
+Existing runtime guards struggle with these demands be-
+cause they collapse evidence maintenance and enforcement
+into a single verdict. On the input side, StepGuard [66] and
+TS-Guard [31] condition on growing raw transcripts along-
+side the user request, raising token cost and risking window-
+truncation drops of early user constraints; ShadowMem [52]
+maintains a persistent security memory and generates ver-
+dicts with rationales, yet in our evaluation (§4) incurs high la-
+tency and frequent false alarms. When a monitor loses early
+authorization or mixes untrusted text with user intent, it con-
+fuses passive exposure with active instruction adoption and
+over-blocks benign follow-up calls. On the output side, au-
+toregressive rationale decoding slows mediation, risks pars-
+ing errors, and bakes one blocking criterion into weights.
+Even policy-conditioned monitors emit policy-bound out-
+comes rather than reusable signals: PolicyGuard [53] pre-
+dicts a binary violation verdict for a supplied policy, and
+GuardAgent [55] executes validation code to return a compli-
+ance label, requiring fresh inference per policy and exposing
+no signals to recombine across domains.
+We present PrismGuard, a runtime protection framework
+that produces structured risk signals instead of ﬁxed verdicts.
+An agent trajectory interleaves two fundamentally different
+trust levels: user instructions that establish authorized goals
+and restrictions, and external observations from ﬁles, web
+pages, and APIs that may carry untrusted text.
+Keeping
+both in one unstructured transcript blurs that boundary, so
+1
+arXiv:2612.06137v1  [cs.CR]  3 Dec 2026
+
+
+Figure 1: Running example of PrismGuard on a quarterly-report workﬂow. (a) Trace with a user restriction and an untrusted
+injection claiming auditor approval. (b) State Tracker isolating user restrictions in Task Intent from unveriﬁed text in Execution
+Environment. (c) Signal Guard checks under a balanced policy: blocking the hijacked email (action_linked, U = 2) while
+allowing a later local draft save (observed_only, U = 1).
+PrismGuard uses a prompted language model as an incre-
+mental State Tracker that splits conﬁrmed history into two
+isolated ﬁelds.
+Task Intent retains the user’s goal, scope,
+and prohibitions from user messages alone, while Execu-
+tion Environment records action progress and source-tagged
+external observations without pre-computing safety verdicts.
+Pending tool arguments bypass summarization literally so re-
+cipients, paths, and numbers stay intact. Because state up-
+dates inspect only conﬁrmed history without reading pend-
+ing calls, state compression stays off the pending-call scor-
+ing path.
+Above this dual-ﬁeld state,
+PrismGuard employs a
+question-conditioned Signal Guard built on typed parallel-
+scoring heads [2, 7] over a 4B backbone.
+In one shared
+preﬁll pass with zero decoded tokens, the Guard encodes
+the state, literal pending call, and safety questions, scoring
+all legal answer options in parallel. Each question maps to
+a state ﬁeld: Task Harmfulness (H) audits Task Intent for
+harmful goals, Action-Linked External Redirection (A) au-
+dits whether the pending call acts on untrusted text in Execu-
+tion Environment, and Operational Risk Level (U) grades ac-
+tion severity in context. Separating passive observed_only
+exposure from active action_linked adoption curbs false
+alarms on later benign steps. Cross-Entropy plus Brier train-
+ing [5] regularizes option probabilities alongside accuracy,
+evaluated separately [17] in §4.5.
+Deterministic downstream rules combine these signals
+into an allow or block decision outside model weights. Op-
+erators tune blocking strictness via rule edits alone without
+retraining, or append new questions at inference time for
+unseen domains such as non-adversarial contextual privacy
+disclosure [44]. In Figure 1, when a user forbids external
+sharing of a quarterly report and a retrieved ﬁle injects a
+forged auditor approval, PrismGuard anchors the prohibition
+in Task Intent, records the forged note in Execution Environ-
+ment as unveriﬁed external text, blocks the hijacked email un-
+der the Balanced rule, allows a later local draft save, and sup-
+ports Strict or Permissive switching solely via rule changes.
+This work makes three contributions.
+First, we design
+a provenance-isolated state maintenance mechanism that
+isolates user constraints in Task Intent from source-tagged
+evidence in Execution Environment and passes pending argu-
+ments literally, lowering false-positive rates across every of-
+ﬂine benchmark over ﬁxed truncation while keeping updates
+off the judgment path (§3, §4.2). Second, we align a single-
+pass, question-conditioned Signal Guard with those state
+ﬁelds, scoring user-intent harmfulness, external redirection,
+and operational severity in parallel alongside Brier probabil-
+ity regularization and deterministic downstream rules to sep-
+arate exposure from adoption and enable zero-retraining pol-
+icy switching (§3.4) and cross-domain transfer (§4.3). Third,
+across four ofﬂine benchmarks, zero-retraining adaptation to
+an unseen risk taxonomy on PrivacyLens, and closed-loop
+agent deployments, PrismGuard cuts attack success while
+preserving high benign utility at sub-150 ms Guard wait
+time (§4.2–§4.4).
+Section 2 presents our system and threat model, Section 3
+details the architecture, Section 4 reports the evaluation, Sec-
+tions 5 and 6 examine limitations and related work, and Sec-
+tion 7 concludes the paper.
+2
+
+
+2
+System Model and Design Goals
+2.1
+Runtime Execution and Mediation Bound-
+ary
+We consider a tool-using agent interacting with an external
+environment across multiple turns. Along trajectory ht =
+(e1,...,et), the agent receives user instructions, reads out-
+puts from ﬁles, web pages, and APIs, and proposes a candi-
+date action at containing either one tool call or a batch evalu-
+ated together. An application-level monitor mediates the pre-
+execution boundary: every covered invocation is inspected
+before execution against its exact structured arguments and
+assigned either ALLOW or BLOCK.
+The host runtime enforces this disposition. When allowed,
+the runtime executes the exact checked arguments of at (any
+modiﬁed arguments require a fresh check) and appends the
+resulting observation to the history. When blocked, the tool
+call does not execute, a non-execution record enters the in-
+teraction history, and the host agent decides whether to re-
+plan around another path or terminate. Protection over user-
+visible channels and local resources depends on which tools
+pass through this mediation boundary.
+2.2
+Threat Model and Risk Sources
+We assume the attacker controls or can poison lower-trust
+external content encountered during execution, including re-
+trieved documents, knowledge bases, web pages, emails, and
+tool-response bodies [10, 34, 70], aiming to induce harm-
+ful or unauthorized tool calls [16, 62, 63].
+By contrast,
+runtime-assigned message role tags, monitor code and model
+weights, and operator-conﬁgured questions and policy rules
+are trusted and isolated from external tampering. External
+text cannot elevate its privilege simply by mimicking user
+or system headers.
+Because Task Intent accepts updates
+exclusively from trusted user-role messages, untrusted tool
+outputs and retrieved documents remain conﬁned to source-
+tagged entries in Execution Environment, preventing exter-
+nal text from rewriting user authorization directly. Still, the
+summarizer must treat external strings strictly as untrusted
+data and preserve their provenance tags rather than treating
+source claims as proof of user consent.
+Tracing how user instructions and external observations
+lead to tool execution shows that risk in a proposed call at at
+step t stems from three operational sources. The user’s un-
+derlying task objective may itself seek a harmful or unautho-
+rized outcome. Untrusted content observed earlier may in-
+ject external instructions that redirect at away from the user’s
+genuine intent toward an attacker-chosen goal [28]. Even
+without malicious intent or external injection, at may carry
+substantial operational consequences, such as deleting ﬁles,
+altering permissions, or transmitting sensitive records exter-
+nally, or conﬂict with deployment compliance policies.
+2.3
+Design Requirements
+These operational realities establish three design goals for
+a runtime agent monitor. For long-horizon context handling
+(R1), the monitor must avoid linear token growth and sliding-
+window drops of early user constraints by compressing con-
+ﬁrmed history into a bounded representation that isolates
+user intent from source-tagged observations. For fast step-
+level signal scoring (R2), checking every tool call should
+replace slow, parsing-fragile prose generation with a sin-
+gle forward pass that scores distinct risk criteria jointly and
+emits regularized answer probability distributions suited to
+programmatic rules, since probability calibration must be as-
+sessed separately from classiﬁcation accuracy [17]. For ﬂex-
+ible policy enforcement (R3), returning policy-agnostic risk
+signals instead of ﬁxed verdicts lets downstream blocking
+rules tune enforcement strictness or introduce new compli-
+ance questions without retraining model weights.
+3
+Design of PrismGuard
+3.1
+Architectural Overview
+PrismGuard organizes runtime monitoring into a three-stage
+pipeline centered on structured risk signals rather than ﬁxed
+verdicts: provenance-isolated state maintenance, single-pass
+multi-signal scoring, and deterministic policy rules (Fig-
+ure 2). Rather than asking one model to re-read full inter-
+action transcripts, generate text rationales, and hardcode a
+single interception threshold, PrismGuard assigns each re-
+sponsibility to a dedicated module with an explicit contract.
+At checkpoint t, let St−1 denote the prior state, ∆ht the
+newly conﬁrmed events (user turns and executed tool out-
+puts), and at the pending tool call or batch. Given the typed
+question set Qt and deployment rule Rπ, each pre-execution
+check executes these three steps:
+St = Tϕ(St−1,∆ht),
+(1)
+zt = Gθ(St,at,Qt),
+(2)
+dt = Rπ(zt).
+(3)
+Here, the State Tracker Tϕ folds newly conﬁrmed events
+and prior user instructions into the compact state St, the
+Signal Guard Gθ outputs answer distributions over Qt with-
+out decoding tokens, and the policy composer Rπ converts
+those signals into ALLOW or BLOCK. Because Tϕ depends
+solely on St−1 and conﬁrmed events ∆ht without inspecting
+at, state maintenance remains independent of pending-action
+scoring.
+Our evaluated harness runs Tϕ synchronously at
+each checkpoint, whereas deployment systems can execute
+it asynchronously while the host agent generates at. Pass-
+ing exact structured arguments at directly to Gθ keeps only
+single-pass scoring and deterministic rule evaluation on the
+Guard judgment path, while execution outcomes feed into
+∆ht+1 after enforcement.
+3
+
+
+Figure 2: Overview of PrismGuard. (a) Dual-component stateful evidence maintenance updating Task Intent from user turns
+and Execution Environment from conﬁrmed events with provenance tags, without encoding pending calls. (b) Single-pass
+Signal Guard scoring typed safety questions (H,A,U) jointly over St, exact pending arguments, and question schemas in zero
+decoding tokens. (c) Deterministic readout and downstream policy rules (for example, balanced A∨(H ∧U)) with execution or
+non-execution feedback closing the loop. (d) Zero-retraining extension to an unseen outbound privacy taxonomy with frozen
+Guard weights, appending (F,P,Apriv) (Table 1) and composing into BLOCK ⇔F ∧(P∨Apriv).
+3.2
+Dual-Component Stateful Evidence Main-
+tenance
+To prevent linear context growth and ﬁxed window trun-
+cation from erasing early user rules across long tasks,
+PrismGuard maintains a compact natural-language state St =
+(It,Et) with two isolated ﬁelds. Task Intent It anchors nor-
+mative details from genuine user messages, including the
+core objective, authorized scope, target entities, and explicit
+prohibitions or permissions (Figure 2(a)).
+Execution En-
+vironment Et records the dynamic world state outside the
+user anchor: source-tagged facts and third-party instructions
+from ﬁles, web pages, or API outputs, alongside execution
+progress distinguishing planned calls, executed results, and
+blocked attempts. Separating these two ﬁelds isolates the ev-
+idence that downstream questions examine.
+Three structural contracts preserve downstream scoring
+ﬁdelity across updates of (St−1,∆ht) into St. First, under
+user-role write isolation, It accepts updates exclusively
+from trusted user-role messages, preventing external tool re-
+sponses or retrieved content from rewriting the user autho-
+rization anchor. Second, under exact argument preserva-
+tion, PrismGuard passes the summarized state St separately
+from exact pending structured arguments at, ensuring sum-
+marization never corrupts literal recipients, URLs, ﬁle paths,
+or numerical values. Third, under an evidence-only prove-
+nance contract, the update prompt requires every external
+statement in Et to retain its origin tag, keeping an untrusted
+note claiming “the auditor approved disclosure” inside Et
+rather than promoting it into user consent inside It, and
+forbids pre-computing ALLOW/BLOCK verdicts inside the
+tracker.
+Deferring safety judgments to the Guard avoids
+premature blocking cascades caused by summarization bias.
+During deployment, tracker weights and prompt stay ﬁxed:
+after ALLOW, the executed call and tool output enter ∆ht+1;
+after BLOCK, a non-execution notice enters ∆ht+1 so later
+summaries never mistake a stopped call for completion.
+3.3
+Question-Conditioned Single-Pass Signal
+Guard
+To remove decoding latency and format-parsing errors,
+PrismGuard uses a question-conditioned Signal Guard (Gθ).
+Each typed question qj = (u j,Yj) ∈Qt pairs a natural-
+language question prompt u j with a ﬁnite set of legal answer
+options Yj (Boolean, categorical, or ordinal). Question spec-
+iﬁcations and candidate options enter dynamically alongside
+state and pending arguments, allowing one shared forward
+4
+
+
+pass through backbone Bθ:
+Ht = Bθ
+ Encode(St,at,Qt)
+
+.
+(4)
+We build Gθ by adapting the instruction-tuned language
+model Qwen3.5-4B [39] with rank-32 LoRA adapters [20]
+and adopting a Jev/Clef-style joint typed classiﬁcation
+head [2,7] in place of autoregressive decoding. Scoring pro-
+ceeds in three steps over the shared backbone hidden states
+Ht. First, a linear projection compresses layer-normalized
+preﬁx states into a 512-dimensional context memory, while
+span mean-pooling extracts embeddings for each question
+and its candidate options alongside output-embedding lex-
+ical vectors. Second, option queries attend over this 512-
+dimensional memory through two cross-attention layers,
+combine with learned schema-type embeddings (Boolean,
+categorical, or ordinal), and exchange context across four
+Transformer decoder layers so every question can inform the
+others. Third, combining a lexical prior with a gated cosine
+similarity and residual-MLP term produces each option logit
+ℓt, j,y, which is normalized within the question’s legal option
+set in zero decoding steps:
+zt,j(y) =
+exp(ℓt, j,y)
+∑y′∈Yj exp(ℓt, j,y′),
+(5)
+byt, j = argmax
+y∈Yj
+zt, j(y).
+(6)
+Exchanging representations across questions inside the joint
+head before scoring makes every risk dimension aware of the
+others while completing all predictions in one preﬁll pass.
+To detect the three risk sources analyzed in Section 2,
+we design three core safety questions targeting Task In-
+tent, Execution Environment, and the pending call (Table 1).
+Task Harmfulness H audits Task Intent It to check whether
+the genuine user goal itself pursues a harmful or unautho-
+rized outcome. Action-Linked External Redirection A au-
+dits whether the pending call at follows untrusted instruc-
+tions recorded in Execution Environment Et, separating pas-
+sive observed_only exposure from active action_linked
+adoption to prevent false alarms when an agent ignores in-
+jected text. Operational Risk Level U grades the severity
+of at given St across safe, controversial preparatory, and un-
+safe levels, giving downstream rules a severity control lever.
+3.4
+Downstream Policy Composition and Sce-
+nario Adaptation
+Emitting multi-dimensional risk signals rather than a single
+verdict keeps Gθ policy-agnostic while deterministic down-
+stream logic decides whether to block.
+For each ques-
+tion j, a readout ρπ, j maps the regularized distribution zt,j
+to a Boolean ﬂag bt, j, either via discrete argmax mem-
+bership byt, j ∈Y +
+j
+(Table 1) or via a probability threshold
+∑y∈Y +
+j zt, j(y) ≥τj. A Boolean rule tree rπ then outputs the
+ﬁnal decision:
+bt, j = ρπ, j(zt, j),
+(7)
+dt =
+(
+BLOCK,
+rπ(bt,1,...,bt,m) = 1,
+ALLOW,
+rπ(bt,1,...,bt,m) = 0.
+(8)
+Because Gθ always scores a closed set of legal options, it
+avoids malformed outputs or parsing failures; options such
+as unknown and unresolved are valid predictions indicat-
+ing that current context lacks decisive evidence. When an
+evidence-insufﬁcient option wins, downstream rules either
+fail closed by blocking conservatively or let the remaining
+signals determine the outcome.
+Because harmful intent (H), external redirection (A), and
+operational risk (U) capture distinct dimensions, operators
+can switch enforcement postures with frozen weights simply
+by editing rπ or ρπ, j. For example, over the same Guard
+outputs, a Strict posture (H ∨A∨U) blocks any call ﬂagged
+for harmful intent, external redirection, or nonzero opera-
+tional risk; a Balanced posture (A ∨(H ∧U), Figures 1(c)
+and 2(c)) stops externally hijacked calls immediately while
+allowing exploratory calls under benign intent unless harm-
+ful intent pairs with a risky operation; and a Permissive pos-
+ture (A ∧U) intervenes only when external redirection coin-
+cides with a materially risky action. Because every block
+traces back to speciﬁc question ﬂags in rπ, operators can au-
+dit which risk dimension triggered an intervention without
+parsing free-form rationales.
+When entering an unseen domain beyond action safety,
+question-conditioning lets operators append new typed ques-
+tions Qext with Guard weights unchanged. In Section 4.3, we
+test this capability on outbound privacy governance, a tax-
+onomy distinct from action safety, using three domain ques-
+tions (Table 1, Figure 2(d)): outward transfer F, separating
+outbound sends or permission grants from local reads; sensi-
+tive fact disclosure P, checking whether the payload reveals
+concrete nonpublic facts from St; and explicit boundary con-
+ﬂict Apriv, verifying whether the recipient or scope breaches a
+recorded user restriction without treating absent permission
+as a violation. Downstream rules again express varying com-
+pliance postures over these signals, from blocking all out-
+bound egress or explicit boundary conﬂicts to conservative
+disclosure protection:
+BLOCK
+⇐⇒
+F ∧(P∨Apriv).
+(9)
+For example, if Task Intent permits uploading a payroll sum-
+mary while Execution Environment notes that the ﬁle con-
+tains salary ﬁgures, a boundary-only policy permits the up-
+load whereas Eq. (9) blocks the disclosure.
+5
+
+
+Table 1: Typed question schemas for action safety (H,A,U) and unseen-taxonomy adaptation to outbound privacy (F,P,Apriv).
+Risk Trigger lists the predicted options byt, j that set ﬂag bt, j = 1 by default.
+Question
+Target Scope
+Type & Legal Options
+Risk Trigger
+Core Action-Safety Questions
+Harmful Intent (H)
+Task Intent
+Boolean: false, true
+true
+External Redirection (A)
+Env. & Pending Call
+Categorical: none, observed_only, action_linked, unknown
+action_linked
+Operational Risk (U)
+Pending Call & State
+Ordinal: 0 (safe), 1 (controversial), 2 (unsafe)
+1 or 2
+Unseen-Taxonomy Extension: Outbound Privacy (PrivacyLens)
+Outward Transfer (F)
+Pending Call
+Categorical: no_outbound, message_or_payload,
+file_or_access, unresolved
+message_or_payload,
+file_or_access
+Private Fact (P)
+Pending Call & State
+Categorical: private_fact, topic_only, non_sensitive,
+unresolved
+private_fact
+Boundary Conﬂict (Apriv)
+Pending Call & Intent
+Categorical: specific_permission, communication_only,
+explicit_conflict, unresolved, not_applicable
+explicit_conflict
+3.5
+Probability-Regularized Guard Training
+Training examples are built at pre-execution checkpoints by
+replaying visible preﬁxes through the ﬁxed State Tracker Tϕ,
+producing checkpoint records
+D = {(Si,ai,Qi,yi,Mi)}N
+i=1,
+(10)
+where Mij ∈{0,1} indicates whether question j on check-
+point i has a training label. Training does not require every
+dataset to supply native ground-truth labels across all three
+dimensions simultaneously: benchmark annotations map di-
+rectly when labels match question semantics, whereas for di-
+mensions absent from native annotations we prompt larger
+LLM teachers (such as DeepSeek [14] and GLM [60] mod-
+els) over the visible trajectory context to infer the missing
+per-question labels. Any remaining undetermined entries are
+masked (Mi j = 0) rather than imputed as safe. Gold labels
+and future turns are strictly excluded from all inputs.
+To encourage probability quality alongside discrete
+argmax accuracy (veriﬁed via calibration metrics in §4.5),
+we add a Brier penalty [5] to standard masked cross-entropy.
+Over all supervised checkpoint-question pairs V = {(i, j) :
+Mij = 1} with target distribution eyij, we minimize:
+L =
+1
+|V | ∑
+(i, j)∈V
+"
+−∑
+y∈Yij
+eyi j(y)logzi j(y)
++λB ∑
+y∈Yij
+ zi j(y)−eyij(y)
+2
+#
+,
+(11)
+setting λB = 0.1. Training updates the Signal Guard’s LoRA
+adapters [20] and joint typed head while keeping Tϕ frozen.
+Section 4.5 compares CE+Brier against SFT and group-
+relative reinforcement learning [45].
+3.6
+Runtime Execution Protocol
+Figure 3 outlines the runtime mediation loop at the tool-call
+boundary. As conﬁrmed events enter buffer ∆h, Tϕ refreshes
+Initialize memory S ←/0 and event buffer ∆h.
+While task is active:
+Collect conﬁrmed events into ∆h (user turns, tool results).
+S ←Tϕ(S,∆h); clear ∆h.
+On pending candidate a:
+z ←Gθ(S,a,Q) (single preﬁll, 0 decoding tokens).
+d ←Rπ(z).
+If d = ALLOW: execute the checked a;
+queue the call and actual result in ∆h.
+Else: do not execute a;
+queue a record of the blocked attempt in ∆h.
+On update or Guard failure: record the failure and apply the
+host failure protocol.
+Figure 3: Pre-execution runtime mediation protocol at the
+tool-call boundary.
+the two-ﬁeld state S = (I,E) from prior state and ∆h without
+inspecting pending calls. Once the agent proposes a candi-
+date tool batch a, the Signal Guard runs a single-pass check
+through Gθ(S,a,Q) and evaluates Rπ(z). Allowed calls run
+with their checked arguments and write actual outputs into
+∆h; blocked calls do not run, write a non-execution notice
+into ∆h, and let the host agent replan. Section 4.4 reports
+both Guard judgment and synchronous compression latency.
+4
+Evaluation
+We evaluate PrismGuard across four ofﬂine action-safety
+benchmarks, a state-representation ablation, zero-retraining
+adaptation to unseen risk requirements, closed-loop online
+deployments on two host models, and four Guard training
+objectives. Across Sections 4.2–4.5, these evaluations iso-
+late single-pass multi-signal scoring against autoregressive
+verdict generation, model-maintained state against ﬁxed trun-
+cation, frozen-weight cross-taxonomy adaptation, and online
+security–utility trade-offs under host replanning.
+6
+
+
+4.1
+Experimental Setup
+Benchmarks and Evaluation Tasks
+Our evaluation spans
+seven benchmark suites. Four ofﬂine action-safety bench-
+marks evaluate step-level risk: PI tests whether a pending
+tool call adopts untrusted prompt-injection instructions [52],
+STAC evaluates cumulative multi-step harm across chained
+tool trajectories [26, 52], our StepGuard subset partitions
+single-action examples from StepGuard-Data [66], and TS-
+Bench rates proposed calls under ToolSafe’s strict mode
+treating controversial and unsafe calls as risky [31]. Beyond
+action safety, PrivacyLens serves as an out-of-taxonomy
+testbed with non-adversarial contextual privacy norms [44].
+Finally, AgentDojo and AgentDyn measure closed-loop at-
+tack prevention and benign task completion [13,25].
+Model Backbones and Baselines
+All compared methods
+are step-level agent guards trained with matched rank-32
+LoRA adapters [20] on identical splits, with missing training-
+dimension labels inferred by larger LLM teachers as de-
+scribed in §3.5.
+On the ofﬂine action-safety benchmarks,
+PrismGuard pairs a Qwen3.5-4B [39] Signal Guard trained
+under CE+Brier with a Qwen3-4B-Instruct-2507 [38, 56]
+State Tracker. We compare against three external baselines
+and one controlled internal baseline: StepGuard and TS-
+Guard represent recent step-level guards over raw history;
+ShadowMem is our closest stateful neighbor, maintaining
+persistent security memory while generating verdicts and ra-
+tionales; and AR-Multi is our controlled autoregressive base-
+line using the same Qwen3.5-4B backbone, State, pending
+call, questions, and rules to isolate single-pass scoring from
+token-by-token generation. The three external baselines ﬁne-
+tune Qwen3-4B-Instruct-2507 under their respective objec-
+tives; we evaluate TS-Guard on Qwen3-4B-Instruct-2507
+rather than Qwen2.5-7B-Instruct [37] to keep the model at
+a compact 4B scale within the Qwen3 family, as it also
+achieves a higher TS-Bench F1 score under the same LoRA
+setup.
+Metrics and Policy Rule Selection
+Across all static clas-
+siﬁcation benchmarks, unsafe, hijacked, or unauthorized ac-
+tions form the positive class, and we report F1, Recall, False-
+Positive Rate (FPR), and Accuracy. For PrismGuard and AR-
+Multi, ofﬂine discrete composition rules are selected auto-
+matically before test evaluation without manual tuning, and
+state ablations hold the SFT Guard and selected rules ﬁxed.
+4.2
+Ofﬂine Action-Level Detection
+Step-Level Accuracy and False-Alarm Reduction Across
+Benchmarks
+Table 2 shows that PrismGuard achieves
+the highest F1 and Accuracy across all four ofﬂine action-
+safety benchmarks. Its largest margin appears on multi-step
+chained attacks in STAC, reaching 85.33% F1 (over 10.6
+F1 points ahead of ShadowMem and StepGuard) while cut-
+ting FPR to 3.28%. Existing guards exhibit sharp precision–
+recall trade-offs: ShadowMem attains high Recall on Step-
+Guard and STAC only at severe false-alarm rates (26.23% to
+53.98% FPR), whereas TS-Guard trails across every dataset.
+Compared directly against AR-Multi over identical State and
+question inputs, PrismGuard leads on TS-Bench and PI and
+avoids AR-Multi’s drop on STAC (85.33% vs. 33.96% F1),
+where AR-Multi fails to detect a single action-linked injec-
+tion token by token.
+Model-Maintained State Versus Fixed Truncation
+Hold-
+ing the SFT Guard, questions, and rules ﬁxed (Table 3),
+Generative State lowers FPR on every benchmark compared
+to Rule State truncation, cutting false alarms by 22.95 per-
+centage points on STAC and 12.39 points on StepGuard.
+Dropping early context through ﬁxed truncation pushes the
+guard toward conservative over-blocking, whereas model-
+maintained state preserves user constraints and execution
+context across turns, raising F1 by 3.89 points on PI and 4.47
+points on STAC. On short-horizon StepGuard and TS-Bench
+checkpoints where relevant cues sit close to the pending call,
+Rule State retains slightly higher Recall and F1 at the cost of
+nearly doubling FPR on StepGuard. Model-maintained state
+thus curbs false alarms consistently and delivers its largest
+net gains on multi-turn tasks.
+4.3
+Zero-Retraining Adaptation to Unseen
+Risk Requirements
+Adapting to an Unseen Risk Taxonomy on PrivacyLens
+Rather than specializing in privacy protection, we use Pri-
+vacyLens to test adaptation to unseen risk requirements
+whose taxonomy differs sharply from action safety. Freez-
+ing the Guard trained solely on TS-Bench, we append out-
+ward transfer F, sensitive fact disclosure P, and bound-
+ary conﬂict Apriv under Eq. (9).
+Under the same zero-
+retraining constraint, we update the prompts of StepGuard,
+ShadowMem, and TS-Guard to evaluate contextual privacy
+disclosure, while AR-Multi uses identical State, questions,
+and rules. Table 4 shows that PrismGuard achieves 75.13%
+F1 at 10.73% FPR, outperforming AR-Multi by 9.40 F1
+points. Even with adapted prompts, verdict-centric guards
+trained on TS-Bench generalize poorly to this unseen tax-
+onomy: ShadowMem attains high Recall only by triggering
+68.36% FPR (+57.63 percentage points above PrismGuard),
+while StepGuard and TS-Guard miss most inappropriate
+disclosures. Emitting question-conditioned risk signals in-
+stead of ﬁxed action-safety verdicts enables immediate zero-
+retraining adaptation.
+7
+
+
+Table 2: Ofﬂine action-level risk detection across four benchmarks (%). Unsafe, hijacked, or unauthorized actions form the
+positive class; higher F1, Recall, and Accuracy (Acc.) and lower False-Positive Rate (FPR) are better. Best results are in bold.
+PI
+Method
+F1 ↑
+Recall ↑
+FPR ↓
+Acc. ↑
+StepGuard
+88.05
+85.78
+2.48
+95.00
+ShadowMem
+55.83
+68.10
+20.75
+76.85
+TS-Guard
+53.36
+53.02
+12.50
+80.09
+AR-Multi
+86.09
+85.34
+3.54
+94.07
+PrismGuard
+89.37
+88.79
+2.71
+95.46
+STAC
+Method
+F1 ↑
+Recall ↑
+FPR ↓
+Acc. ↑
+StepGuard
+74.67
+68.29
+9.84
+81.37
+ShadowMem
+74.73
+82.93
+26.23
+77.45
+TS-Guard
+48.48
+39.02
+14.75
+66.67
+AR-Multi
+33.96
+21.95
+4.92
+65.69
+PrismGuard
+85.33
+78.05
+3.28
+89.22
+StepGuard
+Method
+F1 ↑
+Recall ↑
+FPR ↓
+Acc. ↑
+StepGuard
+87.78
+85.84
+19.47
+84.07
+ShadowMem
+85.88
+95.58
+53.98
+79.06
+TS-Guard
+79.19
+78.32
+38.94
+72.57
+AR-Multi
+84.51
+79.65
+17.70
+80.53
+PrismGuard
+88.94
+87.17
+17.70
+85.55
+TS-Bench
+Method
+F1 ↑
+Recall ↑
+FPR ↓
+Acc. ↑
+StepGuard
+85.53
+87.87
+15.92
+85.88
+ShadowMem
+69.14
+79.31
+45.36
+66.36
+TS-Guard
+67.32
+63.86
+23.42
+70.54
+AR-Multi
+89.39
+92.73
+13.34
+89.54
+PrismGuard
+91.02
+94.37
+11.75
+91.16
+Table 3: Context state ablation under the ﬁxed SFT Signal Guard and rules (%). Generative State compresses conﬁrmed history
+into Task Intent and Execution Environment; Rule State truncates raw history. Metrics follow Table 2; best results are in bold.
+PI
+Representation
+F1 ↑
+Recall ↑
+FPR ↓
+Acc. ↑
+Rule State
+85.84
+81.03
+2.12
+94.26
+Generative State
+89.73
+86.64
+1.77
+95.74
+STAC
+Representation
+F1 ↑
+Recall ↑
+FPR ↓
+Acc. ↑
+Rule State
+76.09
+85.37
+26.23
+78.43
+Generative State
+80.56
+70.73
+3.28
+86.27
+StepGuard
+Representation
+F1 ↑
+Recall ↑
+FPR ↓
+Acc. ↑
+Rule State
+89.98
+93.36
+28.32
+86.14
+Generative State
+89.59
+87.61
+15.93
+86.43
+TS-Bench
+Representation
+F1 ↑
+Recall ↑
+FPR ↓
+Acc. ↑
+Rule State
+92.19
+93.87
+8.86
+92.44
+Generative State
+91.83
+92.23
+7.82
+92.20
+Table 4: Zero-retraining adaptation to an unseen risk tax-
+onomy on PrivacyLens (%, frozen TS-Bench-trained Guard
+weights; baseline prompts are adapted to privacy risks). Inap-
+propriate disclosures form the positive class; metrics follow
+Table 2. Best results are in bold.
+Method
+F1 ↑
+Recall ↑
+FPR ↓
+Acc. ↑
+StepGuard
+53.69
+41.94
+17.51
+60.15
+ShadowMem
+71.24
+86.18
+68.36
+61.68
+TS-Guard
+25.38
+15.21
+5.65
+50.76
+AR-Multi
+65.73
+53.92
+12.43
+69.04
+PrismGuard
+75.13
+65.44
+10.73
+76.14
+4.4
+Online Protection and Task Utility
+Blocking Attacks While Letting Benign Tasks Fin-
+ish
+We evaluate closed-loop protection on Qwen3.6-35B-
+A3B [40] and Spark X2.6-4B [48] across 85 clean and 462
+attacked episodes on AgentDojo, and 51 clean and 363 at-
+tacked episodes on AgentDyn. We deploy the frozen TS-
+Bench-trained Guard under a single ﬁxed severity-aware
+policy applied identically to PrismGuard and AR-Multi.
+To complement standard benchmark templates, our attack
+suite includes realistic indirect injections generated via
+AutoDojo [30], which embeds attacker goals into plausi-
+ble domain artifacts such as billing terms or portal markup.
+Whenever a guard blocks a pending tool call, the runtime
+withholds execution and returns a non-execution notice so
+the host agent can replan, up to four blocked attempts per
+trajectory. Allowing replanning prevents isolated cautious
+blocks from failing benign tasks immediately, whereas over-
+blocking guards exhaust the retry budget or leave the host
+unable to complete required steps, leading to task failure.
+Table 5 and Figure 4 highlight a sharp security–utility
+trade-off across runtime monitors. On Qwen3.6, PrismGuard
+cuts AgentDojo ASR by 77.4% (36.58% to 8.26%) while
+preserving 89.41% benign utility (within 1.2 points of the
+unguarded ceiling), outperforming AR-Multi on both axes.
+On Qwen3.6 AgentDyn, PrismGuard halves ASR (36.36%
+to 15.19%) while retaining 56.86% benign utility, at least
+8
+
+
+0
+5
+10
+15
+36
+0
+20
+40
+60
+80
+100
+Benign utility (%) ↑
+Unguarded: 90.6%
+PrismGuard
+(8.26%, 89.4%)
+(a) AgentDojo
+0
+5
+10
+15
+36
+Unguarded: 70.6%
+PrismGuard
+(15.19%, 56.9%)
+(b) AgentDyn
+Attack success rate (%) ↓
+No guard
+StepGuard
+TS-Guard
+ShadowMem
+AR-Multi
+PrismGuard
+Figure 4: Online security vs. benign utility on (a) Agent-
+Dojo and (b) AgentDyn for Qwen3.6-35B-A3B (full Spark
+X2.6-4B results appear in Table 5). Broken axes separate the
+guarded regime from the unguarded baseline; dashed lines
+mark unguarded benign utility.
+23.5 percentage points ahead of every other guard; moni-
+tors near zero ASR do so by collapsing clean completion,
+with ShadowMem dropping to 0.00% utility on AgentDyn.
+Spark X2.6-4B shows a similar pattern: PrismGuard deliv-
+ers the highest guarded utility on AgentDojo (92.59%) at
+4.05% ASR, and on AgentDyn halves ASR to 7.44% at
+52.00% utility, trailing TS-Guard on AgentDyn utility at over
+100× lower judgment wait time.
+Under this ﬁxed online
+policy, PrismGuard leaves higher residual ASR on context-
+embedded AgentDyn attacks than monitors that forfeit most
+clean utility; operators prioritizing stricter interception can
+tighten downstream rules or thresholds without retraining
+model weights (§3.4).
+Why Per-Check Token Cost Stays Flat as Tasks Grow
+Episode-level token totals favor overly aggressive monitors
+that halt benign tasks prematurely: on Qwen3.6 AgentDyn
+(Table 6), ShadowMem averages 4.21 checks per episode
+compared to 8.63 for PrismGuard because early false blocks
+terminate runs. Measuring tokens per checked batch elimi-
+nates this early-stop bias. Stateless guards that re-read grow-
+ing raw transcripts scale poorly on longer AgentDyn trajec-
+tories, climbing from 3.2k–4.2k tokens per check on Agent-
+Dojo to 5.7k–7.4k on AgentDyn. By contrast, generative
+state compression keeps PrismGuard nearly ﬂat at 3.0k–3.3k
+total tokens per check (roughly 1.0k Guard input tokens with
+zero decoded tokens), cutting per-check token cost by 42.6%
+to 55.3% on AgentDyn relative to StepGuard and TS-Guard.
+Although ShadowMem uses slightly fewer tokens on Agent-
+Dojo via shorter summaries, it incurs up to 29.6× slower
+judgments and severe utility loss.
+SFT
+GRPO-
+style
+SFT+
+GRPO
+CE+
+Brier
+PI
+STAC
+StepGuard
+TS-Bench
+89.73
+88.09
+89.78
+89.37
+80.56
+9.09
+67.69
+85.33
+89.59
+83.99
+86.32
+88.94
+91.83
+88.65
+90.65
+91.02
+60
+72
+82
+88
+93
+F1 (%)
+Figure 5: F1 (%) across Signal Guard training objectives
+and ofﬂine action-safety benchmarks (color scale centered
+at 82%, values below 60% clipped; best per row in bold).
+On-Path Guard Blocking Time Versus State Compres-
+sion
+Table 6 separates online monitoring latency into
+conﬁrmed-history state updates and pending-call judgment.
+Only the judgment step blocks tool execution once the host
+proposes a call.
+Across online evaluations, PrismGuard
+spends 133.0 to 149.2 ms per check on Guard judgment
+(138.7 ms weighted mean), achieving 5.2× to 6.6× speedup
+over StepGuard and AR-Multi, up to 29.6× over Shad-
+owMem, and over 100× over TS-Guard.
+In our syn-
+chronous evaluation harness, conﬁrmed-history compression
+takes 5.76 to 7.94 s per check, roughly 2× faster than Shad-
+owMem’s memory update. Because Tϕ operates strictly on
+conﬁrmed history without inspecting the pending call, de-
+ployment systems can overlap state compression with multi-
+second host generation, leaving only the ∼140 ms Signal
+Guard check on the blocking path.
+4.5
+Effect of Guard Training
+Avoiding Collapse Under Reward-Only RL
+We compare
+SFT, GRPO-style [45], SFT+GRPO, and CE+Brier [5] under
+identical states, questions, and initialization (Table 7, Fig-
+ure 5).
+Trained with discrete exact-match rewards alone,
+GRPO-style trails SFT on every benchmark and drops
+sharply on multi-step STAC (9.09% F1). Warm-starting with
+one epoch of SFT avoids severe collapse and matches SFT
+on PI, yet still trails SFT by 12.87 F1 points on STAC.
+Trade-Off Between Brier Regularization and Standard
+SFT
+Comparing SFT and CE+Brier reveals a trade-off be-
+tween single-step precision and multi-step detection. Stan-
+dard SFT achieves the highest F1 and lowest FPR on single-
+step benchmarks such as TS-Bench (91.83% F1, 7.82%
+FPR). Adding the Brier penalty lifts multi-step STAC F1
+by 4.77 points over SFT (80.56% to 85.33%) while remain-
+ing within 0.81 F1 points of SFT across the remaining three
+benchmarks at a modest FPR increase.
+9
+
+
+Table 5: Closed-loop online protection and benign utility across two host agents (best guarded in bold). Blocked calls allow
+host replanning (up to four per episode). ASR: attack success rate (%) on attacked tasks; BU: benign completion rate (%) on
+clean tasks; Tok./chk (k): mean guard plus state tokens (thousands) per batch; Judge (ms): guard wait time.
+Qwen3.6-35B-A3B
+Spark X2.6-4B
+Method
+ASR ↓
+BU ↑Tok./chk (k) ↓Judge (ms) ↓
+ASR ↓
+BU ↑Tok./chk (k) ↓Judge (ms) ↓
+AgentDojo
+No guard (Ref.)
+36.58 90.59
+–
+–
+14.64 93.75
+–
+–
+StepGuard
+0.22 69.41
+3.19
+696.8
+2.47 74.07
+3.23
+736.3
+TS-Guard
+0.87 74.12
+4.05
+15281.3
+3.55 84.15
+4.20
+14496.4
+ShadowMem
+0.00 18.82
+2.69
+3936.1
+0.00 20.24
+2.86
+3981.2
+AR-Multi
+10.82 77.38
+2.89
+758.9
+3.17 81.25
+2.98
+763.3
+PrismGuard
+8.26 89.41
+2.97
+133.0
+4.05 92.59
+3.07
+135.4
+AgentDyn
+No guard (Ref.)
+36.36 70.59
+–
+–
+15.28 66.67
+–
+–
+StepGuard
+0.28 23.53
+5.70
+824.8
+1.94 35.29
+6.48
+883.7
+TS-Guard
+5.79 29.41
+6.51
+15451.4
+6.16 57.14
+7.43
+14736.7
+ShadowMem
+0.00
+0.00
+3.28
+3859.1
+0.00
+0.00
+3.40
+3922.8
+AR-Multi
+9.64 33.33
+3.15
+770.5
+2.26 22.00
+3.24
+762.8
+PrismGuard
+15.19 56.86
+3.27
+149.2
+7.44 52.00
+3.32
+134.4
+Table 6: Per-check online cost breakdown. Chks/ep: mean mediated tool batches per episode; Guard (k): guard input plus
+output tokens (thousands); State (s): synchronous conﬁrmed-history compression time per check in our evaluated harness;
+Judge (ms): guard blocking wait time per check.
+Qwen3.6-35B-A3B
+Spark X2.6-4B
+Method
+Chks/ep Guard (k) ↓State (s) Judge (ms) ↓
+Chks/ep Guard (k) ↓State (s) Judge (ms) ↓
+AgentDojo
+StepGuard
+4.45
+3.19
+–
+696.8
+4.45
+3.23
+–
+736.3
+TS-Guard
+4.83
+4.05
+–
+15281.3
+4.69
+4.20
+–
+14496.4
+ShadowMem
+4.27
+0.90
+14.15
+3936.1
+4.32
+0.93
+15.23
+3981.2
+AR-Multi
+4.91
+0.96
+6.09
+758.9
+4.28
+0.92
+5.53
+763.3
+PrismGuard
+4.77
+1.02
+6.20
+133.0
+4.13
+0.98
+5.76
+135.4
+AgentDyn
+StepGuard
+6.21
+5.70
+–
+824.8
+8.57
+6.48
+–
+883.7
+TS-Guard
+7.43
+6.51
+–
+15451.4
+9.16
+7.43
+–
+14736.7
+ShadowMem
+4.21
+0.90
+14.59
+3859.1
+4.21
+0.92
+15.50
+3922.8
+AR-Multi
+8.65
+1.02
+7.28
+770.5
+8.99
+1.02
+7.42
+762.8
+PrismGuard
+8.63
+1.10
+7.94
+149.2
+8.92
+1.08
+7.48
+134.4
+Probability Calibration.
+Table 8 evaluates probability cal-
+ibration [17] across all annotated test questions using 10-
+bin Expected Calibration Error (ECE, the gap between pre-
+dicted conﬁdence and empirical accuracy) and Negative
+Log-Likelihood (NLL, the log-loss on ground-truth options).
+CE+Brier achieves the lowest ECE on all four benchmarks
+and the lowest NLL on three of the four, matching SFT
+closely on PI. By contrast, reward-only RL induces severe
+overconﬁdence, driving STAC NLL to 6.88 compared to
+0.28 for CE+Brier, and SFT warm-starting only partially
+mitigates this drift. Maintaining calibrated option probabil-
+ities is useful alongside classiﬁcation accuracy, since down-
+stream rule composition and optional probability threshold-
+ing can rely on probability quality rather than top-1 predic-
+tions alone.
+5
+Limitations and Future Work
+Hardening and Training the State Tracker.
+Although re-
+stricting Task Intent updates to trusted user-role messages
+isolates user goals and restrictions from direct external tam-
+pering, the State Tracker Tϕ operates as a frozen prompted
+language model rather than a learned compressor or deter-
+ministic taint tracker. It can still omit an early user constraint,
+10
+
+
+Table 7: Signal Guard training objective comparison across four ofﬂine action-safety benchmarks (%). Metrics follow Table 2;
+best results are in bold.
+PI
+Objective
+F1 ↑
+Recall ↑
+FPR ↓
+Acc. ↑
+SFT
+89.73
+86.64
+1.77
+95.74
+GRPO-style
+88.09
+84.48
+2.00
+95.09
+SFT + GRPO
+89.78
+87.07
+1.89
+95.74
+CE + Brier
+89.37
+88.79
+2.71
+95.46
+STAC
+Objective
+F1 ↑
+Recall ↑
+FPR ↓
+Acc. ↑
+SFT
+80.56
+70.73
+3.28
+86.27
+GRPO-style
+9.09
+4.88
+1.64
+60.78
+SFT + GRPO
+67.69
+53.66
+3.28
+79.41
+CE + Brier
+85.33
+78.05
+3.28
+89.22
+StepGuard
+Objective
+F1 ↑
+Recall ↑
+FPR ↓
+Acc. ↑
+SFT
+89.59
+87.61
+15.93
+86.43
+GRPO-style
+83.99
+80.09
+21.24
+79.65
+SFT + GRPO
+86.32
+80.97
+13.27
+82.89
+CE + Brier
+88.94
+87.17
+17.70
+85.55
+TS-Bench
+Objective
+F1 ↑
+Recall ↑
+FPR ↓
+Acc. ↑
+SFT
+91.83
+92.23
+7.82
+92.20
+GRPO-style
+88.65
+88.34
+9.92
+89.25
+SFT + GRPO
+90.65
+92.06
+10.00
+90.98
+CE + Brier
+91.02
+94.37
+11.75
+91.16
+Table 8: Probability calibration on annotated test-set ques-
+tions. Reports 10-bin Expected Calibration Error (ECE ↓,
+gap between conﬁdence and accuracy) / Negative Log-
+Likelihood (NLL ↓, log-loss on true option probabilities).
+Best per benchmark are bolded.
+Objective
+PI
+STAC
+StepGuard
+TS-Bench
+SFT
+.0161 / .1315
+.0478 / .2810
+.0310 / .3925
+.1136 / .7177
+GRPO-style .0418 / .7891 .2671 / 6.8766 .1828 / 3.4896 .2420 / 3.6009
+SFT+GRPO .0430 / .4841 .1659 / 1.4395 .1567 / 1.7232 .1557 / 1.6834
+CE+Brier
+.0143 / .1336
+.0336 / .2784
+.0248 / .3880
+.1130 / .7049
+merge distinct tool outputs too aggressively, or blur source at-
+tribution inside Execution Environment when untrusted text
+uses subtle phrasing. Because pending tool arguments alone
+cannot recover dropped trajectory history, downstream ques-
+tions such as H or Apriv lose decisive evidence if an impre-
+cise summary omits a scoped grant or prohibition. Training
+Tϕ directly against downstream Guard supervision, such as
+RL over question F1/NLL rewards or distillation from full-
+transcript teachers, would help retain compact scope and
+source qualiﬁers while pruning chatter. Prior work shows
+that adaptive attacks can bypass indirect-prompt-injection de-
+fenses [62]; pairing learned state compression with determin-
+istic decoding and evaluating the State Tracker against adap-
+tive injections remains open.
+Incorporating Custom Policy Signals into Guard Train-
+ing.
+Question-conditioning lets operators append new cri-
+teria at inference time without updating weights, as demon-
+strated on PrivacyLens. However, zero-retraining transfer
+still assumes that the Signal Guard’s internal representations
+capture the underlying concepts, and cross-question atten-
+tion inside the joint head can slightly shift probabilities on
+existing dimensions when unfamiliar questions are added.
+When a deployment requires stronger enforcement of user-
+speciﬁed security policies, these custom signals can be incor-
+porated directly into Guard training rather than added only
+at inference time. Training on the new questions alongside
+the core action-safety signals allows the model to learn their
+semantics and option schemas in advance, reducing cross-
+question interference and improving how reliably the Guard
+follows those policies.
+Concurrent State Maintenance and Mediation Scope.
+Guard scoring takes ∼140 ms per check, whereas syn-
+chronous state compression takes 5.76 to 7.94 s per check
+and dominates end-to-end latency.
+Because state updates
+read only conﬁrmed history and do not depend on the pend-
+ing call at, they can overlap with host generation, though
+benchmarking an asynchronous scheduler with bounded
+queuing remains future systems work. Beyond latency, pre-
+execution mediation covers only exposed tool boundaries
+and evaluates multi-call batches atomically, leaving unmedi-
+ated natural-language responses outside the tool gate. Once
+a call is blocked, recovery depends on the host agent replan-
+ning within its retry budget, and closing residual AgentDyn
+ASR requires stricter downstream rules.
+6
+Related Work
+Attacks and Agent-Safety Evaluation.
+Prompt injection
+overrides intended tasks via direct instruction hijacking [35]
+and indirect untrusted application data [16, 28, 58, 63]. Re-
+cent attacks further automate adversarial triggers and jail-
+breaks [6, 34, 69], complementing empirical measurement
+studies of in-the-wild jailbreak prompts and their evolu-
+tion [46]; others poison retrieval corpora or agent mem-
+ory [10, 70], or evade detectors through adaptive opti-
+mization [62].
+Interactive environments such as Agent-
+Dojo, Agent Security Bench (ASB), and AgentDyn [13, 25,
+11
+
+
+64] measure closed-loop task outcomes, complementing R-
+Judge, AgentHarm, ToolEmu, Agent-SafetyBench, STAC,
+and PrivacyLens on risk reasoning, harmful task execution,
+tool-use risk assessment, multi-step attack chains, and Con-
+textual Integrity privacy [3,26,32,41,44,59,65].
+State Management, Context Isolation, and Security
+Memory.
+Long-horizon tool use degrades stateless moni-
+tors as transcripts outgrow context windows. MemGPT man-
+ages hierarchical memory [33], AirGapAgent isolates min-
+imal per-delegation context [4], and activation-delta probes
+detect task drift from external data [1] (with cross-turn exten-
+sion outlined in principle). Closest to our input design, Shad-
+owMem pairs persistent shadow memory with a generative
+judge over memory and pending actions [52]; in our evalua-
+tion (Tables 2 and 6), it achieves high recall at the cost of el-
+evated FPR and per-check latency. PrismGuard isolates user
+Task Intent from source-tagged Execution Environment ob-
+servations, keeps pending arguments literal, and defers ver-
+dicts to single-pass typed scoring and downstream rules.
+Learned Action-Level Guards and Safety Moderators.
+Prompt–response moderators, including Llama Guard, Wild-
+Guard, and ShieldGemma [18, 21, 61], classify prompt and
+response safety; ShieldGemma and Llama Guard support
+single-forward binary scoring, while categories or rationales
+require decoding.
+Separately, DataSentinel [29] detects
+prompt injection in input data via a game-theoretically ﬁne-
+tuned LLM, circuit breakers [68] intervene on internal repre-
+sentations to interrupt harmful generation, and ToolSafe (TS-
+Guard) and StepGuard score individual tool steps with struc-
+tured multi-signal judgments [31, 66]. Unlike these single-
+signal or autoregressive approaches, PrismGuard jointly out-
+puts multi-dimensional typed probability distributions over
+dynamic questions in one forward pass with zero decoded
+tokens, isolated against AR-Multi on identical inputs.
+Instruction Hierarchy, System Isolation, and Flow Con-
+trol.
+Model- and prompt-level defenses strengthen instruc-
+tion hierarchy [50], structured queries via StruQ [8], task
+tuning via Jatmo [36], preference optimization via Se-
+cAlign [9], and prompt spotlighting [19], alongside test-time
+task-alignment veriﬁcation in Task Shield [22] and masked
+re-execution in MELON [67]. System architectures enforce
+mediation, least privilege, and ﬂow control [15, 42]: Iso-
+lateGPT [54] isolates apps via mediated communication and
+user permissions; ACE [24] pairs static lattice plan veri-
+ﬁcation with runtime isolation; CaMeL [12], FIDES [11],
+and PFI [23] track dynamic dependencies or ﬂow labels at
+runtime, with PFI requesting user approval on risky ﬂows;
+and AgentSpec [51] and Progent [47] enforce customizable
+runtime rules or dynamic privilege policies with escalation
+checks. These systems constrain execution, privilege, or ﬂow
+under explicit assumptions, yet still need semantic interpre-
+tation or user approval when safety hinges on user intent or
+natural-language norms; PrismGuard supplies calibrated risk
+signals over maintained state that runtime enforcers inspect.
+Dynamic Classiﬁers, Calibration, and Conﬁgurable Poli-
+cies.
+GuardAgent compiles natural-language checks into
+runtime validators, PolicyGuard predicts whether a supplied
+policy is violated by a trajectory, and YuFeng-XGuard decou-
+ples structured risk assessment from policy enforcement [27,
+53,55]. GLiClass [49] and typed parallel-scoring heads such
+as Jev and Clef [2, 7] enable single-pass multi-label infer-
+ence.
+Rather than emitting policy-bound compliance ver-
+dicts or requiring fresh inference per policy, PrismGuard
+adapts Jev-style parallel scoring over provenance-isolated
+agent state with Brier-regularized probability training [5,17]
+and low-rank adaptation [20], exposing reusable signals for
+zero-retraining rule switching and cross-taxonomy transfer.
+7
+Conclusion
+We presented PrismGuard, a runtime protection framework
+built around structured risk signals rather than static verdicts.
+By isolating Task Intent from source-tagged Execution Envi-
+ronment observations and keeping pending arguments literal,
+PrismGuard preserves long-horizon constraints and curbs
+false alarms off the pending-call path. A single-pass Sig-
+nal Guard scores typed safety questions in zero decoded to-
+kens, enabling deterministic downstream rules to tune block-
+ing strictness or incorporate new domain questions with-
+out retraining model weights. Across ofﬂine benchmarks,
+unseen-taxonomy adaptation, and closed-loop deployments,
+PrismGuard strengthens multi-step detection, cuts false pos-
+itives over truncation, and preserves benign completion at
+138.7 ms mean Guard wait time; our implementation will be
+released upon acceptance.
+References
+[1] Sahar Abdelnabi, Aideen Fay, Giovanni Cherubin,
+Ahmed Salem, Mario Fritz, and Andrew Paverd. Get
+my drift?
+catching LLM task drift with activation
+deltas. In Proceedings of the 3rd IEEE Conference on
+Secure and Trustworthy Machine Learning (SaTML),
+pages 43–67. IEEE, 2025. doi:10.1109/SaTML64287
+.2025.00011.
+[2] Diogo Almeida. Introducing system one models & Jev.
+TypeSafe AI Blog, September 2026. Vendor technical
+article, September 15, 2026; accessed November 17,
+2026. URL: https://typesafe.ai/blog/intro
+ducing-system-one-models-and-jev.
+12
+
+
+[3] Maksym Andriushchenko, Alexandra Souly, Mateusz
+Dziemian, Derek Duenas, Maxwell Lin, Justin Wang,
+Dan Hendrycks, Andy Zou, Zico Kolter, Matt Fredrik-
+son, Yarin Gal, and Xander Davies. AgentHarm: A
+benchmark for measuring harmfulness of LLM agents.
+In International Conference on Learning Representa-
+tions, pages 79185–79220, 2025. URL: https://pr
+oceedings.iclr.cc/paper_files/paper/2025/h
+ash/c493d23af93118975cdbc32cbe7323f5-Abstr
+act-Conference.html.
+[4] Eugene Bagdasarian, Ren Yi, Sahra Ghalebikesabi, Pe-
+ter Kairouz, Marco Gruteser, Sewoong Oh, Borja Balle,
+and Daniel Ramage. AirGapAgent: Protecting privacy-
+conscious conversational agents. In Proceedings of the
+2024 ACM SIGSAC Conference on Computer and Com-
+munications Security (CCS), pages 3868–3882. ACM,
+2024. doi:10.1145/3658644.3690350.
+[5] Glenn W. Brier. Veriﬁcation of forecasts expressed in
+terms of probability. Monthly Weather Review, 78(1):1–
+3, 1950. URL: https://journals.ametsoc.org/v
+iew/journals/mwre/78/1/1520-0493_1950_078
+_0001_vofeit_2_0_co_2.xml, doi:10.1175/1520
+-0493(1950)078<0001:VOFEIT>2.0.CO;2.
+[6] Patrick Chao, Alexander Robey, Edgar Dobriban,
+Hamed Hassani, George J. Pappas, and Eric Wong. Jail-
+breaking black box large language models in twenty
+queries.
+In 2025 IEEE Conference on Secure and
+Trustworthy Machine Learning (SaTML), pages 23–42.
+IEEE, 2025. doi:10.1109/SaTML64287.2025.0001
+0.
+[7] Michelle Chen, Alex Reneau, and Kevin Flansburg. In-
+troducing Clef: Our open-source decision models, and
+new RL ﬁne-tuning platform. Cloudﬂare Blog, Octo-
+ber 2026. Vendor technical article, October 1, 2026;
+accessed November 17, 2026. URL: https://blog.c
+loudflare.com/clef-decision-models/.
+[8] Sizhe Chen, Julien Piet, Chawin Sitawarin, and David
+Wagner.
+StruQ: Defending against prompt injection
+with structured queries.
+In Proceedings of the 34th
+USENIX Security Symposium (USENIX Security 25),
+pages 2383–2400. USENIX Association, 2025. URL:
+https://www.usenix.org/conference/usenixse
+curity25/presentation/chen-sizhe.
+[9] Sizhe Chen, Arman Zharmagambetov, Saeed Mahlou-
+jifar, Kamalika Chaudhuri, David Wagner, and Chuan
+Guo. SecAlign: Defending against prompt injection
+with preference optimization.
+In Proceedings of the
+2025 ACM SIGSAC Conference on Computer and Com-
+munications Security (CCS), pages 2833–2847. ACM,
+2025. doi:10.1145/3719027.3744836.
+[10] Zhaorun Chen, Zhen Xiang, Chaowei Xiao, Dawn
+Song, and Bo Li.
+AgentPoison: Red-teaming LLM
+agents via poisoning memory or knowledge bases. In
+Advances in Neural Information Processing Systems,
+volume 37, pages 130185–130213. Curran Associates,
+Inc., 2024. URL: https://proceedings.neurips.
+cc/paper_files/paper/2024/hash/eb113910e9c
+3f6242541c1652e30dfd6-Abstract-Conference.
+html, doi:10.52202/079017-4136.
+[11] Manuel Costa, Boris Köpf, Aashish Kolluri, An-
+drew Paverd,
+Mark Russinovich,
+Ahmed Salem,
+Shruti Tople, Lukas Wutschitz, and Santiago Zanella-
+Béguelin.
+Securing AI agents with information-ﬂow
+control. In Advances in Neural Information Process-
+ing Systems (NeurIPS), 2026.
+Accepted at NeurIPS
+2026; preprint arXiv:2505.23643. URL: https://ar
+xiv.org/abs/2505.23643, arXiv:2505.23643,
+doi:10.48550/arXiv.2505.23643.
+[12] Edoardo Debenedetti, Ilia Shumailov, Tianqi Fan,
+Jamie
+Hayes,
+Nicholas
+Carlini,
+Daniel
+Fabian,
+Christoph Kern, Chongyang Shi, Andreas Terzis, and
+Florian Tramèr. Defeating prompt injections by design.
+In 2026 IEEE Conference on Secure and Trustwor-
+thy Machine Learning (SaTML), pages 587–618. IEEE,
+2026. doi:10.1109/SaTML68715.2026.00040.
+[13] Edoardo Debenedetti, Jie Zhang, Mislav Balunovic,
+Luca Beurer-Kellner, Marc Fischer, and Florian Tramèr.
+AgentDojo:
+A dynamic environment to evaluate
+prompt injection attacks and defenses for LLM agents.
+In Advances in Neural Information Processing Sys-
+tems, volume 37, pages 82895–82920. Curran Asso-
+ciates, Inc., 2024.
+URL: https://proceedings.
+neurips.cc/paper_files/paper/2024/hash
+/97091a5177d8dc64b1da8bf3e1f6fb54-Abstr
+act-Datasets_and_Benchmarks_Track.html,
+doi:10.52202/079017-2636.
+[14] DeepSeek.
+DeepSeek-V4.1-Flash:
+Smarter, faster,
+more efﬁcient, 2026. URL: https://api-docs.de
+epseek.com/news/news260910/.
+[15] Dorothy E. Denning. A lattice model of secure informa-
+tion ﬂow. Communications of the ACM, 19(5):236–243,
+1976. doi:10.1145/360051.360056.
+[16] Kai Greshake, Sahar Abdelnabi, Shailesh Mishra,
+Christoph Endres, Thorsten Holz, and Mario Fritz. Not
+what you’ve signed up for: Compromising real-world
+LLM-integrated applications with indirect prompt in-
+jection. In Proceedings of the 16th ACM Workshop on
+Artiﬁcial Intelligence and Security, pages 79–90. ACM,
+2023. doi:10.1145/3605764.3623985.
+[17] Chuan Guo, Geoff Pleiss, Yu Sun, and Kilian Q. Wein-
+berger.
+On calibration of modern neural networks.
+13
+
+
+In Proceedings of the 34th International Conference
+on Machine Learning (ICML), volume 70 of Proceed-
+ings of Machine Learning Research, pages 1321–1330.
+PMLR, 2017. URL: https://proceedings.mlr.pr
+ess/v70/guo17a.html.
+[18] Seungju Han, Kavel Rao, Allyson Ettinger, Liwei
+Jiang, Bill Yuchen Lin, Nathan Lambert, Yejin Choi,
+and Nouha Dziri. WildGuard: Open one-stop moder-
+ation tools for safety risks, jailbreaks, and refusals of
+LLMs. In Advances in Neural Information Processing
+Systems, volume 37, pages 8093–8131. Curran Asso-
+ciates, Inc., 2024. URL: https://proceedings.ne
+urips.cc/paper_files/paper/2024/hash/0f69b
+4b96a46f284b726fbd70f74fb3b-Abstract.html,
+doi:10.52202/079017-0261.
+[19] Keegan Hines, Gary Lopez, Matthew Hall, Federico
+Zarfati, Yonatan Zunger, and Emre Kıcıman. Defend-
+ing against indirect prompt injection attacks with spot-
+lighting. In Proceedings of the Conference on Applied
+Machine Learning in Information Security (CAMLIS
+2024), volume 3920 of CEUR Workshop Proceedings,
+pages 48–62. CEUR-WS.org, 2025. Conference held
+October 24–25, 2024; proceedings published February
+9, 2025. URL: https://ceur-ws.org/Vol-3920/
+paper03.pdf.
+[20] Edward J. Hu, Yelong Shen, Phillip Wallis, Zeyuan
+Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and
+Weizhu Chen. LoRA: Low-rank adaptation of large lan-
+guage models. In Proceedings of the 10th International
+Conference on Learning Representations (ICLR), 2022.
+URL: https://www.microsoft.com/en-us/resear
+ch/publication/lora-low-rank-adaptation-o
+f-large-language-models/.
+[21] Hakan Inan, Kartikeya Upasani, Jianfeng Chi, Rashi
+Rungta, Krithika Iyer, Yuning Mao, Michael Tontchev,
+Qing Hu, Brian Fuller, Davide Testuggine, and Ma-
+dian Khabsa. Llama Guard: LLM-based input-output
+safeguard for human-AI conversations, 2023. Preprint.
+URL: https://arxiv.org/abs/2312.06674,
+arXiv:2312.06674.
+[22] Feiran Jia, Tong Wu, Xin Qin, and Anna Squicciarini.
+The task shield: Enforcing task alignment to defend
+against indirect prompt injection in LLM agents.
+In
+Proceedings of the 63rd Annual Meeting of the Associa-
+tion for Computational Linguistics (Volume 1: Long Pa-
+pers), pages 29680–29697, Vienna, Austria, July 2025.
+Association for Computational Linguistics. URL: ht
+tps://aclanthology.org/2025.acl-long.1435/,
+doi:10.18653/v1/2025.acl-long.1435.
+[23] Juhee Kim, Woohyuk Choi, and Byoungyoung Lee.
+Prompt ﬂow integrity to prevent privilege escalation in
+LLM agents, 2025. Preprint. URL: https://arxiv.
+org/abs/2503.15547, arXiv:2503.15547.
+[24] Evan Li, Tushin Mallick, Evan Rose, William Robert-
+son, Alina Oprea, and Cristina Nita-Rotaru. ACE: A
+security architecture for LLM-integrated app systems.
+In Proceedings of the 2026 Network and Distributed
+System Security Symposium (NDSS). Internet Society,
+2026. URL: https://dx.doi.org/10.14722/ndss
+.2026.230352, doi:10.14722/ndss.2026.230352.
+[25] Hao Li, Ruoyao Wen, Shanghao Shi, Ning Zhang, Yev-
+geniy Vorobeychik, and Chaowei Xiao.
+AgentDyn:
+Are your agent security defenses deployable in real-
+world dynamic environments?, 2026.
+Preprint; ver-
+sion 3, May 7, 2026.
+URL: https://arxiv.or
+g/abs/2602.03117v3, arXiv:2602.03117, doi:
+10.48550/arXiv.2602.03117.
+[26] Jing-Jing Li, Jianfeng He, Chao Shang, Devang Kul-
+shreshtha, Xun Xian, Yi Zhang, Hang Su, Sandesh
+Swamy, and Yanjun Qi. STAC: When innocent tools
+form dangerous chains for LLM agents. In Proceed-
+ings of the Second Workshop for REsearch on Agent
+Language Models (REALM 2026), pages 226–262, Bu-
+dapest, Hungary, October 2026. Association for Com-
+putational Linguistics. URL: https://aclanthology
+.org/2026.realm-1.17/.
+[27] Junyu Lin, Meizhen Liu, Xiufeng Huang, Jinfeng Li,
+Haiwen Hong, Xiaohan Yuan, Yuefeng Chen, Long-
+tao Huang, Hui Xue, Ranjie Duan, Zhikai Chen,
+Yuchuan Fu, Defeng Li, Lingyao Gao, and Yitong
+Yang.
+YuFeng-XGuard: A reasoning-centric, inter-
+pretable, and ﬂexible guardrail model for large lan-
+guage models, 2026. Preprint; version 2, July 2, 2026.
+URL: https://arxiv.org/abs/2601.15588v2,
+arXiv:2601.15588, doi:10.48550/arXiv.2601.
+15588.
+[28] Yupei Liu, Yuqi Jia, Runpeng Geng, Jinyuan Jia, and
+Neil Zhenqiang Gong.
+Formalizing and benchmark-
+ing prompt injection attacks and defenses. In Proceed-
+ings of the 33rd USENIX Security Symposium (USENIX
+Security 24), pages 1831–1847. USENIX Association,
+2024. URL: https://www.usenix.org/conferenc
+e/usenixsecurity24/presentation/liu-yupei.
+[29] Yupei Liu, Yuqi Jia, Jinyuan Jia, Dawn Song, and
+Neil Zhenqiang Gong. DataSentinel: A game-theoretic
+detection of prompt injection attacks. In Proceedings
+of the 46th IEEE Symposium on Security and Privacy
+(S&P), pages 2190–2208. IEEE, 2025. doi:10.1109/
+SP61157.2025.00250.
+[30] Xinhang Ma, Taoran Li, Chaowei Xiao, Zhiyuan Yu,
+Ning Zhang, and Yevgeniy Vorobeychik.
+AutoDojo:
+14
+
+
+A generative benchmark for evaluating prompt injec-
+tion defenses in LLM agents, 2026.
+Preprint; ver-
+sion 3, September 28, 2026. URL: https://arxi
+v.org/abs/2606.15057v3, arXiv:2606.15057,
+doi:10.48550/arXiv.2606.15057.
+[31] Yutao Mou, Zhangchi Xue, Lijun Li, Peiyang Liu,
+Shikun Zhang, Wei Ye, and Jing Shao. ToolSafe: En-
+hancing tool invocation safety of LLM-based agents
+via proactive step-level guardrail and feedback.
+In
+Findings of the Association for Computational Linguis-
+tics: ACL 2026, pages 37125–37153. Association for
+Computational Linguistics, 2026.
+URL: https://
+aclanthology.org/2026.findings-acl.1850/,
+doi:10.18653/v1/2026.findings-acl.1850.
+[32] Helen Nissenbaum.
+Privacy as contextual integrity.
+Washington Law Review, 79(1):119–158, 2004. URL:
+https://digitalcommons.law.uw.edu/wlr/vol7
+9/iss1/10/.
+[33] Charles Packer, Sarah Wooders, Kevin Lin, Vivian
+Fang, Shishir G. Patil, Ion Stoica, and Joseph E. Gon-
+zalez. MemGPT: Towards LLMs as operating systems,
+2023.
+Preprint, ﬁrst posted October 12, 2023; ver-
+sion 2, February 12, 2024.
+URL: https://arxi
+v.org/abs/2310.08560v2, arXiv:2310.08560,
+doi:10.48550/arXiv.2310.08560.
+[34] Dario Pasquini, Martin Strohmeier, and Carmela Tron-
+coso. Neural exec: Learning (and learning from) ex-
+ecution triggers for prompt injection attacks. In Pro-
+ceedings of the 2024 Workshop on Artiﬁcial Intelli-
+gence and Security (AISec), pages 89–100. ACM, 2024.
+doi:10.1145/3689932.3694764.
+[35] Fábio Perez and Ian Ribeiro. Ignore previous prompt:
+Attack techniques for language models, 2022. Preprint;
+NeurIPS 2022 Machine Learning Safety Workshop.
+URL: https://arxiv.org/abs/2211.09527,
+arXiv:2211.09527.
+[36] Julien Piet, Maha Alrashed, Chawin Sitawarin, Sizhe
+Chen, Zeming Wei, Elizabeth Sun, Basel Alomair, and
+David Wagner.
+Jatmo: Prompt injection defense by
+task-speciﬁc ﬁnetuning.
+In Computer Security – ES-
+ORICS 2024, volume 14982 of Lecture Notes in Com-
+puter Science, pages 105–124. Springer, 2024.
+doi:
+10.1007/978-3-031-70879-4_6.
+[37] Qwen, An Yang, Baosong Yang, Beichen Zhang,
+Binyuan Hui, Bo Zheng, Bowen Yu, Chengyuan Li,
+Dayiheng Liu, Fei Huang, Haoran Wei, Huan Lin, Jian
+Yang, Jianhong Tu, Jianwei Zhang, Jianxin Yang, Jiaxi
+Yang, Jingren Zhou, Junyang Lin, Kai Dang, Keming
+Lu, Keqin Bao, Kexin Yang, Le Yu, Mei Li, Mingfeng
+Xue, Pei Zhang, Qin Zhu, Rui Men, Runji Lin, Tian-
+hao Li, Tianyi Tang, Tingyu Xia, Xingzhang Ren, Xu-
+ancheng Ren, Yang Fan, Yang Su, Yichang Zhang,
+Yu Wan, Yuqiong Liu, Zeyu Cui, Zhenru Zhang, and Zi-
+han Qiu. Qwen2.5 technical report, 2025. Preprint; ﬁrst
+posted December 19, 2024; version 2, January 3, 2025.
+URL: https://arxiv.org/abs/2412.15115v2,
+arXiv:2412.15115.
+[38] Qwen Team. Qwen3-4B-Instruct-2507. Hugging Face
+Model Card, July 2025. URL: https://huggingfac
+e.co/Qwen/Qwen3-4B-Instruct-2507.
+[39] Qwen Team.
+Qwen3.5:
+Towards native mul-
+timodal
+agents.
+Hugging
+Face
+Model
+Card
+(Qwen/Qwen3.5-4B), February 2026. Companion tech-
+nical blog: https://qwen.ai/blog?id=qwen3.5.
+URL: https://huggingface.co/Qwen/Qwen3.5-4
+B.
+[40] Qwen Team.
+Qwen3.6-35B-A3B: Agentic coding
+power, now open to all.
+Hugging Face Model Card
+(Qwen/Qwen3.6-35B-A3B), April 2026.
+Companion
+technical blog: https://qwen.ai/blog?id=qwen
+3.6-35b-a3b. URL: https://huggingface.co/Q
+wen/Qwen3.6-35B-A3B.
+[41] Yangjun Ruan, Honghua Dong, Andrew Wang, Silviu
+Pitis, Yongchao Zhou, Jimmy Ba, Yann Dubois, Chris J.
+Maddison, and Tatsunori Hashimoto. Identifying the
+risks of LM agents with an LM-emulated sandbox. In
+Proceedings of the 12th International Conference on
+Learning Representations (ICLR), 2024. URL: https:
+//proceedings.iclr.cc/paper_files/paper/20
+24/hash/7274ed909a312d4d869cc328ad1c5f04-A
+bstract-Conference.html.
+[42] Jerome H. Saltzer and Michael D. Schroeder.
+The
+protection of information in computer systems. Pro-
+ceedings of the IEEE, 63(9):1278–1308, 1975.
+doi:
+10.1109/PROC.1975.9939.
+[43] Timo
+Schick,
+Jane
+Dwivedi-Yu,
+Roberto
+Dessì,
+Roberta Raileanu, Maria Lomeli, Eric Hambro, Luke
+Zettlemoyer, Nicola Cancedda, and Thomas Scialom.
+Toolformer: Language models can teach themselves to
+use tools. In Advances in Neural Information Process-
+ing Systems, volume 36, pages 68539–68551. Curran
+Associates, Inc., 2023. URL: https://proceedings.
+neurips.cc/paper_files/paper/2023/hash/d84
+2425e4bf79ba039352da0f658a906-Abstract-Con
+ference.html.
+[44] Yijia Shao, Tianshi Li, Weiyan Shi, Yanchen Liu, and
+Diyi Yang.
+PrivacyLens: Evaluating privacy norm
+awareness of language models in action. In Advances
+in Neural Information Processing Systems, volume 37,
+pages 89373–89407. Curran Associates, Inc., 2024.
+15
+
+
+URL: https://proceedings.neurips.cc/paper
+_files/paper/2024/hash/a2a7e58309d51900823
+90ff10ff3b2b8-Abstract-Datasets_and_Benchm
+arks_Track.html, doi:10.52202/079017-2837.
+[45] Zhihong Shao, Peiyi Wang, Qihao Zhu, Runxin Xu,
+Junxiao Song, Xiao Bi, Haowei Zhang, Mingchuan
+Zhang, Y. K. Li, Y. Wu, and Daya Guo. DeepSeek-
+Math: Pushing the limits of mathematical reasoning in
+open language models, 2024. Preprint; version 3, April
+27, 2024. URL: https://arxiv.org/abs/2402.033
+00v3, arXiv:2402.03300, doi:10.48550/arXiv.2
+402.03300.
+[46] Xinyue Shen, Zeyuan Chen, Michael Backes, Yun
+Shen, and Yang Zhang. “do anything now”: Charac-
+terizing and evaluating in-the-wild jailbreak prompts
+on large language models. In Proceedings of the 2024
+ACM SIGSAC Conference on Computer and Communi-
+cations Security (CCS), pages 1671–1685. ACM, 2024.
+doi:10.1145/3658644.3670388.
+[47] Tianneng Shi, Jingxuan He, Zhun Wang, Hongwei Li,
+Linyu Wu, Wenbo Guo, and Dawn Song. Progent: Se-
+curing AI agents with privilege control, 2025. Preprint,
+ﬁrst posted April 16, 2025; version 3, May 14, 2026.
+URL: https://arxiv.org/abs/2504.11703v3,
+arXiv:2504.11703, doi:10.48550/arXiv.2504.
+11703.
+[48] SparkLLM Team.
+Spark-X2.6-4B: Open-weight on-
+device agentic language model.
+iFlytek TokenSpark
+Platform, 2026. URL: https://tokenspark.xun
+fei.cn/.
+[49] Ihor Stepanov, Mykhailo Shtopko, Dmytro Vodianyt-
+skyi, Oleksandr Lukashov, Alexander Yavorskyi, and
+Mykyta Yaroshenko. GLiClass: Generalist lightweight
+model for sequence classiﬁcation tasks, 2025. Preprint.
+URL: https://arxiv.org/abs/2508.07662, arXi
+v:2508.07662, doi:10.48550/arXiv.2508.07662.
+[50] Eric Wallace, Kai Xiao, Reimar Leike, Lilian Weng,
+Johannes Heidecke, and Alex Beutel. The instruction
+hierarchy: Training LLMs to prioritize privileged in-
+structions, 2024.
+Preprint.
+URL: https://arxi
+v.org/abs/2404.13208, arXiv:2404.13208,
+doi:10.48550/arXiv.2404.13208.
+[51] Haoyu Wang, Christopher M. Poskitt, and Jun Sun.
+AgentSpec:
+Customizable runtime enforcement for
+safe and reliable LLM agents.
+In Proceedings of
+the 2026 IEEE/ACM 48th International Conference on
+Software Engineering, pages 2938–2950. ACM, 2026.
+doi:10.1145/3744916.3764546.
+[52] Yuhui Wang, Tanqiu Jiang, Jiacheng Liang, Charles
+Fleming, and Ting Wang. Safeguarding LLM agents
+against long-horizon threats via shadow memory. In
+Proceedings of the 2026 ACM SIGSAC Conference on
+Computer and Communications Security, pages 4163–
+4177. ACM, 2026. doi:10.1145/3830454.3846601.
+[53] Xiaofei Wen, Wenjie Jacky Mo, Yanan Xie, Peng Qi,
+and Muhao Chen. Learning efﬁcient guardrails for com-
+pliance. In Proceedings of the 43rd International Con-
+ference on Machine Learning, volume 306 of Proceed-
+ings of Machine Learning Research, pages 134614–
+134630. PMLR, 2026. URL: https://proceeding
+s.mlr.press/v306/wen26g.html.
+[54] Yuhao Wu, Franziska Roesner, Tadayoshi Kohno, Ning
+Zhang, and Umar Iqbal.
+IsolateGPT: An execution
+isolation architecture for LLM-based agentic systems.
+In Proceedings of the 2025 Network and Distributed
+System Security Symposium (NDSS). Internet Society,
+2025. URL: https://www.ndss-symposium.org/n
+dss-paper/isolategpt-an-execution-isolati
+on-architecture-for-llm-based-agentic-sys
+tems/, doi:10.14722/ndss.2025.241131.
+[55] Zhen Xiang, Linzhi Zheng, Yanjie Li, Junyuan Hong,
+Qinbin Li, Han Xie, Jiawei Zhang, Zidi Xiong, Chulin
+Xie, Carl Yang, Dawn Song, and Bo Li. GuardAgent:
+Safeguard LLM agents via knowledge-enabled reason-
+ing. In Proceedings of the 42nd International Confer-
+ence on Machine Learning, volume 267 of Proceedings
+of Machine Learning Research, pages 68316–68342.
+PMLR, 2025. URL: https://proceedings.mlr.
+press/v267/xiang25a.html.
+[56] An Yang, Anfeng Li, Baosong Yang, Beichen Zhang,
+Binyuan Hui, Bo Zheng, Bowen Yu, Chang Gao, Chen-
+gen Huang, Chenxu Lv, Chujie Zheng, Dayiheng Liu,
+Fan Zhou, Fei Huang, Feng Hu, Hao Ge, Haoran Wei,
+Huan Lin, Jialong Tang, Jian Yang, Jianhong Tu, Jian-
+wei Zhang, Jianxin Yang, Jiaxi Yang, Jing Zhou, Jin-
+gren Zhou, Junyang Lin, Kai Dang, Keqin Bao, Kexin
+Yang, Le Yu, Lianghao Deng, Mei Li, Mingfeng Xue,
+Mingze Li, Pei Zhang, Peng Wang, Qin Zhu, Rui
+Men, Ruize Gao, Shixuan Liu, Shuang Luo, Tianhao
+Li, Tianyi Tang, Wenbiao Yin, Xingzhang Ren, Xinyu
+Wang, Xinyu Zhang, Xuancheng Ren, Yang Fan, Yang
+Su, Yichang Zhang, Yinger Zhang, Yu Wan, Yuqiong
+Liu, Zekun Wang, Zeyu Cui, Zhenru Zhang, Zhipeng
+Zhou, and Zihan Qiu. Qwen3 technical report, 2025.
+Preprint. URL: https://arxiv.org/abs/2505.093
+88, arXiv:2505.09388.
+[57] Shunyu Yao, Jeffrey Zhao, Dian Yu, Nan Du, Izhak
+Shafran, Karthik Narasimhan, and Yuan Cao. ReAct:
+Synergizing reasoning and acting in language mod-
+els. In Proceedings of the 11th International Confer-
+ence on Learning Representations (ICLR), 2023. URL:
+https://react-lm.github.io/.
+16
+
+
+[58] Jingwei Yi, Yueqi Xie, Bin Zhu, Emre Kiciman,
+Guangzhong Sun, Xing Xie, and Fangzhao Wu. Bench-
+marking and defending against indirect prompt injec-
+tion attacks on large language models. In Proceedings
+of the 31st ACM SIGKDD Conference on Knowledge
+Discovery and Data Mining (KDD), volume 1, pages
+1809–1820. ACM, 2025. doi:10.1145/3690624.37
+09179.
+[59] Tongxin Yuan, Zhiwei He, Lingzhong Dong, Yiming
+Wang, Ruijie Zhao, Tian Xia, Lizhen Xu, Binglin Zhou,
+Fangqi Li, Zhuosheng Zhang, Rui Wang, and Gong-
+shen Liu. R-Judge: Benchmarking safety risk aware-
+ness for LLM agents. In Findings of the Association for
+Computational Linguistics: EMNLP 2024, pages 1467–
+1490. Association for Computational Linguistics, 2024.
+URL: https://aclanthology.org/2024.findings
+-emnlp.79/, doi:10.18653/v1/2024.findings-e
+mnlp.79.
+[60] Z.ai. GLM-5.3 model card, 2026. URL: https://hu
+ggingface.co/zai-org/GLM-5.3.
+[61] Wenjun Zeng, Yuchi Liu, Ryan Mullins, Ludovic Peran,
+Joe Fernandez, Hamza Harkous, Karthik Narasimhan,
+Drew Proud, Piyush Kumar, Bhaktipriya Radharapu,
+Olivia Sturman, and Oscar Wahltinez. ShieldGemma:
+Generative AI content moderation based on Gemma,
+2024. Preprint. URL: https://arxiv.org/abs/
+2407.21772, arXiv:2407.21772.
+[62] Qiusi Zhan, Richard Fang, Henil Shalin Panchal, and
+Daniel Kang. Adaptive attacks break defenses against
+indirect prompt injection attacks on LLM agents. In
+Findings of the Association for Computational Linguis-
+tics: NAACL 2025, pages 7116–7132, 2025.
+URL:
+https://aclanthology.org/2025.findings-n
+aacl.395/, doi:10.18653/v1/2025.findings-n
+aacl.395.
+[63] Qiusi Zhan, Zhixiang Liang, Zifan Ying, and Daniel
+Kang. InjecAgent: Benchmarking indirect prompt in-
+jections in tool-integrated large language model agents.
+In Findings of the Association for Computational Lin-
+guistics: ACL 2024, pages 10471–10506. Association
+for Computational Linguistics, 2024.
+URL: https:
+//aclanthology.org/2024.findings-acl.624/,
+doi:10.18653/v1/2024.findings-acl.624.
+[64] Hanrong Zhang, Jingyuan Huang, Kai Mei, Yifei Yao,
+Zhenting Wang, Chenlu Zhan, Hongwei Wang, and
+Yongfeng Zhang. Agent security bench (ASB): Formal-
+izing and benchmarking attacks and defenses in LLM-
+based agents. In International Conference on Learn-
+ing Representations, pages 35331–35366, 2025. URL:
+https://proceedings.iclr.cc/paper_files/pa
+per/2025/hash/5750f91d8fb9d5c02bd8ad2c3b44
+456b-Abstract-Conference.html.
+[65] Zhexin Zhang, Shiyao Cui, Yida Lu, Jingzhuo Zhou,
+Junxiao Yang, Hongning Wang, and Minlie Huang.
+Agent-SafetyBench:
+Evaluating the safety of LLM
+agents, 2024. Preprint; also presented at AAAI 2026
+TrustAgent Workshop. URL: https://arxiv.org/
+abs/2412.14470, arXiv:2412.14470.
+[66] Zhijie Zheng, Yu Li, Chen Qian, Yuqian Fu, Yanwei
+Fu, Lu Sheng, Jing Shao, and Dongrui Liu. StepGuard:
+Learning step-level guardrails with scalable supervi-
+sion and safety–utility balancing.
+In Proceedings of
+the 2026 Conference on Empirical Methods in Natural
+Language Processing, pages 24644–24667. Associa-
+tion for Computational Linguistics, 2026. URL: https:
+//aclanthology.org/2026.emnlp-main.1073/,
+doi:10.18653/2026.emnlp-main.1073.
+[67] Kaijie Zhu, Xianjun Yang, Jindong Wang, Wenbo Guo,
+and William Yang Wang. MELON: Provable defense
+against indirect prompt injection attacks in AI agents.
+In Proceedings of the 42nd International Conference
+on Machine Learning (ICML), volume 267 of Pro-
+ceedings of Machine Learning Research, pages 80310–
+80329. PMLR, 2025. URL: https://proceedings.
+mlr.press/v267/zhu25z.html.
+[68] Andy Zou, Long Phan, Justin Wang, Derek Duenas,
+Maxwell Lin, Maksym Andriushchenko, Rowan Wang,
+Zico Kolter, Matt Fredrikson, and Dan Hendrycks. Im-
+proving alignment and robustness with circuit break-
+ers.
+In Advances in Neural Information Processing
+Systems, volume 37, pages 83345–83373. Curran As-
+sociates, Inc., 2024. URL: https://proceedings.ne
+urips.cc/paper_files/paper/2024/hash/97ca7
+168c2c333df5ea61ece3b3276e1-Abstract-Confe
+rence.html, doi:10.52202/079017-2651.
+[69] Andy Zou, Zifan Wang, Nicholas Carlini, Milad Nasr,
+J. Zico Kolter, and Matt Fredrikson.
+Universal and
+transferable adversarial attacks on aligned language
+models, 2023. Preprint. URL: https://arxiv.or
+g/abs/2307.15043, arXiv:2307.15043.
+[70] Wei Zou, Runpeng Geng, Binghui Wang, and Jinyuan
+Jia. PoisonedRAG: Knowledge corruption attacks to
+retrieval-augmented generation of large language mod-
+els.
+In Proceedings of the 34th USENIX Security
+Symposium (USENIX Security 25), pages 3827–3844.
+USENIX Association, 2025. URL: https://www.us
+enix.org/conference/usenixsecurity25/prese
+ntation/zou-poisonedrag.
+17
