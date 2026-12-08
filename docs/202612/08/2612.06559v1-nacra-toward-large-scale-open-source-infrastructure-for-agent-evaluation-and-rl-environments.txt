@@ -1,0 +1,550 @@
+Title: Nacra: Toward Large-Scale, Open-Source Infrastructure for Agent Evaluation and RL Environments
+
+URL Source: https://arxiv.org/pdf/2612.06559v1
+
+Published Time: Mon, 07 Dec 2026 01:19:48 GMT
+
+Number of Pages: 20
+
+Markdown Content:
+# Nacra: Toward Large-Scale, Open-Source Infrastructure for Agent Evaluation and RL Environments 
+
+Yuan Gao 1, Junnan Li 2, Yongzhe Kindred Yi 3, TianMing Sha 4, Yanchuan Tang 5,Anhao Li 6, Ziqi Liu 7, Zhaoting Sun 6, Zeren Yang 8
+
+> 1
+
+University of Washington 2Impossible AI 3MIT CSAIL 4SUNY Stony Brook 
+
+> 5
+
+Harvard University 6University of Minnesota – Twin Cities 7Carnegie Mellon University 8Microsoft 
+
+Code: https://github.com/mendotaAI/nacra Demo Video: https://youtu.be/Uf9q-eRN8LM 
+
+Abstract 
+
+Reinforcement learning (RL) and post-training pipelines now benefit from mature open-source infrastructure for model serving (vLLM, SGLang) and distributed policy optimization (verl, OpenRLHF, AReaL, slime). By contrast, the layer that executes in-teractive environments at scale—scheduling agent trials across heterogeneous compute and sandboxes, separating infrastructure faults from genuine model failures, versioning tasks, preventing credential leaks, and converting raw trajectories into queryable training data—remains ad hoc. We present Nacra , a lightweight, open-source control plane that decouples large-scale agent evaluation and RL rollout generation from GPU inference and training. A single deterministic control-plane service backed by an append-only, hash-chained event log owns all run state, serving human operators (CLI/HTTP) and AI coding agents (MCP) under uniform server-enforced guardrails. Nacra separates scheduling and audit mechanisms from domain rules via user-written CEL policies, enforces evidence integrity by ensuring that infrastructure faults, timeouts, and stale runs never carry numeric rewards, tracks task edits at the subtree level to invalidate only affected evidence, and packs secret-scrubbed rollouts into seekable compressed archives with content-addressed deduplication and a rebuildable Parquet/DuckDB cata-log. Across 11 rounds of automated multi-agent stress testing (reducing high-severity bugs from 13 to 0), Nacra sustains 344 committed trials/min on a single control-plane process, passes a 2,144-call authorization audit with zero mismatches, reduces rollout storage by 5.6 × (and per-token logprob storage by 16.4 ×), reaches a first passing result in 15.4 s for new users, and ships native built-in adapters for Harbor, OpenEnv, and NeMo Gym over a uniform JSON-RPC protocol. 
+
+1 Introduction 
+
+As language model post-training shifts from static preference datasets to multi-turn, tool-using trajectories inside real software repositories, shells, and interactive simulators (Jimenez et al., 2024; Merrill et al., 2026), executing environments reliably at scale has become a primary systems bottleneck. Two layers of the modern RL stack now have mature open-source infrastructure. Serving engines such as vLLM (Kwon et al., 2023) and SGLang (Zheng et al., 2024) optimize KV-cache management and structured decoding on GPUs. Distributed RL trainers such as HybridFlow/verl (Sheng et al., 2025), OpenRLHF (Hu et al., 2024), AReaL (Fu et al., 2025), and slime (THUDM, 2025) orchestrate policy updates, actor–critic resharding, and asynchronous weight synchronization across GPU clusters. The third layer—orchestrating interactive environments and rollout data at scale—lacks an equivalent open control plane. Teams evaluating agents or generating verifiable rollouts must schedule thousands 1arXiv:2612.06559v1 [cs.LG] 3 Dec 2026 Nacra: Control Plane for Scalable Agent Evaluation & RL Environments GPU-Decoupled · Policy-Neutral · Dial-Out Workers · Verified Rewards                                                    
+
+> 1. Operators 2. Control Plane ( nacrad , Single-Process Daemon) 3. Execution Fleet 4. Tiered Storage & RL
+> Human Operators
+> CLI ·Approve ·Ratify
+> AI Coding Agents
+> MCP ·Inspect ·Propose
+> Human-Only Gate
+> Ratify ·Approve ·Pause
+> Gateway & RBAC Idempotent Requests ·Dry-Run Plans
+> Scheduler
+> Fenced Leases & Placement
+> CEL Policy Engine
+> User Rules (5 Hooks)
+> Event Log
+> SQLite WAL Hash Chain
+> Git Task Store
+> Bare Git Subtree Hashes
+> Verdict & Audit Engine
+> Pass: RFail: RInfra: None Stale: None
+> Dial-Out Workers (1 . . . N)
+> NAT-Safe HTTPS ·Host Probes
+> Native Built-In Adapters
+> Harbor OpenEnv NeMo Gym
+> Command / Custom (JSON-RPC)
+> Sandboxes & Models
+> Docker ·EC2 ·Modal ·vLLM / APIs
+> Secret Scrubber (Canaries →Quarantine)
+> OpenDAL Tiers (Local FS / S3 / GCS) CAS Blobs ( ≥1 MiB, Deduplicated) Rollout Store Seekable tar.zst Archives ( <1 MiB)
+> Parquet / DuckDB Catalog
+> SQL Analytics ·Training Views
+> verl ·OpenRLHF ·AReaL ·slime
+> CLI / MCP HTTPS Leases Scrubbed Upload
+> Verified Rollouts
+> Digest Verification, Catalog Projection & Staleness Feedback
+
+Figure 1: Nacra end-to-end architecture. Humans (CLI/HTTP) and AI agents (MCP) drive a single deterministic control-plane daemon ( nacrad ) backed by SQLite WAL and a BLAKE3 hash-chained event log. Dial-out workers execute native adapters across local containers, cloud VMs, and sandbox providers, scrub outputs, and upload seekable tar.zst +CAS bundles to OpenDAL storage. A rebuildable Parquet/DuckDB catalog serves analytics and downstream RL trainers. 
+
+of trials across heterogeneous hosts and sandboxes, version task definitions and grading suites, isolate user credentials, distinguish infrastructure failures from genuine model failures, audit verdicts, and pack millions of rollout files into durable, queryable datasets. In practice, teams rely on ad hoc shell scripts, raw container runners, and unmanaged log directories. When campaigns scale from tens of trials to tens of thousands, those scripts fail in ways that silently corrupt evaluation metrics and poison RL training data. We built Nacra to fill this gap (Figure 1). Nacra is a lightweight, open-source control plane that decouples environment orchestration from GPU inference and training, sitting above single-trial harnesses and environment servers (Harbor (Harbor Contributors, 2025), OpenEnv (OpenEnv Contributors, 2025), and NeMo Gym (NVIDIA NeMo Team, 2025)) and below downstream RL trainers. A single deterministic daemon ( nacrad ) backed by SQLite in WAL mode and a BLAKE3 hash-chained append-only event log owns all run state. Both humans (via the nacra CLI and HTTP API) and AI coding agents (via the Model Context Protocol, MCP (Model Context Protocol Contributors, 2024)) interact with the control plane as peers under identical server-enforced permissions. Crucially, an LLM never serves as the controller: all state, leases, policies, and audit decisions reside in nacrad ,allowing any operator session to reset its context and resume cleanly from server state. 
+
+Design Goals. Nacra is guided by four systems goals: 1. Trustworthy verdicts and evidence integrity. Infrastructure faults, timeouts, and stale test suites must never masquerade as zero-reward model failures, and credentials must remain isolated from rollout artifacts. 2. Policy-neutral core. The control plane must provide clean mechanisms—leases, desired-state reconciliation, placement hooks, verdict transitions, and approval classes—without hardcoding qualification thresholds, benchmark standards, or model names. All domain rules are user-written Common Expression Language (CEL) (CEL Contributors, 2024) policies. 3. Zero-fork ecosystem integration and portable execution. Workers must dial out over HTTPS from behind NAT or firewalls, run across local containers (Docker/Podman), cloud VMs (e.g., EC2), and sandbox providers (e.g., Modal), and wrap existing harnesses behind a uniform JSON-RPC 2.0 protocol. 4. Deterministic state for both humans and AI operators. All state, leases, and approvals must live in nacrad rather than in ad hoc scripts or LLM prompts, exposing bounded CLI/HTTP and MCP interfaces gated by human-only ratification. 2Contributions. This technical report makes four contributions: 
+
+• Control-plane architecture for scalable evaluation and RL rollouts (Sections 3 to 5): we present Nacra’s single-transaction event log and projection model, Git-subtree task versioning with selective staleness propagation, five-hook fail-closed CEL policy engine, evidence-backed verdict state machine, and uniform human/MCP interface. 
+
+• Fault-tolerant leasing, secret isolation, and rollout storage (Sections 6 and 7): we detail fenced trial leases with restart and freeze grace, multi-encoding secret-canary scrubbing, and an empirical study comparing seekable tar.zst +CAS bundles against Parquet and Lance layouts—including per-token logprob storage for RL training. 
+
+• Empirical evaluation across load, faults, security, and native adapters (Section 7): we evaluate sustained throughput and memory stability (344 commits/min on 6 slots), fault-injection recovery across crashes and outages, a 2,144-call HTTP and 15-role MCP authorization audit (0 mismatches), newcomer time-to-first-result (15.4 s), and native built-in adapters for Harbor, OpenEnv, and NeMo Gym. 
+
+• Iterative multi-agent stress-testing methodology (Section 8): we document an 11-round automated loop (live scenario stress testing → triage → parallel fixes in isolated Git worktrees →
+
+independent post-merge review) that reduced triaged issue clusters from 79 (13 high) in Round 1 to 28 (0 high) in Round 11. 
+
+2 Background and Motivation 
+
+Evaluating coding and tool-use agents—and generating trajectories for reinforcement learning with verifiable rewards (RLVR)—imposes systems requirements that differ sharply from both static LLM benchmarking and GPU-bound distributed training. Whereas static evaluation sends stateless prompts to a serving engine and scores string outputs, agentic workloads execute long-horizon, stateful sessions inside containers or simulators, issue dozens of interleaved model and tool calls over minutes, run automated grading suites, and emit megabytes of logs, patches, and trajectories per trial. As organizations scale from tens of ad hoc benchmark runs to tens of thousands of concurrent rollouts across evolving task suites (Jimenez et al., 2024; Merrill et al., 2026), four structural challenges arise that neither GPU RL trainers nor single-trial harnesses address. 
+
+1. Conflating Infrastructure Faults with Model Failures. In distributed agent execution, containers fail to start, provider APIs return HTTP 429 rate-limit errors, disks fill, and worker hosts lose power. Existing single-trial runners routinely flatten every non-passing run into reward = 0.0 . In evaluation, this deflates pass rates and conceals flaky infrastructure; in RL post-training, assigning zero reward to a trajectory interrupted by a quota error or host OOM injects biased negative gradients into policy updates. Conversely, retrying rate-limited failures while keeping rate-limited passes biases pass rates upward. A control plane must therefore decouple raw adapter outcomes from audited verdicts ,enforce that non-genuine outcomes carry None rather than zero, and cool down rate-limited accounts uniformly. 
+
+2. Continuous Task Evolution and Selective Evidence Staleness. Realistic agent benchmarks and RL environments are living codebases: maintainers continuously repair flaky tests, tighten resource bounds, patch container recipes, and clarify prompts (Merrill et al., 2026). Without content-addressed task versioning, teams cannot trace which exact task revision produced a historical rollout. Yet invalidating all prior evidence on any file edit wastes substantial compute—editing a reference solution does not invalidate prior agent trials, whereas editing the grading test suite invalidates both agent and oracle runs. Reliable iteration requires content-addressed versioning at the subtree granularity so staleness propagates automatically and selectively. 33. Credential Exposure and Unmanageable Rollout Artifacts. Real-world agent trials execute untrusted model-generated code alongside live API keys or user OAuth credentials. Agents frequently dump environment variables or HTTP traces into logs during debugging, creating a severe risk of leaking live secrets into shared buckets or training corpora. At the same time, a 5,000-trial campaign generates millions of small files alongside repeated multi-megabyte artifacts (e.g., agent binaries or build caches). Uploading raw file trees saturates object-store request rates, breaks atomic commit and deletion, and forces analysts to download gigabytes to inspect a single failing log or compute per-arm statistics—while worker crashes mid-upload silently drop completed rollouts unless spools are pruned only after digest-verified commit. 
+
+4. State Fragility When LLMs Act as Operators. Teams increasingly delegate campaign management—launching retries, diagnosing failed tasks, patching broken tests, and auditing verdicts— to coding agents. When an agent holds operational state in its prompt history and local files, context compaction or session resets lose track of active runs, concurrent agents overwrite each other’s edits or double-launch campaigns, and prompt injections embedded in adversarial trial outputs can trick an operator agent into ratifying bogus verdicts or loosening budgets. Reliable human–agent collaboration therefore requires keeping all operational state in a deterministic control plane with server-enforced leases, permissions, and human-only ratification gates. 
+
+3 Design Principles 
+
+Four principles govern Nacra’s design and distinguish it from both single-trial harnesses and GPU-centric RL frameworks. 
+
+Agent-Native, Deterministic Control. MCP is a first-class interface alongside the CLI and HTTP API, not an afterthought wrapper. Every tool returns bounded, structured payloads; brief 
+
+summarizes progress, attention items, active leases, and cursors within a configurable token budget; and events_wait provides long-polling with linger batching so agents never resort to shell sleep loops. At the same time, Nacra treats the MCP tool list as a convenience, not a security boundary: the control plane enforces role-based access control, idempotency keys ( op_id ), optimistic concurrency (if_version ), fenced controller leases, and human-only gates uniformly on every route. Every record attributes actions to a principal : the human user, the role used, and (when an agent acted on their behalf) the specific agent session and harness. 
+
+Policy-Neutral Core. Different organizations enforce different qualification criteria, host placement rules, budget thresholds, and audit policies. Nacra ships mechanisms—five CEL policy hooks (placement , qualify , verdict , confirm , approval ), six verdict classes, stop_when early stopping, and three approval classes ( auto , controller , owner )—and zero built-in thresholds, qualification rules, or model names. Users or their agents write policies in CEL, and every policy evaluation records the policy content hash and evaluates fail-closed under bounded AST nodes, macro depth, evaluation steps, and wall-clock timeouts. Policies that guard agents’ own actions ( approval , confirm , and  
+
+> verdict
+
+by default, plus any host-mandated required policies) are writable only by human owners, preventing an agent from rewriting the rules that constrain it. 
+
+Decoupled from GPU Inference and Training. Nacra separates environment orchestration from GPU serving and training, so the control plane itself requires no GPUs and runs as a single lightweight process. Model inference lives behind external endpoints—commercial APIs, user-owned OAuth logins for official agent CLIs, or self-hosted OpenAI-compatible servers such as vLLM (Kwon et al., 2023) and SGLang (Zheng et al., 2024). Credentials belong to individual users, are lent to a single trial in a read-only tmpfs mount, and are removed when the trial finishes; Nacra implements no quota-rotation or evasion features. Workers execute trials across local Docker/Podman containers, 4cloud VMs (e.g., EC2), and sandbox providers (e.g., Modal), dialing out over HTTPS so machines behind NAT or corporate firewalls can join a fleet with one command. 
+
+Evidence Integrity by Construction. Verdicts are decoupled from raw adapter outcomes and may be assigned GENUINE_PASS or GENUINE_FAIL only from committed, digest-verified rollout bundles. Non-genuine states ( VOID , INFRA , STALE , PENDING ) are structurally forbidden from carrying a numeric reward ( reward = None , enforced by a model validator). Overturning a genuine verdict requires a human-ratified decision D-n, and any modification to a task’s dependent subtrees automatically transitions affected evidence to STALE . All mutations append to a BLAKE3 hash-chained event log in the same database transaction that updates projections, preserving a verifiable audit trail. 
+
+4 System Architecture 
+
+As illustrated in Figure 1, Nacra separates a single-process control plane (nacrad ) from stateless, dial-out workers (nacra worker ) and pluggable storage backends . The implementation spans roughly 60k lines of Python and 55k lines of automated tests across 10 modular packages. 
+
+End-to-End Execution Walkthrough. A campaign flows through four stages. First, a human or AI agent submits a declarative YAML campaign specification (tasks × arms) via CLI or MCP; nacrad 
+
+computes a dry-run diff, checks CEL approval policies, and—once applied under a fenced controller lease—reconciles desired state into queued trials. Second, dial-out workers poll over HTTPS, receive trials matching their probed host facts and user CEL placement rules, and hold fenced trial leases renewed via periodic heartbeats. Third, each worker executes the pinned native adapter (Harbor, OpenEnv, NeMo Gym, or Command) inside its sandbox with per-trial tmpfs credentials, scrubs the private output spool against multi-encoding secret canaries, packs files into a seekable tar.zst 
+
+archive plus BLAKE3 content-addressed blobs, and uploads to OpenDAL storage before pruning the spool upon digest-verified commit. Finally, nacrad projects committed metadata into a rebuildable Parquet/DuckDB catalog and routes outcomes through the verdict state machine so only verified genuine runs carry rewards to analytics and downstream RL trainers. Below we detail each subsystem and its invariants. 4.1 Control Plane ( nacrad ) 
+
+> nacrad
+
+runs as a single Python process exposing a unified HTTP API (65 /v1 routes) and streamable HTTP MCP endpoint ( /mcp ) over SQLite in WAL mode, pairing one serialized write connection with a pool of read-only connections (default 4) so analytical and monitoring reads never block behind writes. Every state mutation passes through a single pipeline: 1. Authenticate & authorize : resolve the bearer token to a principal (human user, role, optional agent session) and enforce role RBAC and the 10 HUMAN_ONLY gates before reading the request body. 2. Validate & deduplicate : validate schemas, check if_version for optimistic concurrency, and look up the caller-scoped op_id (retained for 14 days); repeats replay the original response idempotently. 3. Evaluate CEL policies : run applicable user-written policies fail-closed under AST-node, step, and timeout bounds. 4. Commit atomically : append one BLAKE3 hash-chained event to the append-only events table (protected by SQLite triggers that abort UPDATE and DELETE ) and update all projection tables in the same transaction. Writing events and projections in one transaction gives agents a monotonic sequence cursor ( since_seq )and an immutable audit log without making event replay a runtime dependency; full projection rebuild 5Trial Execution Lifecycle & Verdict Governance Fenced Epochs · Zero Duplicate Commits · Non-Genuine Rewards Strictly None          
+
+> Only reward-bearing states (a) Fenced Trial Lease & Safe Commit Pipeline (b) Evidence-Backed Verdict State Machine (Reward Invariant Enforced in Code)
+> Queued Leased
+> Epoch e, 75 s TTL
+> Running
+> 15 s Heartbeat
+> Scrub & Pack
+> Canaries + Archive
+> Uploading
+> Digest Check
+> Committed
+> Prune Spool
+> Quarantined
+> Secret Detected (No Upload)
+> Fenced & Requeued
+> Stale Epoch e′< e Rejected
+> secret hit TTL lapse / crash new attempt
+> Pending
+> Reward = None
+> Genuine Pass
+> Reward ∈R
+> Genuine Fail
+> Reward ∈R
+> Void (Reason)
+> Reward = None
+> Infra Error
+> Reward = None
+> Stale
+> Reward = None
+> committed + pass committed + fail human audit human audit human audit test edit explicit retry dependent task subtree edited
+
+Figure 2: Fenced trial lifecycle and evidence-backed verdict state machine. (a) Workers execute trials under a fenced lease (epoch 𝑒 , TTL 75 s, heartbeat 15 s) and prune local spools only after digest-verified commit; secret-canary hits quarantine the attempt without uploading. (b) Only GENUINE_PASS and GENUINE_FAIL carry numeric rewards; VOID , INFRA , STALE , and PENDING always carry None . Reversing a genuine verdict requires a human-ratified decision D-n.
+
+from the event log is verified in CI, and nacra events verify checks the hash chain end-to-end after any crash or restore. 
+
+Reconciler, Scheduler, and Fenced Leases. Campaigns are declared as desired state in YAML: a task selector, one or more arms (harness, pinned version, agent, model, account reference, trial count 
+
+𝑘 ), policy bindings, user-defined params , a dollar budget, and stop_when . Re-applying an unchanged spec is a no-op. When stop_when: decided is set, the reconciler evaluates the user’s qualify policy per task across all possible outcomes of remaining trials; once a task’s qualification outcome cannot change, its queued trials are cancelled across all arms. The scheduler places queued trials onto active workers using 12 built-in mechanism checks ( core.* , covering host liveness, architecture/runtime, adapter availability, account concurrency, token caps, and accept_from trust) plus user CEL placement 
+
+policies. Nacra uses five lease kinds ( controller , trial , account , work_item , task_edit ), each carrying a monotonically increasing fencing epoch. Trial leases default to a 75 s TTL with 15 s heartbeats; a worker that freezes or loses connectivity cannot commit under a stale epoch (Figure 2a). 4.2 Workers and JSON-RPC Adapters 
+
+nacra worker runs across local Docker/Podman hosts, cloud VMs (e.g., EC2), and sandbox providers (e.g., Modal), initiating only outbound HTTPS connections (long-polling for leases), eliminating inbound firewall or NAT configuration. Each worker periodically probes host facts—CPU count, architecture, emulation status, disk kind (SSD/HDD/network), fsync p99 latency, and available OCI runtimes—and attaches a facts snapshot to every trial so placement policies can steer timing-sensitive benchmarks to native Linux SSD hosts. Workers also manage a local loopback port pool with file locks so adapters that launch per-trial servers never collide on ports across concurrent slots. Rather than forking evaluation harnesses, Nacra wraps them behind the JSON-RPC adapter protocol, a JSON-RPC 2.0 protocol over stdio with six lifecycle methods ( describe , prepare , run , collect ,61. Worker Write Path 2. OpenDAL Tiered Store (FS / S3 / GCS) 3. Query & Training Plane                               
+
+> Private Worker Spool
+> •Results & agent trajectories
+> •Logs, patches, test outputs
+> •Credentials isolated in memory
+> Secret Scrubber
+> •Exact secret canary scan (raw, base64, hex, UTF-16/32)
+> •Token regexes + allowlist
+> •Match ⇒quarantine (no upload)
+> Per-Trial Seekable Archive
+> •Seekable tar.zst (1–4 MiB frames)
+> •Random range reads via seek table
+> •Manifest index (offset, size, hash)
+> •Fast-access summary & trajectory
+> Content-Addressed Store (CAS)
+> •Files ≥1 MiB keyed by content hash
+> •Deduplicated across trials & runs
+> •Verified at commit & on every read
+> •Corrupt blob ⇒quarantine
+> Parquet + DuckDB Catalog
+> •Rebuildable metadata tables (trials, attempts, verdicts, files)
+> •Answers SQL without opening tars
+> Analytics & RL Training
+> •Bounded log inspection (64 KiB)
+> •SQL evaluation summaries
+> •Derived Parquet training dataset
+> < 1 MiB
+> ≥1MiB commit event single-GET range read
+
+Figure 3: Rollout storage and scrubbing pipeline. Workers scrub finished spools against multi-encoding secret canaries and regexes before packing files < 1 MiB into a seekable tar.zst bundle and deduplicating files 
+
+≥ 1 MiB in a BLAKE3 CAS over Apache OpenDAL. A rebuildable Parquet/DuckDB catalog answers analytical queries without opening bundles. 
+
+classify , and shutdown ). Four native adapters ship built-in over this protocol: harbor (running pinned Harbor versions in isolated uv environments keyed by lockfile hash), openenv (running OpenEnv environment servers and episode drivers), nemogym (driving NeMo Gym per-trial or shared stacks), and 
+
+command (for arbitrary executables producing a structured result file, with optional OCI sandboxing). Additional custom adapters can be registered per worker using Nacra’s lightweight, zero-dependency adapter SDK (294 LOC). A per-trial supervisor tracks process groups and container labels for clean teardown on cancellation or timeout, and classifies provider rate-limit/usage-limit errors as 
+
+INFRA(quota) regardless of reward, cooling down the affected account until its reset time. 4.3 Git Task Store and Subtree Dependency Keys Tasks live in a single bare Git repository with per-task branch references. Each task version is identified by the Git tree hash of its directory, decomposed into six logical subtrees: the task instruction, task metadata, environment definition, grading test suite, reference solution, and auxiliary files. Each evidence kind derives a deterministic subtree dependency hash from only the subtrees that affect it: 
+
+• Oracle : environment + test suite + reference solution + auxiliary files 
+
+• Nop : environment + test suite + auxiliary files 
+
+• Agent trial : instruction + environment + test suite + metadata + auxiliary files Editing the reference solution leaves prior agent trials valid, whereas editing the test suite marks only dependent evidence stale. To edit a task, a human or agent acquires a task_edit lease and opens a lightweight single-task workspace backed by filesystem reflinks where supported (never hardlinks, avoiding cross-copy mutation). Commits require an optimistic base-version check; mismatches return a three-way conflict preview, and workspace_rebase writes standard conflict markers. 4.4 Rollout Store, Secret Scrubbing, and Catalog Figure 3 illustrates Nacra’s rollout data plane. Workers write trial outputs to a private spool while keeping leased credentials in an external read-only tmpfs . Before any upload, the scrubber scans the spool for every injected secret as an exact-value canary across raw, JSON-escaped, base64, hex, case-folded, UTF-16, UTF-32, and percent-encoded forms, plus configurable token regexes. Any match quarantines the attempt locally; the bundle is never uploaded. Clean outputs are packed into one seekable tar.zst archive per trial attempt (default zstd level 10, 1–4 MiB frames) paired with a manifest index recording each member’s path, byte offset, length, and 7BLAKE3 digest. Files of 1 MiB or larger are stored once in a BLAKE3 content-addressed store (CAS) and referenced from the manifest index, deduplicating repeated agent installs and tarballs across trials. Compact result and trajectory summaries are also stored separately for direct access. Uploads use presigned PUTs or proxy through nacrad (workers never hold bucket credentials) over Apache OpenDAL (Apache Software Foundation, 2024) (supporting local filesystem, S3-compatible stores, GCS, and Azure with per-tier timeouts; blob I/O never executes inside a SQLite transaction). 
+
+nacrad verifies every digest before emitting trial.committed , and only then does the worker prune its spool. Corrupt CAS blobs detected on read or via nacra store verify –deep are quarantined rather than deleted and flagged in brief .A local Parquet catalog ( trials , attempts , verdicts , files ) queried via DuckDB (Raasveldt and Mühleisen, 2019) serves SQL analytics without opening bundles. Because the catalog is a pure projection, unreadable parts are moved aside and nacra catalog rebuild reconstructs identical snapshots deterministically from control-plane state. 4.5 CEL Policy Engine and Verdict State Machine All domain rules live in user-written CEL policies attached to five hooks: placement (host eligibility and scoring), qualify (per-task pass/fail criteria over per-arm verdict counts), verdict (guards on verdict proposals and transitions), confirm (automated confirmation of PENDING trials), and approval 
+
+(mapping campaign plans to auto , controller , or owner approval classes). For example, a user can steer timing-sensitive tasks to SSD hosts or require human separation of duties without touching Nacra’s source code: 
+
+Listing 1: Illustrative user-written CEL placement and verdict policies (none bound by default). 
+
+> // Placement hook: keep timing-sensitive tasks on SSD hosts !("timing" in task.labels && task.labels.timing == "sensitive") || host.facts.work_disk.kind == "ssd" // Verdict hook: forbid ratifying verdicts on a task version you authored principal.user != task.author_user
+
+Figure 2b shows the six-state verdict machine ( PENDING , GENUINE_PASS , GENUINE_FAIL , VOID , INFRA ,
+
+STALE ) with 14 transition edges (5 requiring a ratified decision). Only a completed, committed trial may propose GENUINE_* ; timeouts and cancellations remain PENDING regardless of what the adapter reported. The core enforces five invariants in code: only GENUINE_PASS and GENUINE_FAIL carry rewards; VOID , INFRA , STALE , and PENDING carry reward = None ; overturning a genuine verdict requires a ratified decision D-n; ratification is exclusively human-owner-only; and INFRA exits only via explicit retry. 
+
+5 Human and Agent Operation 
+
+Nacra is designed so human operators and AI coding agents manage evaluation and rollout pipelines as peers without custom glue scripts or shell access to the control host. Alongside the nacra CLI and HTTP API, nacrad exposes a native Model Context Protocol (MCP) server over streamable HTTP (/mcp ) and a stdio shim ( nacra mcp ) for harnesses that require local process transport. 5.1 Compact, Role-Filtered Tool Surface A common failure mode of MCP servers is tool-list bloat: exposing dozens of verbose schemas consumes thousands of prompt tokens on every turn and confuses tool selection. Nacra exposes exactly 22 MCP tools (10 read-only, 12 mutating), leaving 34 of the 55 non-worker HTTP endpoints (including all 10 HUMAN_ONLY administrative and ratification operations) intentionally absent from MCP. Every tool carries truthful MCP annotations ( readOnlyHint , destructiveHint , idempotentHint ), short descriptions, and slim output schemas. Furthermore, tools/list filters the returned list dynamically 8Table 1: Role-filtered MCP tools/list payload size (Round 11). Tool counts and serialized character sizes over streamable HTTP ( /mcp ) and stdio ( nacra mcp ) are identical byte-for-byte, with 0 bytes of schema drift between Rounds 10 and 11. Server instructions add 3,657 chars.                                    
+
+> Role Tools Payload (chars) Representative Capabilities
+> viewer 10 24,772 brief ,events_wait ,results_query ,rollout_read/search auditor 13 31,240 Viewer + verdict_propose ,decision_propose ,journal_append builder 16 34,657 Viewer + workspace_open/commit/rebase/close ,decision_propose ,journal_append controller 18 40,237 Viewer + controller_acquire/release ,campaign_apply ,trial_cancel/retry , . . .
+> owner_human 22 46,407 All 22 MCP tools (ratify/approve/pause remain CLI/HTTP human-only)
+> worker 00Workers use /v1 lease/upload routes only
+
+by the caller’s role: a viewer sees 10 tools (24,772 chars), an auditor sees 13 tools (31,240 chars), a builder sees 16 tools (34,657 chars), a controller sees 18 tools (40,237 chars), a human owner 
+
+sees all 22 tools (46,407 chars), and a worker token sees 0 tools, alongside 3,657 chars of server instructions (Table 1). The complete 22-tool catalog appears in Section A. Two read tools shape agent control loops. First, brief(scope, budget_tokens) returns campaign progress, attention items, active leases (including other users’ and agents’ work), the last journal checkpoint, and the current event cursor, dynamically truncated to fit budget_tokens . Second, 
+
+events_wait(since_seq, kinds, timeout_s<=55, linger_s=0.5) long-polls the event log and batches events arriving within linger_s of the first match, eliminating shell sleep polling loops. Every tool output is capped by limits.mcp_result_max_bytes , and rollout_read supports 64 KiB range reads so an agent can page through a multi-megabyte log without blowing its context window. 5.2 Untrusted-Text Marking and Prompt-Injection Defense Operator agents routinely inspect failing trajectories, test outputs, and other principals’ notes— all of which may contain adversarial prompt injections. Nacra enforces four defenses against trajectory-to-operator injection: 1. Explicit untrusted wrapping : rollout_read , rollout_search , results_query , and any brief item, event, decision, or policy field carrying text written by a trial or another principal is structurally tagged as untrusted, with brief quoting untrusted text only after its own server-generated framing. 2. No shell or secret-reading tool : MCP exposes no shell execution tool and no endpoint that returns credential material. 3. Actionable policy denials : when a policy or guard blocks a call, the server returns 
+
+policy_denied{rule, fix} naming the exact rule, its author, and the permitted remediation so agents do not attempt to route around guardrails. 4. Human-only ratification and guard-policy writes : agents can propose verdicts ( verdict_propose )and decisions ( decision_propose ), but can never ratify them, approve owner -class plans, pause the daemon, or rewrite policies on guarded hooks ( approval , confirm , verdict , or any policy in 
+
+policies.required ). 5.3 Per-Agent Sub-Tokens and Dry-Run / Approve / Apply Plans Users mint dedicated per-agent sub-tokens ( nacra token create –agent ... ) that inherit the user’s identity and role while binding a deterministic session ID (bound to the sub-token) so reconnecting agents retain their leases and op_id scope. Sub-tokens form a delegation tree: concurrency caps (max_concurrent_trials ) and daily dollar caps ( max_usd_per_day ) aggregate across the entire subtree, and revoking a parent token revokes all descendants. Campaign changes follow a dry-run → approve → apply workflow. campaign_apply(spec, dry_run=true, op_id) defaults to dry-run and returns a bounded diff of trials to create or can-cel, any fields restricted to humans ( members , loosened guard bindings, or params /budget on a guarded 9campaign), and the computed approval class ( auto , controller , or owner ). Applying a plan requires holding the campaign’s fenced controller lease; owner -class plans additionally require explicit human-owner approval via nacra approve before the controller may apply them. Every mutating call requires a caller-supplied op_id derived from intent and inputs; retries after network drops replay the original response without duplicating trials or edits. 
+
+6 Reliability and Security 
+
+Executing thousands of untrusted agent trials across heterogeneous hosts exposes the control plane to process freezes, abrupt kills, storage outages, and adversarial inputs. Nacra is engineered around three end-to-end system invariants: ( I1 ) At-most-once committed bundle per trial , preventing duplicate commits under worker or control-plane crashes; ( I2 ) No non-completed or infrastructure-failed run ever carries a numeric reward ; and ( I3 ) No injected secret canary leaves a worker spool and no unprivileged principal bypasses role or human-only gates . We detail the mechanisms enforcing these invariants alongside our chaos-injection and red-team verification results. 6.1 Fenced Leases Under Freezes, Crashes, and Write Outages Every active trial attempt holds a fenced lease ( trial_ttl_s = 75 s default, heartbeat_s = 15 s) with a monotonically increasing epoch. If a worker sleeps, freezes, or loses network access, nacrad expires the lease and requeues the trial under a higher epoch; when the stalled worker later attempts to heartbeat or commit with its stale epoch, nacrad rejects the call, preventing duplicate commits. Workers retain finished spools on disk and retry uploads and commits across transient storage or control-plane outages for over a configurable retry window, pruning only after receiving trial.committed .A subtle failure mode occurs when the control plane itself freezes ( SIGSTOP ) or restarts ( SIGTERM 
+
+or SIGKILL ): naive wall-clock lease expiry would immediately fence healthy workers and invalidate long-running task-edit or controller leases. Nacra handles both cases explicitly: 
+
+• Restart grace : on startup, nacrad extends active trial leases by one full TTL and extends long-lived leases ( controller , task_edit , work_item ) by the measured clean-shutdown outage duration. In Round 11 soak testing, a SIGTERM restart (process down 1.0 s, healthy 2.95 s after start, outage 2.38 s) credited 2.38 s to task-edit leases; a kill -9 restart (healthy in 3.0 s, outage 3.86 s) extended all 6 in-flight trial leases with 0 leases lost. 
+
+• Freeze accounting : when nacrad resumes after a process freeze ( SIGSTOP ) or transient SQLite write outage, lease timers advance only by running time rather than frozen wall time. In Round 4 chaos injection (18 cycles of 15 s SIGSTOP / 1 s run with a 20 s TTL and one kill -9 ’d worker), the dead worker’s lease expired after 18.9 s of running time (3.8 s + 15.1 s) while live workers renewed every cycle without falsely going offline; a single 45 s freeze fenced 2 trials as uncounted releases rather than genuine failures. 
+
+• Crash-consistent commits and hash-chain verification : across Round 4 ( 110 trials, 17 cam-paigns) through Round 11 (47 processes, 6 nacrad kill -9 cycles committing 9/9 trials), Nacra recorded 0 duplicate trial commits, 0 GENUINE_* verdicts on non-completed outcomes, 35/35 passing  
+
+> nacra store verify –deep
+
+checks, and intact BLAKE3 hash chains and PRAGMA integrity_check 
+
+after every crash and database write outage. 
+
+• Runaway output defense : in Round 11 chaos tests, a 10.46 GB sparse file was detected as output-changed during scrub/bundle, and a 94 GB runaway writer was cancelled cleanly within 2 s while keeping peak worker RSS around 166 MB. 6.2 Security Model and Red-Team Audit Nacra assumes that (a) trial workloads are untrusted and may attempt to exfiltrate credentials or inject prompts into operator agents, (b) agent sub-tokens are less trusted than the human owners who minted 10 Table 2: Security and red-team verification summary. Every check runs against a live multi-user nacrad 
+
+instance with policies.required enabled.                                    
+
+> Security Surface Test Scope (Round) Measured Result
+> HTTP RBAC & HUMAN_ONLY matrix 2,144 calls across all /v1 routes (r11) 0 mismatches MCP tools/list role filter 15 principal columns ×22 tools (r11) 15/15 exact match (0 leaks) Required policy provenance 8 writer types pre-policies.required (r4) 7/8 fail-closed; only owner human passes Adversarial cost inputs 19 malformed cost variants (r11) Invalid rejected (422); non-numeric ignored Credential-in-URL filter 33 malformed endpoint variants (r11) Embedded credentials rejected cleanly Request body & slow-loris bounds 40 slow connections; over-limit bodies (r8) 40/40 closed; 413 immediately on /v1 &/mcp
+> MCP session-cap fairness 30 parallel initialize + 150 bad POSTs (r10) 30/30 HTTP 200; 0 lockouts Forged bundle decompression bomb Forged 16 MiB zero-frame reads (r11) nacrad RSS peak bounded at 322 MB Path traversal Bundle & workspace traversal suite (r10) 0 leaks
+
+them, and (c) multi-user deployments may host users who should not access each other’s accounts, campaigns, or workers. Starting in Round 4, every dogfooding round ran an automated multi-user red-team suite with 5 users (two owners, three non-owners, human tokens, agent sub-tokens, and a capped delegation subtree across two workers with selective accept_from ). Table 2 summarizes the Round 11 security verification results alongside key hardening milestones from earlier rounds. Several concrete vulnerabilities were caught and fixed by this red-team loop across rounds: YAML alias amplification and nested-map CEL evaluation blowups (Round 4) led to strict parser and CEL AST/step/timeout limits; a params loosening bypass on guarded campaigns (Round 4) was closed under the human-only campaign guard; and a parse-error memory retention leak on 4 MiB request bodies (Round 8, where 39 sequential requests grew RSS to 1,013 MB) was fixed by Round 9 (RSS flat at 250 MB). By Round 11, all 2,144 HTTP authorization cells and all 15 MCP role columns passed with zero mismatches. 
+
+7 Evaluation 
+
+Our evaluation answers five systems questions: ( RQ1 ) What throughput, latency, and memory stability does a single control-plane process sustain under concurrent readers and event followers? (RQ2 ) How does seekable tar.zst +CAS compare against columnar Parquet layouts across storage efficiency, random debugging reads, RL training scans, and per-token logprobs? ( RQ3 ) How well does the MCP interface scale under concurrent reads and sessions? ( RQ4 ) How quickly can a new user reach a first verified passing trial? ( RQ5 ) What is the adapter footprint and runtime profile across Harbor, OpenEnv, and NeMo Gym? Fault-injection recovery and security matrix results are covered in Section 6. All measurements come directly from our Round 9–11 stress-testing runs, the storage format benchmark suite, and the adapter integration lab. 7.1 Control-Plane Throughput, Latency, and Memory (RQ1) 
+
+Takeaway: A single nacrad process sustains 344 committed trials/min under FULL SQLite durability with concurrent readers and event followers, and glibc allocator tuning reduces peak memory by 26% and memory slope by 3.2 ×.In Round 11, we ran a multi-phase soak test against a single nacrad process on 127.0.0.1 with SQLite FULL synchronous durability, 4 workers (6 slots total, with worker w4 instrumented in-process), 3 concurrent 1 Hz reader loops ( brief , results_query , trial_list ), an events_wait follower ( linger_s 
+
+= 0.5), 40 simulated hosts, and 20+ campaigns mixing command , port-leased, echo RPC adapter, and USD-budgeted workloads. Phase A ran for 40.1 minutes under default glibc allocator settings; Phase B ran for 39.8 minutes with glibc allocator tuning (bounded arenas and mmap threshold); Phase C scaled to 6 workers (8 slots) for 8 minutes plus an MCP session flood and kill -9 restart. Figure 4 and Table 3 summarize the results. Each committed trial emits 9.12 events and performs 11 0 5 10 15 20 25 30 35 40             
+
+> Elapsed Soak Time (min)
+> 250 300 350 400
+> Committed Trials / min  Mean: 344.4 (A) / 343.5 (B) commits/min
+> (a) Sustained Commit Throughput (6 Slots)
+> Phase A (default glibc) Phase B (arena=2, mmap=128 KiB)
+> 0510 15 20 25 30 35 40
+> Elapsed Soak Time (min)
+> 100 200 300 400 500 600 700 800 900
+> Resident Set Size (MB)
+> Peak 802 MB (9.11 MB/min) Peak 591 MB (2.87 MB/min)
+> (b) Memory Trajectory Under Allocator Tuning
+> nacrad RSS —Phase A (default) nacrad RSS —Phase B (tuned) Worker RSS (~190 MB)
+
+Figure 4: Round-11 sustained soak throughput and memory profile. (a) A single nacrad process sustains 344.4 commits/min (Phase A) and 343.5 commits/min (Phase B) on 6 worker slots under concurrent 1 Hz readers and an event follower. (b) Enabling glibc allocator tuning cuts peak nacrad RSS from 802 MB to 591 MB and reduces the RSS slope from 9.11 MB/min to 2.87 MB/min (1.08 MB/min in the last 10 minutes), while worker RSS stays flat near 190 MB. Table 3: Round-11 soak throughput and control-plane latencies. All runs use SQLite WAL with FULL sync, 3 concurrent 1 Hz reader loops, and 1 event follower. At 8 slots, throughput plateaus near 350 commits/min as the single-process Python control plane becomes CPU-bound. 
+
+Metric Phase A (6 slots) Phase B (6 slots, tuned) Phase C (8 slots) 
+
+Sustained throughput (commits/min) 344.4 343.5 ≈ 350 
+
+nacrad CPU utilization (%) 114% 128% CPU-bound 
+
+nacrad RSS start → peak → end (MB) 387 → 802 → 682 362 → 591 → 455 —RSS slope (MB/min) 9.11 (saw-tooth) 2.87 (1.08 last 10 m) —
+
+lease_trial p50 / p99 (ms) 139 / 443 141 / 362 196 / 461 
+
+heartbeat p50 (ms) 67 67 90 
+
+commit_trial p50 (ms) 152 160 214 
+
+lease_gap p50 / p99 (ms) 242 / 532 258 / 545 —
+
+brief p50 / p99 (ms) 128 / 389 150 / 377 —
+
+13.0 SQLite commits (measured on 50-commit phase profiling). The event follower averaged 1.92 calls/s and 27.1 events/call with 0 gaps and 0 duplicates. Port leasing executed 4,500 port-bound trials plus 1,000 echo RPC trials with 0 bind errors and 0 port overlaps. USD budget enforcement stopped exactly at 207 trials / $2.5461 and, after raising the cap, stopped exactly at 329 trials / $4.0467. In the Round 11 tasks benchmark, importing 223 tasks into the Git task store took 25.5 s (206 valid, 17 refused), and adapter teardown completed in a median of 6.4 ms in soak (14.6 ms in tasks), down from 1.073 s before fixing a stdin-lock teardown bug during Round 10. 7.2 Rollout Storage Formats and Per-Token Logprobs (RQ2) 
+
+Takeaway: Seekable tar.zst +CAS matches Parquet’s compression (5.61 ×) while preserving 𝑂 (1)
+
+atomic commits and single-GET random reads; pairing it with a derived normalized Parquet training view accelerates RL scans by 9 ×, and separate BSS float16 +zstd members shrink top-20 logprobs by 16.4 ×.A central architectural question for RL rollout stores is whether to store rollouts as per-trial compressed archives ( tar.zst +CAS) or directly in a columnar format (Parquet or Lance). We evaluated seven layouts on a 705.9 MB synthetic corpus (200 trials across 40 tasks, 4,686 files; 283.3 MB transcripts, 92.5 MB other files < 1 MiB, 393.8 MB referenced / 283.5 MB unique files ≥ 1 MiB in 101 CAS blobs; 107 passing trials) plus a repetitive-prompt sensitivity corpus ( rep , 1,047.2 MB raw) on single-threaded workers using zstd 1.5.7 and PyArrow 26.0.1. Figure 5a and Table 4 yield three clear findings: 12 0 100 200 300 400 500 600    
+
+> Stored Size on 705.9 MB Raw Corpus (MB)
+> A-current (raw CAS) B: Parquet (1/trial) A-improved (zstd CAS) A2: tar+CAS (txt in tar) C: Parquet (50/ fi le) D: Norm. PQ (50/ fi le) E: Batch tar (all 200)
+> 451.0 MB (1.57x) 136.9 MB (5.16x) 131.4 MB (5.37x) 125.9 MB (5.61x) 125.8 MB (5.61x) 122.6 MB (5.76x) 114.0 MB (6.19x)
+> (a) Rollout Format Comparison (200 Trials)
+> Inline JSON (CAS raw) Separate JSON Separate npy f32 Parquet v2 BSS+zstd Separate BSS f16+zst
+> 10 −1
+> 10 0
+> 10 1
+> Stored Size / 10k-Token Trial (MB, log)
+> 14.69 9.20 1.42 1.32 0.90
+> (b) Per-Token Logprob Storage (10k Tokens)
+> top-1 top-5 top-20
+
+Figure 5: Rollout storage format trade-offs and per-token logprob storage. (a) On the 705.9 MB corpus, compressing CAS blobs and keeping text transcripts inside the trial tar ( A2 ) shrinks storage from 451.0 MB (1.57 ×) to 125.9 MB (5.61 ×), matching per-trial and batched Parquet while preserving 𝑂 (1) atomic commits and single-GET random reads. (b) For 10k-token trials with top-20 logprobs, inline JSON bloats to 14.7 MB (uncompressed CAS), whereas a separate byte-stream-split f16+zstd member cuts total size by 16.4 × to 0.90 MB. Table 4: Storage format comparison on the 705.9 MB base corpus (200 trials, 4,686 files). Random-read and training-scan bytes are measured locally with warm page cache; pi denotes a page-index Parquet reader, rg arow-group reader (PyArrow/DuckDB). 
+
+Layout Stored (MB) Ratio Objects 64 KiB Read Training Scan (107 pass) 
+
+> A-current
+
+: tar L10 1 MiB, raw CAS 451.0 1.57 × 887 197 KiB (0.61 ms) 44.6 MB / 301 GETs (355 ms) 
+
+> A-improved
+
+: tar L10 4 MiB, zstd CAS 131.4 5.37 × 701 360 KiB (1.90 ms) 37.6 MB / 301 GETs (432 ms) 
+
+> A2
+
+: A-improved + text in tar 125.9 5.61 × 661 381 KiB (est.) ≈ A-improved B: Parquet 1/trial (files-as-rows)+CAS 136.9 5.16 × 301 385 KiB (1.50 ms) 40.6 MB / 307 GETs (399 ms) 
+
+> C
+
+: Parquet 50/file, L9 1-page / L3 1M 125.8 / 149.3 5.61 / 4.73 × 105 pi 340 KiB / rg 16.5 MB pi 33.3 / rg 91.3 MB (532 ms) 
+
+> D
+
+: Normalized Parquet 50/file (L9 / L3) 122.6 / 135.4 5.76 / 5.21 × 73 pi 1.1 MB / rg 7.1 MB 7.4 MB / 32 GETs (47 ms) 
+
+> E
+
+: Batched tar stream (all 200, L10) 114.0 6.19 × 1 7.3 MB (67 ms, 50/str) sequential stream decode 
+
+1. Per-trial Parquet is no smaller than per-trial tar.zst. Layout B stores 136.9 MB (L3) or 131.9 MB (L9), compared to 131.4 MB for A-improved and 125.9 MB for A2 (5.61 × compression; on the repetitive rep corpus, A2 shrinks 744.9 MB to 133.1 MB, or 127.5 MB with 16 MiB frames). Dropping CAS in Parquet bloats size to 207.7 MB because large-blob deduplication is lost. 2. Batch compression gains come from cross-trial context, not columns. Batched tar streams ( E,114.0–120.2 MB) match or beat batched Parquet ( C 120.5–125.8 MB, D 118.2–122.6 MB) without any columnar schema. 3. Normalized Parquet wins decisively on RL training scans, while tar.zst wins on commit and random inspection. Scanning assistant messages of all 107 passing trials fetches 7.4 MB in 32 GETs (47 ms in DuckDB) from normalized Parquet D, versus 37.6 MB in 301 GETs (432 ms) from tar—5 × fewer bytes and 9 × fewer GETs. Conversely, random 64 KiB reads for debugging fetch 197–381 KiB in 1 GET from tar, whereas row-group Parquet readers fetch 7.1–16.5 MB. Thus Nacra keeps seekable tar.zst +CAS as the atomic commit format and treats normalized Parquet as a rebuildable derived training view (costing 25–35% extra storage). 
+
+Per-Token Logprob Storage. Off-policy RL and importance-sampling trainers require per-token log probabilities. We measured 10k-token trials across top-1, top-5, and top-20 logprobs (Figure 5b, from Round 9/11 storage benchmarks). Inlining logprobs into the JSON trajectory pushes the file over the 1 MiB CAS threshold (stored raw today), inflating a 148 KB transcript-only trial to 1.64 MB (top-1, 91% logprobs), 4.38 MB (top-5, 96.6%), and 14.7 MB (top-20, 99.0%). Storing logprobs as a separate binary member with byte-stream-split (BSS) float16 +zstd reduces total trial storage to 0.19 MB (top-1), 0.34 MB (top-5), and 0.90 MB (top-20)—a 16.4 × reduction at top-20—while DuckDB Parquet v2 ( BYTE_STREAM_SPLIT + DELTA_BINARY_PACKED + zstd) reaches 0.21 MB (top-1), 0.49 MB (top-5), and 1.32 MB (top-20). 13 Table 5: Harness and environment integration via Nacra’s JSON-RPC adapter protocol. Harbor, OpenEnv, and NeMo Gym all ship as native built-in adapters over the same JSON-RPC protocol with zero control-plane core changes, exercising verified verdicts, STALE invalidation on task edits, and leak-free user credential injection.                                   
+
+> Native Adapter Core Changes Adapter LOC Per-Trial Wall Mem / Trial Primary Profile / Bottleneck
+> Harbor 0 lines 1,368 task-dependent OCI container Pinned uv env per lockfile hash OpenEnv (v0.15.0) 0 lines 570 (+385 driver) ≈10 s ≈460 MB ≈9 s per-trial server start-up NeMo Gym (per-trial) 0 lines 739 9–11 s ≈1 GB Per-trial microservice stack start-up NeMo Gym (shared stack) 0 lines 739 ≈1.6 s shared 13–40 ms Gym + ≈1.6 s Nacra (pre-fix)
+
+7.3 MCP Read Concurrency and Newcomer Onboarding (RQ3–RQ4) 
+
+Takeaway: Concurrent MCP reads scale cleanly without starving other sessions ( ≤ 0.663 s cross-session trial_list under 64-way reads), 1,024 sessions cost 149 KB each, and a new user reaches a first verified passing trial in 15.4 s. In Round 11 storage concurrency tests (128 rollout_read calls over one MCP session), nacrad CPU time improved sharply from Round 10 to Round 11: 520 / 940 / 1,370 / 2,050 ms versus 630 / 1,580 / 3,450 / 6,890 ms at concurrency 𝑐 = 1/4/16 /64 (wall times 0.77–1.58 s), while a concurrent 
+
+trial_list from another session completed in at most 0.663 s even during 512 reads at 𝑐 = 64. In Round 11 soak, 1,024 concurrent MCP sessions added 152 MB of RSS ( 149 KB/session), with 
+
+initialize p50/p99 of 10/26 ms and tools/list p50 of 12 ms. Paging a 3.6 MB log via rollout_read 
+
+took 55 calls at 64 KiB in 1.5 s with byte-identical reconstruction. For newcomer onboarding (Round 11 quick-start from nacra init through starting nacrad , joining a worker, importing tasks, and running an 8-trial campaign), time to first GENUINE_PASS was 15.40 s 
+
+from a source checkout (all 8 trials settled in 16.46 s) and 16.33 s from a freshly built wheel (settled in 17.67 s; wheel build 0.59 s, offline install 0.17 s), with peak RSS of 238 MB for nacrad and 154 MB for the worker. 7.4 Native Adapters: Harbor, OpenEnv, and NeMo Gym (RQ5) 
+
+Takeaway: Harbor, OpenEnv, and NeMo Gym all ship as native built-in JSON-RPC adapters with zero control-plane core changes, while exposing per-trial server start-up (9–11 s) as the primary bottleneck motivating long-lived environment services. Nacra ships first-class native built-in adapters for Harbor (Harbor Contributors, 2025) (1,368 LOC, pinned uv environments per lockfile hash), OpenEnv (OpenEnv Contributors, 2025) (570 LOC adapter + 385 LOC driver, evaluated on v0.15.0 across three environments), and NVIDIA NeMo Gym (NVIDIA NeMo Team, 2025) (739 LOC, supporting both per-trial and shared-stack execution)— all speaking the same JSON-RPC adapter protocol with zero changes to Nacra’s control-plane core. Table 5 summarizes the adapter footprint and measured performance across all three frameworks. All three native adapters run end-to-end over the same JSON-RPC contract with zero core changes ,exercising verdicts, STALE invalidation, and credential isolation out of the box. Equally important, the experiment exposed a clear architectural boundary: per-trial process supervision fits evaluation and offline SFT/DPO rollout generation well, but start-up dominates for frameworks designed around long-lived environment servers (9 s of 10 s in OpenEnv; 9–11 s in per-trial NeMo Gym). That measurement directly motivated two concrete improvements: fixing the 1.07 s adapter teardown bug and adding worker-leased loopback ports (validated in Round 11 tasks with 12/12 OpenEnv SDK trials committed across 2 workers × 2 slots), and designing worker-managed environment services and batch trials (Section 10). 
+
+8 Iterative Multi-Agent Stress Testing 
+
+Control planes with fenced leases, crash recovery, RBAC matrices, and content-addressed storage fail at the seams between subsystems—failure modes that isolated unit tests rarely trigger. To harden 14 R1 R2 R3 R4 R5 R6 R7 R8 R9 R10 R11                          
+
+> 020 40 60 80
+> Triaged Issue Clusters  79 68 69 54 40 46 40 37 36 35 28
+> r4: +redteam & soak
+> (a) Total Issue Clusters by Severity (r1 –r11)
+> HIGH MED LOW UX
+> R1 R2 R3 R4 R5 R6 R7 R8 R9 R10 R11
+> 0510 15 20 25 30
+> Clusters per Round
+> 13 4331232110
+> (b) High- & Medium-Severity Convergence
+> HIGH severity MED severity
+
+Figure 6: Multi-agent dogfooding convergence across Rounds 1–11. (a) Total triaged issue clusters drop from 79 in Round 1 to 28 in Round 11 even after expanding test coverage in Round 4 with adversarial redteam and 65-minute soak scenarios. (b) high-severity bugs fall monotonically from 13 in Round 1 to 0 in Round 11, while med-severity clusters decline from 29 to 5. 
+
+Nacra systematically without sacrificing architectural coherence, we ran 11 consecutive rounds of automated multi-agent stress testing (Rounds 1–11). 8.1 Loop Structure Each round executes four structured stages: 1. Parallel live scenario stress testing : seven independent agent personas exercise a freshly built 
+
+nacrad and worker fleet on isolated loopback ports: newcomer (clean onboarding from init ), soak 
+
+(40–65 min sustained load with restarts and readers), chaos (SIGKILL /SIGSTOP , DB write outages, storage faults, runaway outputs), redteam (multi-user RBAC matrix, MCP filter, DoS/bounds, traversal; added in Round 4 alongside soak ), mcp (pure-MCP agent operator workflow), storage 
+
+(corruption matrix, read concurrency, logprobs), and tasks (git store, workspaces, adapters). Each scenario outputs a structured report with quantitative metrics and reproducible evidence. 2. Centralized triage : a triage agent deduplicates all scenario findings into severity-tagged issue clusters (high, med, low, ux), flags any unfixed regressions from the prior round, and partitions fixes into disjoint module-owned groups. 3. Parallel fixes in isolated git worktrees : 6–7 fixing agents work concurrently in separate git worktrees (6 parallel fix groups in Rounds 3–7 and 9–10; 7 in Round 8), each adding regression tests before merging. 4. Independent post-merge review : a separate reviewer agent audits the entire merged diff against the triage list and Nacra’s design principles, catching incomplete fixes ( clusters_claimed_fixed_but_not :0–3 per round) and principle violations (0–3 per round) before the next round starts. 8.2 Convergence Across 11 Rounds Figure 6 plots the exact triaged cluster counts across Rounds 1–11. Total clusters declined by 65%, from 79 in Round 1 (13 high, 29 med, 29 low, 8 ux) to 28 in Round 11 (0 high, 5 med, 15 low, 8 ux). Even when Round 4 introduced the adversarial redteam suite and full soak stress tests, high-severity clusters stayed at 3 and then dropped to 1–3 through Rounds 5–10 before reaching 0 in Round 11 .Across Rounds 3–10, the independent post-merge reviewer logged 3–9 findings per round (53 total) and caught 10 principle violations and 11 clusters prematurely marked fixed, demonstrating that independent review is essential when merging parallel agent patches. 15 Table 6: Positioning Nacra across the open-source evaluation and RL infrastructure stack. Nacra complements GPU inference and training systems and wraps execution harnesses without forking them.                            
+
+> Layer / System Primary Focus State / Governance Relationship to Nacra
+> vLLM (Kwon et al., 2023), SGLang (Zheng et al., 2024) GPU LLM serving Stateless serving endpoints External model endpoints called by trials Ray (Moritz et al., 2018) General distributed actors/tasks In-memory GCS / object store Lower-level cluster compute substrate verl (Sheng et al., 2025), OpenRLHF (Hu et al., 2024), GPU RL training & Job-scoped rollout buffers Downstream consumers of Nacra’s AReaL (Fu et al., 2025), slime (THUDM, 2025) async policy updates verified rollouts & rewards Harbor (Harbor Contributors, 2025), Terminal-Bench (Merrill et al., 2026), Single-trial container Local job dirs / result JSON Wrapped via JSON-RPC adapter protocol SWE-bench (Jimenez et al., 2024), Inspect AI (UK AI Security Institute, 2024) evaluation harnesses (native built-in for Harbor; no fork) OpenEnv (OpenEnv Contributors, 2025), NeMo Gym (NVIDIA NeMo Team, 2025) Standardized RL env servers Long-lived env microservices Native built-in JSON-RPC adapters (Section 7.4)
+> Nacra (this work) Eval & rollout control plane SQLite WAL, hash-chained log, Agent-native MCP + CEL policies + (CPU-only, dial-out workers) fenced leases, git tasks, CAS evidence-backed verdicts + catalog
+
+9 Related Work 
+
+Nacra occupies the control-plane layer between distributed compute/RL training frameworks and single-trial evaluation harnesses. We situate Nacra against four families of open-source systems (Table 6). 
+
+Distributed Compute and RL Training Frameworks. Ray (Moritz et al., 2018) provides a general-purpose distributed task and actor substrate used widely across AI workloads. Built atop Ray or custom GPU orchestrators, HybridFlow/verl (Sheng et al., 2025), OpenRLHF (Hu et al., 2024), AReaL (Fu et al., 2025), and slime (THUDM, 2025) solve the GPU-side problem of RL post-training: actor–critic resharding, Megatron/FSDP integration, vLLM/SGLang rollout engines, and staleness-aware asynchronous PPO/GRPO updates. These systems assume rollouts are produced inside a tightly coupled GPU cluster and do not address multi-user task versioning, dial-out heterogeneous CPU worker fleets, bring-your-own OAuth/API credential isolation, secret-canary scrubbing, or human-ratified verdict auditing. Nacra is strictly complementary: it produces durable, audited, secret-free rollout bundles and Parquet views that any of these trainers can ingest. 
+
+Evaluation Harnesses. SWE-bench (Jimenez et al., 2024) established Docker-based execution grading for repository-level coding tasks, and Terminal-Bench (Merrill et al., 2026) alongside Harbor (Harbor Contributors, 2025) standardized containerized CLI agent evaluation and highlighted benchmark maintenance debt over time. Inspect AI (UK AI Security Institute, 2024) provides a rich Python library for authoring and running evaluations with structured logs. All of these focus on defining and isolating individual runs; none provides a persistent multi-campaign control plane with fenced leases, Git-subtree staleness propagation, user-written CEL policy hooks, a verdict state machine, or a deduplicated rollout data plane. Nacra wraps Harbor natively (and can wrap other harnesses and sandboxed runners via its JSON-RPC adapter contract) rather than forking them. 
+
+RL Environment Servers. OpenEnv (OpenEnv Contributors, 2025) standardizes Gymnasium-style reset() /step() interfaces over containerized HTTP/WebSocket servers, and NVIDIA NeMo Gym (NVIDIA NeMo Team, 2025) offers a microservice architecture and large environment catalog for multi-turn RL. As shown in Section 7.4, Nacra ships native built-in adapters for both OpenEnv and NeMo Gym alongside Harbor, and our next design (Section 10) adds worker-managed long-lived environment services and batch trials to eliminate per-trial start-up overhead. 
+
+10 Limitations and Future Work 
+
+Our measurements and architectural audit surface five concrete limitations of the current v0.1 implementation, each paired with a concrete design direction. 
+
+1. Environment Services and Batch Trials (On-Policy RL Throughput). Today, each trial runs as one short-lived adapter process tree torn down at attempt end. While appropriate for evaluation 16 and offline SFT/DPO generation, per-trial start-up dominates for long-lived environment frameworks (9 s of 10 s in OpenEnv; 9–11 s in NeMo Gym) and each trial performs 13 SQLite commits. Our synthesized next design introduces two orthogonal mechanisms: 
+
+• Worker-managed environment services : workers declare long-lived services in their con-figuration (command, loopback ports, health check, session capacity, restart budget, version probe). A worker-side service manager starts instances on demand with a monotonic generation 
+
+counter, grants service session leases alongside account leases (zero extra DB commits), and injects service endpoints through standard environment variables so existing adapters work without protocol changes. If a service restarts mid-session, the worker overrides the outcome to 
+
+> INFRA(service-crashed)
+
+.
+
+• Batch trials : the scheduler leases 𝑁 queued trials of one arm together while preserving per-trial fenced epochs, scrubs, bundles, verdicts, and subtree dependency hashes (no new batch entity or verdict). Adapters advertising the "batch" capability execute prepare_batch /run_batch and stream finished members via member_result notifications; the worker scrubs, bundles, and commits finished chunks via a batched commit_trials route while the batch is still running, targeting 
+
+< 1 SQLite commit per trial at 𝑁 = 32 (design target, not yet implemented). 
+
+2. Columnar Logprob Storage and Derived Training Views. Currently, CAS blobs ≥ 1 MiB are stored raw (uncompressed), and turning rollouts into RL training datasets requires querying the local catalog or paging bundles. Implementing the measured storage upgrades from Section 7.2—seekable zstd CAS blobs, keeping text transcripts inside the trial tar, writing per-token logprobs as separate BSS float16 +zstd or Parquet v2 members, and running an asynchronous compactor that maintains the rebuildable normalized Parquet training view (layout D)—will cut storage by 3.4–5.6 × and accelerate training scans by 9 ×.
+
+3. Data Lifecycle: Export, Garbage Collection, and Cold Tiers. Nacra v0.1 deliberately omits destructive blob deletion and dataset export pipelines: results_query is bounded to 2,000 rows and 10 s, cold storage tiers are not yet compacted into roll-up packs, and blob/git garbage collection is deferred to explicit approved plans so nothing can silently delete audit evidence. Adding deterministic dataset exporters (ATIF, JSONL, Parquet with pass@ 𝑘 and group statistics) and plan-gated retention/GC is a priority for v1.0. 
+
+4. Single-Node Control Plane and Multi-Node Scaling. nacrad runs as a single Python process over SQLite WAL, plateauing near 350 commits/min under FULL sync on 6–8 slots. While sufficient for small-to-medium evaluation teams (over 500,000 trials/day at sustained pace), high-frequency on-policy RL clusters or multi-team hosted deployments will require PostgreSQL backing the existing storage interfaces, horizontal control-plane replicas, and automated point-in-time database replication. 
+
+5. Sandboxing Coverage Across All Adapters. Currently, built-in OCI sandboxing wraps generic command trials, whereas Harbor, OpenEnv, NeMo Gym, and custom adapters execute as the worker’s OS user and rely on each harness’s own container or sandbox isolation. Propagating Nacra trial labels onto harness-spawned containers and supporting rootless OCI wrapping across all adapters will close this gap. 
+
+References 
+
+Apache Software Foundation. Apache OpenDAL: Open data access layer. https://opendal.apache.o rg , 2024. CEL Contributors. Common expression language (CEL) specification. https://cel.dev , 2024. 17 Wei Fu, Jiaxuan Gao, Xujie Shen, Chen Zhu, Zhiyu Mei, Chuyi He, Shusheng Xu, Guo Wei, Jun Mei, Jiashu Wang, Tongkai Yang, Binhang Yuan, and Yi Wu. AReaL: A large-scale asynchronous reinforcement learning system for language reasoning. arXiv preprint arXiv:2505.24298 , 2025. Harbor Contributors. Harbor: A framework for evaluating and optimizing agents in containerized environments. https://harborframework.com , 2025. Jian Hu, Xibin Wu, Zilin Zhu, Xianyu, Weixun Wang, Dehao Zhang, and Yu Cao. OpenRLHF: An easy-to-use, scalable and high-performance RLHF framework. arXiv preprint arXiv:2405.11143 ,2024. Carlos E. Jimenez, John Yang, Alexander Wettig, Shunyu Yao, Kexin Pei, Ofir Press, and Karthik Narasimhan. SWE-bench: Can language models resolve real-world GitHub issues? In International Conference on Learning Representations (ICLR ’24) , 2024. arXiv:2310.06770. Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody Hao Yu, Joseph E. Gonzalez, Hao Zhang, and Ion Stoica. Efficient memory management for large language model serving with PagedAttention. In Proceedings of the 29th Symposium on Operating Systems Principles (SOSP ’23) , pages 611–626, 2023. arXiv:2309.06180. Mike A. Merrill, Alexander G. Shaw, Nicholas Carlini, et al. Terminal-Bench: Benchmarking agents on hard, realistic tasks in command line interfaces. arXiv preprint arXiv:2601.11868 , 2026. Model Context Protocol Contributors. Model context protocol (MCP) specification. https://modelc ontextprotocol.io , 2024. Philipp Moritz, Robert Nishihara, Stephanie Wang, Alexey Tumanov, Richard Liaw, Eric Liang, Melih Elibol, Zongheng Yang, William Paul, Michael I. Jordan, and Ion Stoica. Ray: A distributed framework for emerging AI applications. In 13th USENIX Symposium on Operating Systems Design and Implementation (OSDI ’18) , pages 561–577, 2018. arXiv:1712.05889. NVIDIA NeMo Team. NVIDIA NeMo Gym: Open-source environments for RL training and evaluation. https://github.com/NVIDIA-NeMo/Gym , 2025. OpenEnv Contributors. OpenEnv: A standardized interface for agentic reinforcement learning environments. https://github.com/meta-pytorch/OpenEnv , 2025. Mark Raasveldt and Hannes Mühleisen. DuckDB: An embeddable analytical database. In Proceedings of the 2019 International Conference on Management of Data (SIGMOD ’19) , pages 1981–1984, 2019. Guangming Sheng, Chi Zhang, Zilingfeng Ye, Xibin Wu, Wang Zhang, Ru Zhang, Yanghua Peng, Haibin Lin, and Chuan Wu. HybridFlow: A flexible and efficient RLHF framework. In 
+
+Proceedings of the Twentieth European Conference on Computer Systems (EuroSys ’25) , 2025. arXiv:2409.19256. THUDM. slime: An LLM post-training framework for RL scaling. https://github.com/THUDM/slime ,2025. UK AI Security Institute. Inspect AI: Framework for large language model evaluations. https: //inspect.aisi.org.uk , 2024. Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Chuyue Sun, Jeff Huang, Cody Hao Yu, Shiyi Cao, Christos Kozyrakis, Ion Stoica, Joseph E. Gonzalez, Clark Barrett, and Ying Sheng. SGLang: Efficient execution of structured language model programs. In Advances in Neural Information Processing Systems (NeurIPS ’24) , 2024. arXiv:2312.07104. 18 A MCP Tool Catalog 
+
+Table 7 lists all 22 MCP tools exposed by nacrad at /mcp (streamable HTTP) and via nacra mcp 
+
+(stdio), together with their MCP annotations ( R: read-only, D: destructive, I: idempotent) and primary guardrails. No shell tool, secret-retrieval tool, or human-only ratification/approval/pause tool is exposed over MCP. 
+
+Table 7: Complete Nacra v0.1 MCP tool surface (22 tools: 10 read-only, 12 mutating). Annotations match the control-plane MCP registry. 
+
+Tool R/D/I Summary Primary Guardrail 
+
+brief R, I Progress, attention, leases, work, cursor Token-budgeted; untrusted text marked 
+
+events_wait R, I Long-poll events after since_seq Max 55 s; linger batching; untrusted marked 
+
+task_list R, I List tasks (name, head, labels) Read-only; bounded output 
+
+task_get R, I Task version: subtrees, evidence, STALE Other principals’ decisions marked untrusted 
+
+policy_list R, I List CEL policies to bind in specs Other principals’ policies marked untrusted 
+
+trial_list R, I Compact paged trial rows (incl. queued) Row and byte caps 
+
+explain_placement R, I Per-host eligibility, policy violations, score Read-only 
+
+results_query R, I Read-only DuckDB SQL over catalog views Max 2,000 rows, 10 s, 1 GB; always untrusted 
+
+rollout_read R, I Range read (64 KiB) from bundle member Wrapped untrusted; digest-verified 
+
+rollout_search R, I Literal line search in a bundle file Wrapped untrusted; size-capped 
+
+controller_acquire I Acquire fenced campaign controller lease Membership check; returns holder if busy 
+
+controller_release I Release campaign controller lease Holder-only 
+
+workspace_open I Open one-task reflink edit workspace Acquires task_edit lease 
+
+workspace_commit I Commit task edit (an optimistic base-version check) op_id ; conflict preview; returns STALE list 
+
+workspace_rebase I Rebase workspace onto new head task_edit lease; conflict markers 
+
+workspace_close D, I Close workspace, dropping uncommitted edits task_edit lease holder 
+
+campaign_apply I Dry-run diff or apply desired-state spec Controller lease; dry_run=true default; op_id trial_cancel D, I Cancel trials of a controlled campaign Campaign owner/member; kills pgroup/container 
+
+trial_retry I Requeue failed or INFRA trials Controller lease; quarantined=true opt-in 
+
+verdict_propose I Propose verdict with evidence & reason Forbidden edges denied; never ratifies 
+
+decision_propose I Propose decision D-n with links Ratification is human-owner-only (CLI/HTTP) 
+
+journal_append I Append note or checkpoint for successors Secret-shaped text refused; membership check 
+
+B Verdict States and Invariants 
+
+Table 8 summarizes the six verdict classes enforced by nacrad ’s audit subsystem. A Pydantic validator rejects any attempt to attach a numeric reward to a non-genuine verdict. 
+
+Table 8: Nacra verdict classes, reward semantics, and transition rules. Only committed, completed runs may enter GENUINE_* .
+
+Verdict Reward Entry Condition Exit / Reversal Rule  
+
+> GENUINE_PASS
+
+∈ R Committed + completed + ok / confirmed Overturn requires ratified D-n; subtree dependency hash edit → STALE GENUINE_FAIL ∈ R Committed + completed + fail / confirmed Overturn requires ratified D-n; subtree dependency hash edit → STALE PENDING None Unconfirmed, timeout, or cancelled run Confirmed by human owner or confirm CEL policy   
+
+> VOID(reason) None
+
+Task defect, exploit, or audit voiding Ratified decision; subtree dependency hash edit → STALE INFRA(reason) None Harness/sandbox/quota/host failure Exits only via explicit trial_retry STALE None Dependent task subtree modified New campaign plan or replay on updated TaskVersion 
+
+19 C Key Configuration Knobs 
+
+Nacra’s configuration exposes 74 parameters across 10 sections (read from config.yaml and NACRA_* 
+
+environment variables). Table 9 lists the primary operational defaults verified in our evaluation. 
+
+Table 9: Selected operational configuration knobs and defaults. 
+
+Section.Key Default Purpose 
+
+server.db_synchronous / db_read_connections FULL / 4 SQLite WAL durability and reader pool 
+
+leases.trial_ttl_s / heartbeat_s 75 s / 15 s Fenced worker trial lease TTL and heartbeat 
+
+leases.controller_ttl_s / task_edit_ttl_s 300 s / 3,600 s Controller and workspace edit lease TTLs 
+
+leases.host_offline_s 150 s Silence threshold before marking host offline 
+
+store.cas_threshold / zstd_level 1 MiB / 10 Large-blob CAS cutoff and bundle compression 
+
+limits.op_id_retention_days 14 days Mutation idempotency replay window 
+
+limits.query_max_rows / query_timeout_s 2,000 / 10 s DuckDB results_query safety bounds 
+
+limits.rollout_read_max_bytes 64 KiB Per-call rollout_read range cap 
+
+limits.policy_max_nodes / eval_steps bounded CEL AST/step/timeout DoS bounds 
+
+control.human_only_policy_hooks approval,confirm,verdict Hooks writable only by human owners 
+
+policies.required {} Host-enforced policies bound to every campaign 
+
+worker.loopback_ports optional range Worker-leased port pool for server adapters 
+
+20

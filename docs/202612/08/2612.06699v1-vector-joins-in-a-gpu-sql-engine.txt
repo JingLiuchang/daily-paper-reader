@@ -1,0 +1,914 @@
+Title: Vector Joins in a GPU SQL Engine
+
+URL Source: https://arxiv.org/pdf/2612.06699v1
+
+Published Time: Mon, 07 Dec 2026 01:37:36 GMT
+
+Number of Pages: 19
+
+Markdown Content:
+# Vector Joins in a GPU SQL Engine 
+
+# Dinh Huu Duc Nguyen 
+
+dnguyen56@wisc.edu University of Wisconsin-Madison Madison, USA 
+
+# Yayen Lin 
+
+yayen@cs.wisc.edu University of Wisconsin-Madison Madison, USA 
+
+# Corey Nolet 
+
+cnolet@nvidia.com NVIDIA Maryland, USA 
+
+# Xiangyao Yu 
+
+yxy@cs.wisc.edu University of Wisconsin-Madison & NVIDIA Madison, USA 
+
+## ABSTRACT 
+
+Vectors are becoming a standard data type in databases. While database engines typically serve vector search as a lookup of one query vector or a small batch, a growing class of workloads require 
+
+joining two columns of vectors within a query, such as semantic deduplication, entity resolution, and offline recommendation. We call this operation a vector join . It resembles a relational join but is far more compute-intensive due to performing hundreds to thou-sands of multiply-adds per vector pair. Therefore, this computation pattern suits a GPU better than a CPU. We present a GPU-optimized vector join operator , its exact and approximate variants, and in-tegrate it into Sirius, a GPU-native analytics engine. Vector join can be expressed in SQL and integrated into a query plan mixed with conventional SQL operators. We build vector joins using a new abstraction, the in-GPU vector join kernel , which joins two batches of vectors that fit in GPU memory. Our kernel is imple-mented using NVIDIA cuVS brute-force search, with two additional optimizations: (1) a fused per-row threshold filter and (2) vector quantization without sacrificing exactness; together they speed up the join kernel by 7.2–9.7 ×. Built on top of the join kernel, the Sirius exact join is 10–91 × and 400–7,400 × faster than Faiss and DuckDB on the CPU, respectively; the Sirius partition-based approximate join is 3.0–18 × faster than an index join over a GPU vector index (IVF-SQ) and 102–178 × faster than DuckDB’s HNSW index join on the CPU (index build time included). On complex SQL queries with integrated vector joins, Sirius is 48–2,600 × faster than DuckDB and 4.2–87 × faster than MaxVec. 
+
+## 1 INTRODUCTION 
+
+Vectors have become a standard data type in modern databases. Embedding models turn unstructured data such as text and images into vectors whose distances reflect semantic similarity. Today, nearly every major database system, relational or dedicated vector database, stores vectors in columns and answers search queries, usually through an approximate nearest neighbor (ANN) index [15, 23, 31, 32, 60, 61, 74, 75, 78, 80, 89, 95]. A vector extension is also under way for the SQL standard [24]. Beyond the vector search operators in databases, which typically serve a small number of vectors per request, a growing class of work-loads relates two columns of vectors, from the same or different ta-bles. Following recent work [46], we call this operation a vector join .Given two vector columns, a vector join returns the pairs of rows whose vectors are close, indicated by top-𝑘 or a distance threshold. Vector join is the underlying algorithm for the semantic dedupli-cation of training data [1, 40, 67], entity resolution [84, 85], offline recommendation [94], and batch retrieval [41, 101]. Databricks recently reported that a good share of the vector search work-loads on its platform are of this batch kind [82]. SQL engines have also started to expose vector joins directly, through a NEAREST BY 
+
+clause [4, 82] or a vector search function that accepts a whole table of queries [33]. The vector join is the latest chapter in the long history of similarity joins, which began in spatial and multidimen-sional databases [11, 12, 86] and now targets learned embeddings at scale [14, 100]. A vector join resembles a relational join (e.g., equi-join), but the unique data type changes how it should be implemented. Vectors match by similarity rather than equality, and computing a similar-ity is far more expensive than comparing two keys: it takes one multiply-add per dimension and hundreds to thousands of dimen-sions per vector pair. The compute intensity makes vector joins difficult to support in conventional databases. Our key insight is that the vector join suits GPU better than CPU. Under the common metrics, a distance is a dot product plus vector norms, so a many-to-many vector comparison is a dense matrix multiplication (GEMM). This is exactly the operation that GPU tensor cores are built for. Existing vector search libraries, such as NVIDIA cuVS [69] and Faiss [45], have already supported various vector search operators in GPU, with many of them having a join shape (e.g., batched brute-force search in Faiss and all-neighbors in NVIDIA cuVS [76]). We aim to enable a general form of vector join on GPU that can leverage these existing libraries as building blocks. In this paper, we study the vector join on GPU end to end. We first define the vector join operator, its different modes (per-row top-𝑘 , global top-𝑘 , or threshold), and the APIs for SQL integration. We then build the operator on a new abstraction, the in-GPU vector join kernel , which joins a batch of probe vectors with a batch of build vectors that fit in GPU memory. This abstraction separates the vector computation from memory management. Both exact and approximate joins use the join kernel as their building block and differ only in which batches they join with it. We implement the operator in Sirius, a state-of-the-art GPU-native SQL engine [102]. 
+
+Join kernel. Our join kernel extends the existing GEMM-based brute-force search in the NVIDIA cuVS with two performance optimizations. The first optimization allows the join kernel to take a per-row threshold bound as a filter, which avoids returning outputs for all pairs of vectors thereby reducing GPU memory footprint. The arXiv:2612.06699v1 [cs.DB] 4 Dec 2026 Frontend database         
+
+> (e.g., DuckDB [83]) sirius_vector_join()
+> Sirius : GPU-native SQL engine [102] Planner Vector join planning Relational operators filter, join, aggregate Vector join operators exact |approximate
+> cuDF [68] cuVS [69] Vector join kernel
+
+Figure 1: Vector join in Sirius— Green boxes are added in this paper; gray boxes are existing modules. second optimization first runs the GEMM on quantized copies of the vectors (half-precision FP16, or scalar-quantized INT8) and then re-scores the surviving pairs with the full-precision FP32 vectors. This is a common method for reducing computation while still getting exact results. 
+
+Exact vector join. The exact vector join splits both tables into blocks independent of the vector values and calls the join kernel on every pair of probe and build blocks, as in a block nested-loop join. When a vector join runs in a per-row or global top-𝑘 mode, the join kernel’s per-row threshold bound can reduce each kernel’s output size. Furthermore, the outputs of previously executed kernels on the same probe data can tighten the threshold bound to reduce the output size even more. We therefore develop an optimization to tighten the bound across join kernels. 
+
+Approximate vector join. The exact join’s runtime is quadratic to the input table size, which does not scale when the input data is very large. In a conventional database, the classic solution to this problem is a partitioned join, such as GRACE hash join [50], which co-partitions the build and probe tables using the same partition function such that each partition is small and easy to handle. Fol-lowing the same insight, our approximate vector join co-partitions the input tables with 𝑘 -means clustering, which places nearby vec-tors in the same partition, so that each probe vector is joined only with its few nearest build partitions. Within each partition, Sirius runs the exact vector join algorithm. 
+
+System integration. Figure 1 shows how vector join fits into Sirius, with the components added in this paper shown in green. A user submits a SQL query to the frontend database (e.g., DuckDB); the query can contain vector joins, expressed either in plain SQL or through a new table function. The Sirius planner recognizes the vector join in the query plan and plans it like a relational join, so that the query optimizer can apply standard optimizations such as join reordering and filter pushdown. During execution, the relational operators run on cuDF, and the vector join operator calls the join kernel, which we add to the NVIDIA cuVS library. The vector join operator also uses the existing buffer manager of Sirius (e.g., spilling to host memory) to process tables larger than GPU memory. We evaluate vector join both as a standalone operator and within complex SQL queries that mix relational and vector join operators. We first evaluate the join kernel: our two optimizations make it 7.2– 9.7 × faster than the existing brute-force search in NVIDIA cuVS. Built on the join kernel, the exact join is 10–91 × faster than Faiss and 400–7,400 × faster than DuckDB on the CPU. For the approximate join, the partitioned join is 3.0–18 × faster than an index nested loop join over a GPU vector index (IVF-SQ) and 102–178 × faster than DuckDB’s HNSW index join on the CPU (index build time included). Finally, on complex SQL queries, Sirius is 48–2,600 × faster than DuckDB on the CPU and 4.2–87 × faster than MaxVec [53], a hybrid CPU-GPU SQL engine with vector search. Overall, this paper makes the following key contributions: 
+
+• Formalize the vector join abstraction : We propose vector join as a first-class OLAP operator, develop three operational modes, and design the SQL interfaces. 
+
+• GPU vector join design : We design and optimize an in-GPU vector join kernel, and use it as a building block to develop exact and approximate vector joins. 
+
+• Integration and evaluation : We integrate our improvements into the NVIDIA cuVS library and our vector join into Sirius, an open-source GPU-native analytics engine, and conduct extensive performance evaluation. The rest of the paper is organized as follows. Section 2 gives back-ground on vectors and GPU data processing. Section 3 motivates running vector joins on the GPU and introduces the vector join kernel abstraction. Sections 4 and 5 present the exact and approxi-mate joins, respectively. Section 6 evaluates vector join. Section 7 discusses related work and Section 8 concludes the paper. 
+
+## 2 BACKGROUND 
+
+This section first reviews embeddings/vectors in the context of database systems (Section 2.1), and then discusses background in vector search (Section 2.2), similarity join (Section 2.3), and GPU-accelerated data processing (Section 2.4). 
+
+## 2.1 Embeddings and Vectors 
+
+A vector embedding is a fixed-length array of numbers that a ma-chine learning model produces from a piece of data, such as a passage of text, an image, an audio clip, or a table row. Modern embedding models produce vectors with hundreds to thousands of dimensions. The model is trained so that geometric proximity in the embedding space reflects semantic similarity: similar inputs map to nearby vectors, and unrelated inputs map farther apart. Comparing two objects semantically therefore reduces to computing a distance or similarity score between their vectors, most commonly Euclidean (L2) distance, cosine similarity, or inner product. All three can be computed from dot products and vector norms (Section 3.3). We use the terms embedding and vector interchangeably in this paper. Relational databases store embeddings as a column, with either a dedicated VECTOR type [61, 75, 78, 89] or an existing array type [15, 23, 33, 82]. An embedding model either runs outside the database and its output is loaded like any other attribute, or runs during query execution as a SQL function [18, 21, 30, 59, 73, 79, 88]. Either way, 
+
+> 2
+
+the embeddings reach the execution engine as a column of fixed-length vectors, and similarity computation becomes an ordinary relational operation. 
+
+## 2.2 Vector Search 
+
+A vector search returns the top nearest neighbors of some num-ber of query vectors from a dataset under a distance metric. 𝑘 -nearest neighbors returns the closest 𝑘 neighboring vectors while 
+
+eps -nearest neighbors returns the closest neighbors whose distances are less than some eps threshold. The two can also be combined, for example, bounding an eps -neighbors with a max 𝑘 to bound the resulting candidate lists. An exact search returns the exact nearest neighbors. Brute force is an exact search that exhaustively com-pares the query vector with every vector in the table, at a cost that can be quadratic to the input table size. An approximate nearest neighbor (ANN) search trades quality for speed and indexing complexity by building a machine learning model to reduce distance computations and/or shrinking the sizes of the vectors to reduce the cost of each distance. Common ANN meth-ods for high dimensional vectors include cluster-based approaches like IVF [43] and graph-based approaches like HNSW [54] and CA-GRA [70]. Note that these approaches are not mutually exclusive and can be used together. Vector search originated in the industry of recommender sys-tems and dedicated vector databases began surfacing around the time generative AI, specifically retrieval augmented generation (RAG) and agentic AI gained popularity. Needless to say, vector embeddings are spreading quickly through the data processing land-scape, recently becoming a first-class feature of several relational engines [90, 104]. Relational databases typically adopt vector search through the specification of a vector type, distance functions, and an ANN index, so the query optimizer can answer such a query with an index scan and compose it with filters and joins. The SQL standard does not yet include vector search, although an extension is in progress [24]. Today, the syntax for vector search differs across systems, from ORDER BY with a LIMIT [23, 74, 78] to a direct VECTOR_SEARCH table function [19, 33, 62]. In all these systems, the query side can be a single vector or a batch of vectors submitted by a client; when the vector search is performed on a relation, potentially produced by upstream operators, the search becomes a vector join .
+
+## 2.3 Similarity Join 
+
+Similarity joins began in low-dimensional geospatial databases with the R-tree spatial join [12]. Later work extended them to high-dimensional feature vectors [10, 86, 97], brought them into database systems [6, 13, 87], and scaled them out across multiple ma-chines [52, 99]. These earlier joins targeted strings, geospatial data, or vectors of at most 64 dimensions. For many of the traditional geospatial indexing structures (e.g., R-trees, KD-trees, quad-trees, and ball-trees), the effectiveness of pruning degrades as the intrinsic dimensionality grows, comparing every vector pair in the worst case [96]. This phenomenon happens because of fundamental as-sumptions underlying the algorithms, as the distances from a point to its nearest and farthest neighbors become nearly equal [9] in  
+
+> Index search
+> E.g., B-tree, hash index
+> Join
+> E.g., hash join, NLJ
+> Vector index search
+> E.g., HNSW, IVF, CAGRA
+> Vector join
+> This paper
+> Conventional Vector OLTP-shape OLAP-shape
+
+Figure 2: Index search vs. join over conventional and vector data. 
+
+higher dimensions. Today, similarity joins run over learned embed-dings of text and images, which have far more dimensions, from 96 (DeepImage 1B) to 512 (CLIP ViT-B/32) all the way up to 3,072 (OpenAI text-embedding-3-large). These are the datasets that vector joins target in this paper. Modern SQL engines are beginning to expose vector joins directly. BigQuery’s VECTOR_SEARCH accepts a whole table of queries [33], and Spark adds a NEAREST BY clause for the per-row top-𝑘 join, evaluated over the full cross product [3, 4]. Databricks runs the same clause with a fused GEMM operator, or with an IVF index built ahead of time for an approximate join [82]. DuckDB offers brute-force join macros [23], an HNSW index join [22], and recently a NEAREST BY [56] clause. Recent algorithms target approximate joins [14, 46, 100] (Section 7). 
+
+## 2.4 GPU-Accelerated Data Processing 
+
+GPUs feature highly parallel computation and high memory band-width, and many SQL engines use them for analytics [5, 26, 34, 36, 37, 38, 42, 48]. Microsoft’s TQP compiles SQL into tensor pro-grams [37], and its successor CoddSpeed brings GPU execution to a commercial cloud data warehouse [42]. We build our vector join on Sirius, an open-source GPU-native SQL engine that delivers good performance and cost efficiency [102]. Besides conventional SQL queries, several libraries exist that support vector processing, indexing, and search on GPU, such as Faiss [45] and NVIDIA cuVS [69]. Research has extended GPU search to new indexing algorithms, larger-than-memory data, CPU– GPU cooperation, and ray-tracing cores [35, 51, 91, 92, 105, 106]. Commercial systems have widely adopted index building on GPU for acceleration [2, 25, 72, 93] while some databases perform index search on GPUs as well, such as Milvus [63] and Kinetica [49]. 
+
+## 3 GPU VECTOR JOIN 
+
+While vector search libraries are often used in systems that perform both online and offline search, the recent adoption of first-class op-erators for vector search in SQL databases has largely been limited to an OLTP-shape query (Figure 2)—it is a point (or sometimes a small batch) lookup that often uses an approximate index and tends to be latency sensitive. In contrast, the vector join is inherently an OLAP-shape query, which is throughput bound. In this section, we make the case that the GPU is well suited to vector join processing (Section 3.1) and then define the SQL interface for vector join (Section 3.2). We introduce a vector join 
+
+> 3
+
+kernel as a building block for the general vector join operator (Sec-tion 3.3) and develop an optimization to improve its performance (Section 3.4). 
+
+## 3.1 Why GPU? 
+
+A vector join is nearly always more compute-intensive than a re-lational join. We use the exhaustive algorithm as an example here but the conclusion applies to other vector join algorithms as well. Comparing two vectors with a distance function based on a matrix multiplication, such as L2 or Cosine distance, takes one multiply-accumulate (MAC) per dimension, and an exhaustive exact join on flat vectors compares every pair, so joining 𝑚 probe rows with 𝑛 
+
+build rows of 𝑑 dimensions takes 𝑚𝑛𝑑 MACs. For 10k probe rows and 10M build rows of 1,024 dimensions, that is about 10 14 MACs. In contrast, a hash equijoin with the same row counts does only about 10 7 hash-table operations. Furthermore, the 𝑚𝑛 dot products are a matrix multiplication (GEMM), which has been heavily opti-mized for modern GPUs: thousands of cores compute in parallel, and tensor cores can further improve GEMM performance on the FP16 and INT8 inputs [55].       
+
+> Peak rate CPU GPU FP32 compute 3.6 TFLOPS 27.8 TFLOPS FP16 tensor-core compute —111 TFLOPS
+
+Table 1: Peak TFLOPS on CPU and GPU— CPU: AMD 3975WX with 32 cores. GPU: RTX A5000 Table 1 compares the compute power in peak TFLOPS for CPU and the GPU on our evaluation machine. GPU has much higher TFLOPS (8 × in FP32 and 31 × with FP16 tensor cores). While a single-query vector search is often memory latency bound, a vector join with a large number of probe vectors is compute bound, where GPU has the largest advantage. 
+
+## 3.2 Vector Join Interface 
+
+Given a probe relation 𝑅 and a build relation 𝑆 , a vector join returns the pairs (𝑟, 𝑠 ) ∈ 𝑅 × 𝑆 that satisfy a similarity condition. Based on existing vector search operators, we design vector join to support the following three modes. 
+
+• Per-row top-𝑘 (𝑅 ⊲⊳ ∀ 
+
+> 𝑘
+
+𝑆 ): For each 𝑟 ∈ 𝑅 , the 𝑘 rows of 𝑆 nearest to 𝑟 are returned. Examples: offline recommendation [94] and batch retrieval [41, 101]. 
+
+• Global top-𝑘 (𝑅 ⊲⊳ 𝑘 𝑆 ): The 𝑘 pairs in 𝑅 × 𝑆 with the smallest distance are returned. Examples: data curation and exploratory analysis [47, 98]. 
+
+• Threshold (𝑅 ⊲⊳ 𝜀 𝑆 ): Every pair with 𝛿 (𝑟, 𝑠 ) ≤ 𝜀 is returned. Ex-amples: semantic deduplication [1, 40, 67] and entity resolu-tion [84, 85]. We use ⊲⊳ for an exact vector join and e⊲⊳ for an approximate vector join (details explained in Sections 4 and 5). An approximate join has the same three modes but the returned results do not have a 100% recall. ⊲⊳ 𝑘 and ⊲⊳ 𝜀 are commutative operators while ⊲⊳ ∀ 
+
+> 𝑘
+
+is not. For the approximate counterparts, all three modes ( e⊲⊳ ∀ 
+
+> 𝑘
+
+, e⊲⊳ 𝑘 ,and e⊲⊳ 𝜀 ) may return different results when 𝑅 and 𝑆 swap, since the results are approximate. Sirius supports the following two interfaces to integrate vector join into SQL, as shown in Table 2, 
+
+Native SQL interface: Users write the queries that DuckDB al-ready accepts: a LATERAL subquery for a per-row top-𝑘 join, a cross product ordered by distance with LIMIT for a global top-𝑘 join, and a join with a distance predicate for a threshold join. Sirius recognizes these three shapes in DuckDB’s optimized plan, replaces each with its vector join operator, and keeps the rest of the plan unchanged. By default Sirius runs the exact join; SET vector_join_search_mode = 'approx' selects an approximate join, and Sirius then chooses the join algorithm and its parameters with its cost model (Section 5). 
+
+Table function interface: sirius_vector_join (Table 3) names the mode explicitly with join_mode and exposes every option of the join. A user states what the join must return with search_mode ,and may also state how it is executed: algorithm selects one of the join algorithms of Table 4, and the remaining arguments belong to that algorithm. For the partitioned join, these are the partition function (currently 𝑘 -means), the number of partitions, and the number of partitions that each probe row visits (Section 5); for the index nested loop join, an existing vector index is specified. 
+
+Integration with Sirius: A SQL query rarely contains a vector join alone: a vector join’s inputs may be filtered or joined first, and its output may be aggregated. We integrate vector join as a regular operator of Sirius and mix it with relational operators as one query plan, and use the Sirius buffer manager to support larger than GPU datasets. A vector join operator reports its output cardinality to DuckDB’s optimizer, which uses it to determine the join order between vector joins and regular joins. 
+
+## 3.3 The Building Block: In-GPU Vector Join Kernel 
+
+Our proposed vector join operator can support arbitrary input data size that can be larger than GPU and even host memory capacity. To reduce the overall complexity and to enable a modular design, we develop the general vector join operator through an in-GPU vector join kernel as a building block, which focuses on the scenario where tables fit in GPU memory 1. This abstraction decouples the complexity of memory management and vector computation. This decoupling is a technique that already exists in Sirius, which uses cuDF for in-memory operators and does memory management in Sirius itself (Figure 1). The rest of this section focuses on the design of the vector join kernel. Later Sections 4 and 5 explain how exact and approximate joins use it as a building block. While there are three modes for a general vector join, we observe that they all can reduce to a per-row threshold join as the basic operator. To this end, we define the vector join kernel between a probe table 𝑅 and a build table 𝑆 , under a threshold array 𝐿 (a threshold 𝐿 𝑟 per row 𝑟 ∈ 𝑅 ) as below: kernel (𝑅, 𝑆, 𝐿 ) := {( 𝑟, 𝑠, 𝑑 ) | ( 𝑟, 𝑠 ) ∈ 𝑅 × 𝑆, 𝑑 = 𝛿 (𝑟, 𝑠 ) ≤ 𝐿 𝑟 },
+
+This join kernel can support all the three modes: For a threshold join, all 𝐿 𝑟 ’s can take the same value 𝜖 . For a per-row top-𝑘 join, the                               
+
+> 1Practically, only the build table needs to fit in memory.
+> 4Per-row top-𝑘 Global top-𝑘 Threshold Native SQL  SELECT R.id, nn.id, nn.dist
+> FROM R, LATERAL (
+> SELECT S.id, array_distance(R.emb, S.emb) AS dist
+> FROM SORDER BY dist LIMIT 5 ) nn;
+> SELECT R.id, S.id, array_distance(R.emb, S.emb) AS dist
+> FROM R, S
+> ORDER BY dist LIMIT 5 ;
+> SELECT R.id, S.id, array_distance(R.emb, S.emb) AS dist
+> FROM RJOIN S
+> ON array_distance(R.emb, S.emb) <= 5 ;
+> TVF  SELECT *FROM sirius_vector_join( 'R', 'emb', 'S', 'emb',
+> join_mode => 'per-row', k => 5 );
+> SELECT *FROM sirius_vector_join( 'R', 'emb', 'S', 'emb',
+> join_mode => 'global', k => 5 );
+> SELECT *FROM sirius_vector_join( 'R', 'emb', 'S', 'emb',
+> join_mode => 'threshold', eps => 5 );
+
+Table 2: SQL interfaces for vector join —Native SQL (top) and table function (bottom) interfaces for each vector join mode.         
+
+> sirius_vector_join( left_table, -- probe table R left_column, -- vector column of left table right_table, -- build table S right_column, -- vector column of right table k =>, -- result size for top-k eps =>, -- distance bound for threshold metric => ['l2' | 'cosine' | 'ip'], join_mode => ['global' | 'per-row' | 'threshold'], search_mode => ['exact' | 'approx'], -- optional: how the join is executed algorithm => ['nested_loop' | 'partitioned' | 'index'], partition_function => ['kmeans'], -- partitioned n_partitions =>, -- partitioned: partitions n_probes =>, -- partitioned: partitions per probe row index => -- index: an existing vector index )
+
+Table 3: Table function definition for vector join. 
+
+per-row threshold can take a value that is larger but close to the 
+
+𝑘 -th distance bound for each row in 𝑅 . For a global top-𝑘 join, all 
+
+𝐿 𝑟 ’s take the same value determined by the 𝑘 -th distance bound for all pairs of vectors. For both top-𝑘 modes, the bound can enable a performance optimization that progressively tighten the threshold bound across join kernels, which we will explain in Section 4.2. Sirius computes the exact join kernel using a specialized brute-force epsilon-nearest neighbors primitive. For vectors 𝑟 and 𝑠 , the squared Euclidean distance expands [64] to 
+
+∥𝑟 − 𝑠 ∥2 = ∥𝑟 ∥2 + ∥ 𝑠 ∥2 − 2 (𝑟 · 𝑠 ).
+
+If we consider 𝑅 and 𝑆 as matrices where each row is a vector, the dot products (𝑟 · 𝑠 ) become 𝑅𝑆 ⊤, which is a matrix multiplication (GEMM) operation that GPU tensor cores are optimized for. While we use the Euclidean distance as an example, other distance metrics, e.g., cosine and inner product, can also map to GEMM [45, 69]. Each call to the GEMM kernel takes one batch of probe rows 𝑅 𝑖 and one batch of build rows 𝑆 𝑗 and computes 𝑅 𝑖 𝑆 ⊤ 
+
+> 𝑗
+
+, which is tile (𝑖, 𝑗 ) of 𝑅𝑆 ⊤.Sirius builds the GEMM kernel into a new epsilon-nearest neighbors API in NVIDIA cuVS, with a special extension that accepts an array of distance thresholds for the distance filter 𝐿 (one for each row) and fuses the filter with the distance computations. That is, the distances of a tile are compared with the thresholds 𝐿 while they are still in registers in the GPU, and only the pairs within the thresholds are written to GPU memory. The GEMM-based implementation described above is only one possible implementation of the join kernel, and other implementa-tions exist. For example, a kernel can search an approximate vector index, or compare the vectors after reducing their dimensionality (e.g., with a random projection or product quantization), to deliver better throughput at lower recall. This becomes an approximate join kernel . The exhaustive exact join kernel can be used in both exact and approximate joins. In contrast, an approximate join kernel can be used only in an approximate vector join. Since a general vector join uses the join kernel as a building block, any performance opti-mizations to the join kernel can lead to speedup for vector joins. We leave the exploration of other join kernel designs to future work. 
+
+## 3.4 Optimization: Quantized Vectors 
+
+A key performance bottleneck in the exact join kernel is the GEMM computation. While the exact ratios depend on the GPU architec-ture, on the tensor cores of our GPU (Table 1), multiplying FP16 numbers is about four times faster than FP32, and the peak rate for INT8 numbers is twice that for FP16. We therefore leverage this hardware property and use quantized vectors , i.e., each dimen-sion stored in half precision (FP16, 2 bytes) or scalar quantized to 1 byte (INT8), in place of the original FP32 vector values, so that the multiplications are significantly accelerated, without sacrificing exactness. 
+
+Quantizing the vectors. FP16 quantization rounds each dimension of a vector to the nearest FP16 value. INT8 scalar quantization maps each dimension to one of 256 levels with a single step size shared by all dimensions. If a few dimensions have a much wider range than the others, they force a large step size and the remaining dimensions lose most of their precision. Sirius therefore applies a random rotation to the vectors before INT8 quantization [7], which spreads the range evenly over all dimensions and leaves the distances unchanged. Cheaper transforms with the same purpose exist, such as a randomized Hadamard transform; we have not evaluated them. Within a join kernel, Sirius computes the quantized vectors of the build table if they do not already exist. For a general vector join, the quantized vectors may be reused across multiple join kernels that share the same build table; we use this optimization when applicable. The quantized vectors of the probe table are always computed within the join kernel. 
+
+Choosing the precision. INT8 vectors are half the size of FP16 vectors and their GEMM is faster; but INT8 is a coarser quantization 
+
+> 5
+
+leading to more pairs passing the filter and re-scored in FP32, and also longer time for computing the quantization. Sirius therefore estimates the time of the join with each precision and uses the cheaper one. It uses INT8 vectors when the probe table is large enough to repay computing them (from about 10k probe rows in our experiments) and 𝑘 is small; otherwise it uses FP16 vectors. 
+
+Filtering on the quantized vectors. Computing with the quantized vectors is faster, but the distance between two quantized vectors is not the distance between the original vectors. Therefore, a kernel that uses the quantized vectors alone would no longer return the exact answer. Our join kernel therefore uses the quantized vectors only as a filter: the GEMM over the quantized vectors removes the pairs that cannot possibly be within the threshold 𝐿 , and the full-precision distance is computed only for the remaining pairs, which are a much smaller subset of all the vector pairs. Let 𝑟 ′ and 𝑠 ′ be the quantized vectors of 𝑟 and 𝑠 . Since 𝛿 (𝑟 ′, 𝑠 ′) ≠
+
+𝛿 (𝑟, 𝑠 ) in general, we cannot use 𝛿 (𝑟 ′, 𝑠 ′) ≤ 𝐿 𝑟 as the filter: a pair of the answer whose distance is slightly below 𝐿 𝑟 may have a quan-tized distance above 𝐿 𝑟 , and the filter would remove it. However, the quantization has a bounded error, so the kernel can filter with a slightly larger threshold 𝐿 ′ 
+
+> 𝑟
+
+that no pair of the answer exceeds. Let 𝑒 𝑥 = ∥𝑥 − 𝑥 ′ ∥ be the quantization error of a vector 𝑥 , which Sirius records when it computes the quantized vector, and let 𝑒 =
+
+max 𝑠 ∈𝑆 𝑒 𝑠 be the largest quantization error of a build row and 𝑒 𝑟 
+
+be the quantization error of the probe row 𝑟 . With 𝛿 the squared Euclidean distance, the kernel filters the quantized vectors with the threshold 
+
+𝐿 ′ 
+
+> 𝑟
+
+=  √︁ 𝐿 𝑟 + 𝑒 𝑟 + 𝑒 2 + 𝜂 𝑟 ,
+
+where 𝜂 𝑟 bounds the rounding errors of the computation. Lemma 3.1. If 𝛿 (𝑟, 𝑠 ) ≤ 𝐿 𝑟 , then 𝛿 (𝑟 ′, 𝑠 ′) ≤ 𝐿 ′ 
+
+> 𝑟
+
+.Proof sketch. By the triangle inequality, ∥𝑟 ′ − 𝑠 ′ ∥ ≤ ∥ 𝑟 − 𝑠 ∥ + 𝑒 𝑟 + 𝑒 ,which gives the first term of 𝐿 ′ 
+
+> 𝑟
+
+. The GEMM computes 𝛿 (𝑟 ′, 𝑠 ′) in floating point, and the tensor cores round its partial sums toward zero [27]; 𝜂 𝑟 covers this rounding [39] and that of the threshold itself. Appendix B gives the full proof and the error values. The filter therefore never removes a pair of the answer. It may keep pairs outside the answer, so Sirius re-scores every surviving pair in full precision, using the FP32 rows, and returns only the pairs within 𝐿 𝑟 . The kernel thus returns exactly the pairs that an FP32 kernel returns. The same argument holds for INT8 vectors and for inner-product joins, with different widening terms. 
+
+## 4 EXACT VECTOR JOIN 
+
+The join kernel introduced in Section 3.3 requires the input tables to fit in GPU memory, but database tables are often large and do not fit. Relational databases have been facing the same problem and addressed it using various join algorithms listed in Table 4. We observe that each of these algorithms has a vector counterpart. In this section, we focus on vector joins that return the exact answer and thereby investigate the block nested loop join variant of it. Index nested loop join (INLJ) and partitioned hash join will be discussed in Section 5 as approximate join algorithms. Section 4.1 explains how our block nested loop join works for vector data,     
+
+> Relational join Vector counterpart Examples Block nested loop join Compare every probe batch with every build batch Sirius exact join (§4), Databricks NEAREST BY [82], DuckDB
+> vss_join [23] Index nested loop join (INLJ) Probe rows search a prebuilt vector index Index search in Faiss [45] and NVIDIA cuVS [69], DuckDB HNSW join [22], MaxVec [53] Partitioned hash join Co-partition both inputs using
+> 𝑘 -means; a probe row goes to several nearest partitions Sirius approximate join (§5), SemDeDup [1]
+
+Table 4: Relational joins and their vector counterparts. 
+
+with join kernel as a building block. Section 4.2 describes a per-formance optimization that reduces the join kernel output size by progressively tightening the threshold bound for top-𝑘 queries. 
+
+## 4.1 Block Nested Loop Join 
+
+Sirius divides all input data into data batches that are small enough to fit in GPU memory (e.g., a few GBs in size), and processes a batch at a time. For vector data, this means both probe and build tables are already partitioned in batches. To run block nested loop join between 𝑅 and 𝑆 , for each probe batch 𝑅 𝑖 in table 𝑅 , we will call the join kernel for 𝑅 𝑖 and every build batch in 𝑆 , namely, 𝑆 1, 𝑆 2, . . . in order. The calls for one probe batch run in sequence because, in a top-𝑘 join, each call filters with the bounds that the earlier calls have produced (Section 4.2). Join kernels over different probe batches are independent and do not wait for each other. After the individual join kernel calls, Sirius will combine the outputs of each join kernel to produce the final results. Note that a similar reduction operation that merges outputs also exists in vector search and is often referred to as sharding or hash partitioning. How the outputs are combined depends on the join mode. For a threshold join, all kernels’ outputs are simply concatenated to form the final result without further processing. For a per-row top-𝑘 join, an extra per-row top-𝑘 operator is conducted on the combined outputs of the join kernels, so only the actual top-𝑘 vector pairs are in the final result. A global top-𝑘 join is similar to per-row top-𝑘 join: an extra global top-𝑘 operator is conducted on the combined outputs of join kernels to produce the final result. 
+
+## 4.2 Tightening Bound Across Join Kernels 
+
+The join kernel presented in Section 3.3 takes a per-row threshold array 𝐿 as input. For a per-row or global top-𝑘 join, 𝐿 enables an optimization where unqualified rows don’t need to be returned by a join kernel, minimizing the size of intermediate data and the overhead of combining kernels’ outputs. As more and more join kernels are executed, the system has increasingly accurate information about the bound for per-row or global top-𝑘 , therefore, the values in 𝐿 can be tightened as progress is made, allowing more and more kernel outputs to be filtered. 
+
+> 6
+
+In Sirius, we conduct bound tightening in two phases: A seed phase, and a tightening phase. 
+
+Seeding. No bound is known before the first build rows are read, so the first join kernel runs with 𝐿 𝑟 = ∞. Without a bound the kernel filters nothing: it returns the distance of every pair of its input tables, which can be an expensive operation. Therefore, the first join kernel inputs should be as small as possible. It needs at least 𝑘 build rows to give every probe row a 𝑘 -th smallest distance, and Sirius uses a small multiple of 𝑘 .
+
+Tightening. After the first join kernel every probe row has a threshold bound, and the bound can only improve as more build rows are scanned. Updating it often keeps the filter tight, but each update has a cost: it selects the 𝑘 -th smallest distance of every probe row, and it waits for the kernel calls already issued. Less frequent updates can reduce the cost, but the filter then runs with an outdated bound and lets more pairs pass. To balance the cost of bound updating and its filtering power, Sirius updates the bound with exponentially increasing number of scanned rows. Namely, if the last update happened after scanning 𝑡 build rows in total, the next update will happen after scanning another 𝑡 rows. The intuition is that a bound computed from 𝑡 build rows lets about 𝑘 
+
+of the next 𝑡 rows pass for each probe row. Every interval therefore returns about 𝑘 pairs, and a scan of 𝑛 build rows needs only about log 2 𝑛 updates. 
+
+## 5 APPROXIMATE VECTOR JOIN 
+
+The exact vector join performs well when the input tables are small. However, as the input tables scale in size, the computation complex-ity becomes quadratic to the table size and fails to scale. A relational database has avoided the same quadratic cost by replacing a block nested-loop join (BNLJ) with an index nested-loop join (INLJ) or a 
+
+partitioned join (Table 4), such as the GRACE hash join [50]. We will discuss both implementations with more focus on the parti-tioned join variant. Since existing vector indexes and partitioning algorithms are both approximate, these two variants of vector joins are classified as approximate vector joins. 
+
+## 5.1 Index Nested Loop Join 
+
+Similar to a conventional INLJ, an INLJ over vectors requires an ANN index on the build table 𝑆 . Then the probe table 𝑅 is scanned and for each row or batch of rows in 𝑅 , the ANN index is searched to find the top-𝑘 similarity matches. This is how a batch index search is commonly implemented in existing databases [22, 62]. An INLJ works well when a suitable index already exists. How-ever, in complex analytical queries, a vector join’s input may be intermediate results produced by previous operators, which cannot have a pre-built index. Even if the input vector column comes from a scan of an input table, the scan may come with other filters (po-tentially on other columns of the same table), such that the index becomes difficult to use [29, 77, 95, 103]. The same debate has existed between conventional OLTP and OLAP databases. While OLTP databases use pre-built indexes ex-tensively, modern OLAP engines rarely use such indexes—they often do not help in complex OLAP queries but introduce storage and maintenance overhead, especially as the data scales. Instead,                        
+
+> (a) partitioned hash join
+> build side 𝑆
+> partitioned by ℎ(key )
+> 1
+> ⊲⊳
+> 12
+> ⊲⊳
+> 23
+> ⊲⊳
+> 34
+> ⊲⊳
+> 4
+> 𝑟 1𝑟 2
+> probe side 𝑅
+> partitioned by ℎ(key )
+> partition 𝑖 joined with partition 𝑖 ;a probe row is in one partition
+> (b) approximate vector join
+> build side 𝑆
+> partitioned by nearest centroid (k-means)
+> ×
+> 1
+> ⊲⊳
+> 1
+> ×
+> 2
+> ⊲⊳
+> 2
+> ×
+> 3
+> ⊲⊳
+> 3
+> ×
+> 4
+> ⊲⊳
+> 4
+> 𝑟 1𝑟 1𝑟 2𝑟 2
+> probe side 𝑅
+> each row in its 𝑛𝑝 nearest partitions ( 𝑛𝑝 =2)slice 𝑖 = the probe rows routed to partition 𝑖 ;a probe row is in 𝑛𝑝 slices
+
+Figure 3: Partitioned hash join vs. approximate vector join— Aprobe row goes to its 𝑛 𝑝 nearest clusters. modern OLAP engines commonly use partitioned hash join, which essentially builds hash indexes during query execution, instead of pre-building and reusing indexes across queries. Given that vector join targets OLAP- instead of OLTP-shape queries, we follow the same observation and design a partition-based vector join algorithm in Section 5.2. 
+
+## 5.2 Partition-Based Vector Join 
+
+In a conventional database, a partitioned join, such as GRACE hash join, will partition both input tables on the join key using the same partition function, such that only rows that map to the same partition need to be joined. In a vector join, however, rows match by similarity instead of equality, so the partition function must place similar vectors in the same partition, and it becomes approximate: two nearby vectors can still fall into different partitions. Sirius uses 𝑘 -means clustering as its partition function, as the inverted-file (IVF) index does in vector search [43]. The join relies only on the partition function mapping a vector to its nearest partitions, so another clustering algorithm could take the place of 𝑘 -means. In the rest of this section, we explain how Sirius partitions the build and probe tables, and how it conducts vector join within each partition. 
+
+Compute the centroids. The first step is to calculate the 𝑘 -means 
+
+centroids (i.e., the average of vectors in each cluster) using the build table. The NVIDIA cuVS library supports efficient 𝑘 -means and Sirius takes a sample of the build table that fits in GPU memory to calculate the centroids. For 𝑛 vectors in the build table and 𝐶 clusters, Sirius reads a strided sample of min (256 ∗ 𝐶, 𝑛 ) rows from the build table, or fewer if GPU memory is insufficient, and runs the balanced 
+
+𝑘 -means of NVIDIA cuVS on it [76]. Balanced 𝑘 -means keeps the partitions similar in size, so that no single partition dominates the join time. Training on a sample is a common practice in 𝑘 -means: A general rule of thumb is to use 256 training vectors per centroid [57] with minimal impact to quality. A key parameter to determine is the number of partitions 𝐶 . A larger 𝐶 makes the partitioning more expensive, since every build row and every probe row is compared with more centroids, but it makes each in-partition join smaller. General guidelines for IVF 
+
+> 7
+
+indexes set 𝐶 proportional to √𝑛 , and a general recommendation for 𝐶 usually lies somewhere between 4 √𝑛 and 16 √𝑛 [57]. These guidelines assume an index that is built once and searched many times, so the time to build it is not counted. In a join, however, the query that creates the partitions also pays for them: its runtime is the partitioning time plus the join time, and only the latter grows with the number of probe rows. With few probe rows, the partition-ing time dominates and a small 𝐶 is best; with many probe rows, the join time dominates and a larger 𝐶 pays off (Section 6.3 shows the same effect for an IVF index). The best 𝐶 thus depends on the sizes of both tables, and it changes from query to query. Sirius therefore chooses 𝐶 with a cost model : it predicts the build and join time for a range of candidate counts around √𝑛 and picks the 𝐶 with the smallest total. The cost model only provides the default: a user can set 𝐶 directly through the parameter vector_join_clusters .
+
+Partition the build table. Let C denote the set of the 𝐶 centroids. Each build row is assigned to the partition of its nearest centroid. This assignment is itself a vector join, a per-row top-1 join 𝑆 ⊲⊳ ∀ 
+
+> 𝑘 =1
+
+C,and Sirius runs it with the join kernel, one build batch at a time. After this vector join, each build vector is assigned to a single cluster. Note that in principle, an approximate join kernel, 𝑆 e⊲⊳ ∀ 
+
+> 𝑘 =1
+
+C, could potentially perform the partitioning faster; we leave it to future work since this paper focuses on the exact join kernel. 
+
+Co-partition the probe table. After the build table is partitioned, Sirius co-partitions the probe table with the same centroids C. In a hash join, a probe row maps to a single partition following the partition function. In a vector join, however, a probe row may be close to multiple centroids and mapping it to a single partition will hurt recall. Therefore, we map each probe row to a 𝑛 𝑝 closest centroids and the corresponding clusters (Figure 3b). We use the same 𝑛 𝑝 for all probe rows of a join. A larger 𝑛 𝑝 compares each probe row with more partitions, which raises the result quality but increases runtime. The 𝑛 𝑝 that reaches a given recall, however, depends on 𝐶 : with more partitions, each partition covers a smaller region, and a probe row must visit more of them to find its neigh-bors. Since Sirius chooses 𝐶 itself, a fixed 𝑛 𝑝 would give a different recall whenever the cost model picks a different 𝐶 . We observe that the recall stays about the same when 𝑛 𝑝 grows in proportion to 
+
+√𝐶 . Sirius therefore asks the user for a single quality parameter 𝛼 
+
+(vector_join_probes in native SQL, n_probes in the table func-tion API) and sets 𝑛 𝑝 = ⌈𝛼 √𝐶 ⌉. The user thus controls the tradeoff between recall and runtime with one parameter, and does not have to find a matching pair of 𝐶 and 𝑛 𝑝 . When the user sets 𝐶 directly, the parameter is 𝑛 𝑝 itself. Note that if 𝑛 𝑝 = 𝐶 , every probe row is joined with every parti-tion; since the in-partition join is exact, the approximate join then returns the exact answer. Similar to partitioning the build table, co-partitioning the probe table is also a vector join, a per-row top-𝑛 𝑝 join, 𝑅 ⊲⊳ ∀ 
+
+> 𝑘 =𝑛 𝑝
+
+C, and we use our join kernel to implement it. After the co-partitioning opera-tion, each probe row exists in multiple probe partitions. Sirius does not copy a probe row 𝑛 𝑝 times for this. It records the assignment as (probe row, partition) pairs, sorts the pairs by partition on the GPU, and gathers the probe rows of a partition only when it is joined.                                           
+
+> Dataset Rows ×Dim Size Probe rows Location Used in 3-large-1024 900k ×1,024 3.7 GB 100k GPU §6.2, §6.4 3-large-3072 900k ×3,072 11 GB 100k GPU §6.2 MS MARCO-1M 1M ×1,024 4.1 GB 1–1M GPU §6.2 MS MARCO-10M 10M ×1,024 41 GB 10k–10M host §6.2, §6.3 OpenAI C4 5M ×1,536 31 GB 1k host §6.2 Vec-H reviews 2.4M ×1024 9.8 GB statement GPU §6.5 Vec-H images 197k ×1152 0.9 GB statement GPU §6.5
+
+Table 5: Datasets— FP32 vectors. Location: where each dataset starts. 
+
+In-partition join. After both build and probe tables are parti-tioned, Sirius conducts a vector join for the corresponding parti-tions of the two tables. The in-partition join is the exact join from Section 4: a single kernel call if the partition fits in GPU memory, and a block nested loop join over its batches otherwise (Section 4.1). Since the in-partition join uses the same join kernel, its optimiza-tions, such as bound tightening (Section 4.2), carry over to the approximate join. We leave the exploration of other in-partition join algorithms to future work. A probe row is assigned to 𝑛 𝑝 partitions, so its matches come from 𝑛 𝑝 in-partition joins. Sirius combines them as the exact join combines the outputs of its kernel calls (Section 4.1): outputs are concatenated for a threshold join, and a top-𝑘 is applied to the outputs for a top-𝑘 join, using the GPU top-𝑘 selection of RAPIDS cuDF [68]. No pair has to be removed as a duplicate, because each build row belongs to exactly one partition. 
+
+## 6 EVALUATION 
+
+This section evaluates the performance of vector join. We will evaluate the standalone operators—the exact and approximate join in CPU and GPU (Section 6.2 and Section 6.3), the optimizations to the join kernel on top of NVIDIA cuVS (Section 6.4), and vector joins in complex SQL queries (Section 6.5). 
+
+## 6.1 Setup 
+
+Datasets. Table 5 lists the datasets. All of them are embeddings produced by modern text and image models, with 1,024 to 3,072 dimensions. The first five datasets are used to evaluate standalone vector joins. 3-large-1024 and 3-large-3072 embed the same DBpedia entities with OpenAI’s text-embedding-3-large model [71, 81] at 1,024 and 3,072 dimensions, respectively. MS MARCO contains Cohere embed-v3 embeddings of web passages [8, 16]; this dataset is large enough to vary the size of both sides of the join. We use its first 1M (fit in GPU) or 10M (larger than GPU memory) rows as the build side. The probe side is taken from the remaining rows and grows from 1 to 10M rows. OpenAI C4 is a public benchmark from VectorDBBench [107] with published queries and ground truth. The remaining two datasets come from Vec-H [53], which pro-vides SQL queries that mix vector joins with relational operators. 
+
+Baselines. For the standalone exact join (Section 6.2), we com-pare Sirius on the GPU with Faiss (with MKL) and DuckDB 2.0 on the CPU, both using all 24 cores. For the standalone approximate join (Section 6.3), we compare the partition-based join with an         
+
+> 8110 100 1k 10k 100k 1M 0.01 1100 10 000 1 000 000
+> Probe rows Runtime (s)
+> Sirius Faiss-CPU DuckDB
+
+Figure 4: Exact join on MS MARCO-1M as the probe side grows— Hollow marks for DuckDB are projected. index nested loop join (INLJ) over an IVF-SQ index [69], as a rep-resentative GPU vector index; we also compare against DuckDB’s HNSW index on the CPU [22]. For the join kernel (Section 6.4), we explain how the proposed optimizations improve performance over the existing GEMM-based brute-force search in NVIDIA cuVS. Our join and the INLJ implementations all run on NVIDIA cuVS 26.08. For complex SQL queries, we evaluate against DuckDB and MaxVec [53], a CPU-GPU engine for SQL with vector search. 
+
+Methodology. All experiments run on an NVIDIA RTX A5000 GPU (24 GB, capped at 200 W) and 24 cores of an AMD Ryzen Threadripper PRO 3975WX with 240 GB of host memory. Unless stated otherwise, a vector join is per-row top-10 under the L2 dis-tance metric. Recall is recall@10 against the exact answer. Sirius chooses between FP16 and INT8 vectors for each join automatically (Section 3.4). Sirius and the exact-search libraries are run three times and we report the median; for an INLJ we report its fastest run after a warm-up, and DuckDB’s exact join is timed once. To achieve better performance on DuckDB, we have tuned its row group size from the default 122,880 rows to 8,192 rows, as each vector row is much bigger in size. We report only hot run numbers for Sirius and for every baseline: each system starts with the data in host memory, so the time to load it from cold storage is excluded. 
+
+## 6.2 Exact Vector Join 
+
+This section compares the Sirius exact join on the GPU with exhaus-tive search of Faiss-CPU and the SQL join of DuckDB as baselines. Note that we do not use NVIDIA cuVS as a baseline in this subsec-tion since it is the building block of our vector join—when data fits in GPU memory, the performance is identical. We evaluate the join kernel improvements to NVIDIA cuVS separately in Section 6.4. 
+
+Varying the probe table size. Figure 4 evaluates exact vector joins using the MS MARCO-1M dataset as the build table and sweeping the probe table from 1 to 1M probe rows. Since the build table is fixed, the number of probe rows determines how many distances the join computes, so the sweep shows how the speedup changes as the join becomes more compute intensive. With a single probe row, Sirius is 3.9 × faster than Faiss-CPU and 8.3 × faster than DuckDB. The speedup grows steadily as the probe table gets larger: at 10k probe rows, Sirius is 69 × faster than Faiss-CPU and 2,400 × faster than DuckDB.    
+
+> 3-large-1024 100k probes 3-large-3072 100k probes MARCO-1M 10k probes MARCO-10M 10k probes OpenAI C4 1k probes
+> 0.1 110 100 1 000 10 000 100 000
+> in GPU memory in host memory 91 ×
+> 76 ×
+> 69 ×
+> 33 ×
+> 10 ×
+> Runtime (s) Sirius Faiss-CPU DuckDB
+
+Figure 5: Exact join on five datasets, per-row top-10— We label the speedup of Sirius over Faiss-CPU on each dataset. The hollow bars for DuckDB are estimated runtime due to timeout.         
+
+> Sirius Faiss-CPU DuckDB
+> 1M 3M 10M 1100 10 000 host
+> (a) build rows Runtime (s)
+> 110 100 1k 130 1 000
+> (b) 𝑘
+
+Figure 6: Exact join as the build table size and 𝑘 grow— On the MS MARCO dataset (a) Sweeping build table size with 10k probe rows. Shaded area: build table is larger than GPU memory (b) Sweeping 𝑘 (1M build rows and 10k probe rows). DuckDB at 3M and 10M build rows is projected from a sample of the probe rows. The speedup of Sirius over Faiss-CPU comes from the higher compute rate of the GPU, in particular of its tensor cores on quan-tized vectors (Table 1). DuckDB is slower than Faiss-CPU because it computes each distance in a scalar loop, while Faiss calls an opti-mized matrix multiplication library (Intel MKL). A DuckDB with optimized distance computation would approach the performance of Faiss-CPU, but the gap to Sirius would remain. 
+
+Vector join on different datasets. Figure 5 repeats the comparison on the five datasets. The first three datasets can fit in GPU memory, while the latter two can fit only in host memory. Their probe tables have between 1k and 100k rows, as labeled in the figure. Sirius is the fastest on every dataset: 10–91 × faster than Faiss-CPU and 400–7,400 × faster than DuckDB. The performance advantage of Sirius is smallest on the C4 dataset, where quantizing the 5M build rows takes most of the time and the probe table has only 1k rows; we see the largest speedup on 3-large with 100k probe rows. 
+
+Sensitivity study: build table size and the number of neighbors. 
+
+Figure 6 varies another two key parameters of exact join on the MS MARCO dataset. In Figure 6(a), we grow the build table from 1M to 10M rows. Sirius stays 33–69 × faster than Faiss-CPU as the build table grows, including at 10M rows, where the build table is larger than GPU memory. Figure 6(b) sweeps 𝑘 of the per-row top-𝑘 join from 1 to 1,000, where Sirius is 28–69 × faster than Faiss-CPU.     
+
+> 910k probe rows 1M probe rows 10M probe rows 0.01 0.1 110 100 1 000 10 000 Runtime (s) Partitioned join Exact join INLJ (IVF-SQ) INLJ (DuckDB HNSW, CPU)
+
+Figure 7: Approximate vector join— MS MARCO-10M at recall 
+
+≥ 0.90. Each bar includes the build and probe time; the black mark on a bar indicates the probe time alone. Hollow bars are projected from a smaller probe side due to timeout.                                 
+
+> 10k probe rows 1M probe rows 10M probe rows Method Build Probe Build Probe Build Probe Partitioned join 3.3 0.27 4.8 8.9 6.6 56.3 Exact join 3.2 1.9 3.2 190 3.2 1,787 INLJ (IVF-SQ) 6.6 4.1 101 141 101 696 INLJ (DuckDB HNSW) 627 7.9 627 770 ∗627 7,700 ∗
+
+Table 6: Build and probe time (in seconds) breakdown for Figure 7— For the partitioned and exact joins, build includes the partitioning and quantizing the vectors. ∗Projected from a smaller probe side. 
+
+## 6.3 Approximate Join 
+
+This section compares different implementations of the approx-imate join, all of which can run inside Sirius. We compare the partitioned join (Section 5.2) with index nested loop joins (INLJs, Section 5.1) over a GPU vector index, IVF-SQ, and over DuckDB’s HNSW index on the CPU. The partitioned join trades off recall to skip most distance computations, and it builds its partitions during query execution. We conduct the comparison in two different set-tings: (1) when the index already exists before the join and (2) the index is created during the join . For IVF-SQ, we sweep both the build and the search parameters over the default parameter grid of cuVS Bench, the benchmarking tool of NVIDIA cuVS [65]: 1,024 to 32,768 lists, and 1 to 1,000 lists probed per row. For each probe table size and each target recall, we report the grid point with the lowest total time that reaches the recall. The partitioned join picks its number of partitions with the Sirius cost model, and its number of probed partitions to reach the recall. 
+
+Build and probe time. Figure 7 joins MS MARCO-10M at recall 0.90 with 10k, 1M, and 10M probe rows, and Table 6 shows the runtime breakdown into build phase and probe phase for each bar in Figure 7. In the build phase, an INLJ constructs its index, the partitioned join partitions the build table with 𝑘 -means and quantizes its vectors, and the exact join only quantizes the vectors. When no index exists before the query, which is the common case for the joins that we target (Section 5.1), a method pays both phases. The partitioned join then has the lowest total time at every probe       
+
+> 0.9 0.95 0.98 0.99 0.995
+> 10 100 1,000 10 ,000
+> 18 ×
+> 35 ×36 ×
+> 57 ×
+> Exact join, 193 s
+> recall@10 Time (s), build included Partitioned join INLJ (IVF-SQ) INLJ (DuckDB HNSW, CPU)
+
+Figure 8: Recall vs. runtime— 1M probe rows on MS MARCO-10M. The DuckDB numbers are projected due to timeout       
+
+> full 8 GB 4 GB 2 GB 10 100
+> 13.7 13.1 14.9 24.1 Exact join, 193–202 s
+> ×××
+> GPU memory the join may use seconds Partitioned join INLJ (IVF-SQ)
+
+Figure 9: Runtime with limited GPU memory on MS MARCO-10M (1M probe rows, recall ≥0.90)— Full GPU, 8 GB, 4 GB and 2 GB caps. ×: out of GPU memory. Dashed line: exact join. table size, by 3.0 × at 10k probe rows and 13–18 × from 1M probe rows on compared to INLJ. With few probe rows, IVF-SQ does best with few lists, which are cheap to build (6.6 s); with many probe rows it needs many lists to keep its probe phase short, and its build then takes 101 s. The probe phase of the partitioned join is at least 12 × faster at every probe table size. The exact join is close to the partitioned join at 10k probe rows, but it does not scale and is 14 ×
+
+slower at 1M probe rows. When an index on the build table already exists, an INLJ pays only its probe phase. A pre-built IVF-SQ index with many lists is then the better choice for small probe tables (it probes 10k rows in 1.4 s, against 3.6 s for the partitioned join in total), but from 1M probe rows on its probe phase alone takes longer than the partitioned join in total. 
+
+Runtime vs. recall tradeoff. Figure 8 shows the tradeoff between query runtime and recall when joining MS MARCO-10M with 1M probe rows. The partitioned join is the fastest at every recall level from 0.90 to 0.995. It is 18 × faster than the INLJ with IVF-SQ at recall 0.90, and the gap widens to 57 × at recall 0.98. Neither index join reaches recall 0.99 in our runs: the IVF-SQ search at that recall is projected to take over 30 minutes, and DuckDB’s HNSW join stops at 0.988. 
+
+Limited GPU memory. A database must be able to run a join even when the data does not fit in GPU memory. Figure 9 shows the              
+
+> 10 0510 15 20
+> Existing top-𝑘 kernel FP32, separate filter FP16, separate filter INT8, separate filter FP16, fused filter INT8, fused filter
+> 19.13 s 19.23 s, 1.0 ×
+> 3.60 s, 5.3 ×
+> 3.06 s, 6.2 ×
+> 2.66 s, 7.2 ×
+> 1.97 s, 9.7 ×
+> Join time (s) (a) Quantized vectors and the fused filter 256 1k 4k 16k 64k 256k never
+> 234567
+> Sirius: interval doubles after each update, 2.62 s fixed interval 2.37 ×
+> 1.35 ×
+> 1.11 ×1.12 ×1.18 ×
+> 1.42 ×
+> 2.24 ×
+> Build rows between two updates of the bound join time (s) (b) Schedule for updating the bound
+
+Figure 10: Exact join ablation study— Studying the effect of two optimizations (a) The existing top-𝑘 kernel, then FP16 and INT8 vectors and the fused filter, with speedups over it (b) Updating the join kernel bound at a fixed vs. exponential interval. runtime at recall 0.90 on MS MARCO-10M when we limit GPU memory to 8 GB, 4 GB, and 2 GB, compared with the full GPU memory. For the partitioned and exact joins, the limit applies to the Sirius GPU memory pool. The partitioned join processes one partition at a time, so its runtime stays about the same down to 4 GB and is less than 2 × higher at 2 GB. The exact join is barely affected since it is compute bound and requires little GPU memory footprint. The INLJ with IVF-SQ, in contrast, fails under every limit, since its index alone takes 10 GB and must stay in GPU memory for the algorithm to work. 
+
+## 6.4 Join Kernel Design 
+
+In our current implementation, the exact and approximate joins use the same join kernel (Section 3.3). Figure 10 shows how the two design choices affect performance: (1) quantized vectors with a fused filter, and (2) tightening the threshold bound across join kernels. Both experiments run the exact join from Figure 5 on the 3-large-1024 dataset, with 100k probe rows, 900k build rows, and 
+
+𝑘 = 10. The second experiment uses FP16 quantized vectors. We report the runtime of the whole join rather than a single kernel call, so the numbers include quantizing both tables, all kernel calls, and recomputing the distances of the surviving pairs in FP32. 
+
+Quantized vectors and the fused filter. The first bar of Figure 10(a) is using the existing GEMM-based brute-force search in NVIDIA cuVS as the join kernel, which takes 19.1 s. It computes all distances with an FP32 GEMM, writes them to GPU memory, and then reads them back to select the 𝑘 smallest for each probe row. The second bar keeps the FP32 GEMM but replaces the top-𝑘 selection with              
+
+> QF QJ QE J1 J2 J3 J4 QB 0.1 s 1 s 10 s 1 min 10 min 1 h 10 h
+> ××××◦◦
+> Sirius DuckDB + cuVS pipeline MaxVec DuckDB DuckDB, estimated
+
+Figure 11: Vec-H Benchmark— MaxVec keeps its data in host memory, the others in GPU memory. per-row threshold, applied as a separate step after the GEMM. This change alone does not affect the runtime. Next, we quantize the vectors and keep the filter as a separate step. FP16 vectors make the join 5.3 × faster, and INT8 vectors make the join 6.2 × faster. The FP16 speedup is larger than the 4 × gap in Table 1 because under our 200 W power cap, the tensor-core kernel runs at a higher clock and closer to its peak than the FP32 GEMM. Finally, we fuse the filter into the GEMM kernel: each tile of distances is compared with the thresholds while it is still in registers, so only the pairs that pass the filter are written to GPU memory. This brings the speedup to 7.2 × with FP16 vectors and 9.7 × with INT8 vectors. 
+
+Updating the bound. Sirius updates the per-row threshold bound with an interval that doubles after each update (Section 4.2). Fig-ure 10(b) compares this schedule with updating the bound at a fixed interval, from every 256 build rows to never. With a fixed interval, the runtime depends heavily on the interval length. If the interval is too short, the join spends too much time updating the bound; if it is too long, the bound stays loose and too many pairs pass the filter. At both extremes, the join is more than 2 × slower than with the Sirius schedule. Even the best fixed interval (4k build rows) is 1.11 × slower than the Sirius schedule. 
+
+## 6.5 Vector Join in Complex SQL Queries 
+
+Sirius is a GPU-native SQL engine, and the vector join is one of its operators, so a query can mix relational and vector join operators and still run entirely on the GPU. Figure 11 evaluates eight such queries over Vec-H [53], a benchmark that adds embeddings of product reviews and images to TPC-H. We use the original dataset and implement eight queries that combine threshold, per-row top-
+
+𝑘 , and global top-𝑘 joins with relational filters and aggregations (Appendix A). We compare Sirius with three baselines: (1) DuckDB 2.0 on 24 CPU threads; (2) MaxVec [53], a CPU-GPU engine for SQL with vector search from the authors of Vec-H; and (3) a DuckDB-cuVS pipeline that we built manually, in which DuckDB runs the rela-tional work, exports the vectors to NVIDIA cuVS for vector process-ing, and reads the result back for further processing. Every system runs the exact join. Sirius is the fastest on all eight queries, and it runs every one entirely on the GPU. The DuckDB-cuVS pipeline is 4.4–7.2 × slower                                                                        
+
+> 11 System Modes Answer Beyond GPU mem. Self-join only SQL SimJoin [100] T, R approx. –no no Kim et al. [46] Tapprox. –no no DiskJoin [14] Tapprox. –no no Faiss range search [20] Texact –no no
+> EXACT NEAREST BY [82] Rexact –no yes
+> APPROX NEAREST BY [82] Rapprox. –no yes cuVS all-neighbors [69, 76] Rapprox. yes yes no cuVS 𝜀 -neighborhood [66] Texact no no no NeMo Curator [67] Tapprox. yes yes no MaxVec exhaustive [53] Rexact yes no yes MaxVec indexed [53] Rapprox. yes no yes Sirius exact join R, G, T exact yes no yes Sirius approximate join R, G, T approx. yes no yes
+
+Table 7: Closest prior work, one row per operator— R, G, T: per-row top-𝑘 , global top-𝑘 , threshold. Shaded rows run on the GPU. on the queries it can run, even though we do not include the time to copy the vectors from DuckDB to NVIDIA cuVS or the index build time. MaxVec runs only two of the eight queries on the GPU, because it has no GPU threshold join and no ungrouped aggrega-tion; on those two it is 4.2–4.6 × slower than Sirius. On four other queries, MaxVec runs them on CPU, and they are 5.8–87 × slower than Sirius. DuckDB on the CPU is 48–2,600 × slower than Sirius; the two largest values in the figure are estimated from a sample due to timeout. This is the gap that Section 3.1 anticipates: a vector join is compute bound, which DuckDB evaluates one pair at a time on the CPU and Sirius runs GEMMs on the tensor cores. The gap is therefore largest on J1 and J3, which compare the most pairs of vectors (39 billion and 226 billion). 
+
+## 7 RELATED WORK 
+
+Each building block of the Sirius vector join has prior art: 𝑘 -means partitioning, approximate similarity joins, and GPU distance ker-nels. Table 7 summarizes the closest systems. Vector join with Sirius integration can capture all use cases mentioned in the table under a simple SQL interface, with GPU acceleration. 
+
+Similarity joins. SimJoin argues, similar to vector join, that a join should not run as one search per probe row, and it seeds the graph search of each probe row with the results of a similar row [100]. Kim et al. extend this sharing of work across probe rows with a graph built offline over both inputs [46]. DiskJoin runs billion-scale threshold joins from SSDs and prunes pairs of buckets probabilisti-cally [14]. These three systems run on the CPU, and the first two require a graph built offline; Sirius builds its partitions within the statement and joins them on the GPU. For deduplication, SemD-eDup compares embeddings only within their 𝑘 -means cluster [1], which corresponds to our threshold self-join with 𝑛 𝑝 = 1, and SieveIVF ends a row’s IVF search once several consecutive parti-tions yield no pair above the threshold [40]. Sirius differs from both in joining each partition with the probe rows assigned to it in one tensor-core GEMM under the exact join’s bound. 
+
+Vector joins in SQL engines. The design closest to ours is Databricks NEAREST BY , whose CPU operator scores tiles with a blocked GEMM and admits a score only if it beats the probe row’s current 𝑘 -th nearest [82]. The Sirius exact join runs the same kind of fused filter on GPU tensor cores over 1- and 2-byte quantized vectors, and widens each threshold by the measured quantization error so that the answer remains exact. The approximate path of 
+
+NEAREST BY scores each cluster of a persistent IVF index against the probe rows assigned to it, whereas Sirius builds its partitions within the statement. MaxVec adds to a CPU–GPU relational engine a vector-search operator that calls Faiss or NVIDIA cuVS [53]; we compare with it in Section 6.5. The authors find that the GPU is not the best option when the search must move data and indexes to it; Sirius instead runs the join in its own operator over vectors that Sirius already manages, with no index moving between systems. 
+
+NEAREST BY is also a concise SQL syntax for a per-row top-𝑘 join; supporting it as a third interface of the Sirius vector join is future work. 
+
+GPU vector search. Faiss big_batch_search groups a batch of queries by IVF partition, as Sirius groups probe rows by partition, but over a prebuilt index [58]. flyKNNG keeps the top-𝑘 inside a tensor-core GEMM [44], and the VA-file filters on compact ap-proximations of the vectors before re-scoring the survivors [96]; the Sirius join kernel builds on both ideas (Sections 3.3 and 3.4). FaSTED accepts a small accuracy loss from FP16 tensor cores [17], and RaBitQ’s error bound holds only with high probability [28]. In contrast, the threshold in Sirius is deterministic, derived from measured quantization errors and a worst-case rounding term, so its exact join returns the exact answer under its numerical assump-tions; only the approximate join’s co-partitioning can lose pairs. As future work, more optimizations from vector search, such as prod-uct quantization and dimensionality reduction, can be incorporated into the vector join to further improve its performance. 
+
+## 8 CONCLUSION 
+
+This paper studied the vector join, which relates two columns of vectors within a SQL query, and showed that it is a workload well suited to the GPU. We implemented it as an operator of Sirius, a GPU-native SQL engine, with per-row top-𝑘 , global top-𝑘 , and threshold modes. We developed the abstraction of an in-GPU vector join kernel and used it as a building block to design the exact and approximate variants of vector join. When running complex SQL queries with vector joins, Sirius is 48–2,600 × faster than DuckDB. We believe vector join should become a first-class operator in fu-ture database systems, unifying the processing of structured and unstructured data. This will open a new space with many new research questions. 
+
+## REFERENCES      
+
+> [1] Amro Abbas, Kushal Tirumala, Dániel Simig, Surya Ganguli, and Ari S. Morcos. 2023. SemDeDup: Data-Efficient Learning at Web-Scale Through Semantic Deduplication. arXiv preprint. arXiv:2303.09540 [cs.LG] [2] Apache Software Foundation. 2026. Dense Vector Search – Apache Solr Ref-erence Guide. https://solr.apache.org/guide/solr/latest/query-guide/dense-vector-search.html Accessed: 2026-09-28. [3] Apache Software Foundation. 2026. SPARK-56395: SPIP: NEAREST BY Top-K Ranking Join. Apache Spark JIRA Issue Tracker. https://issues.apache.org/jira/ browse/SPARK-56395 Accessed: 2026-09-02.
+> 12
+
+[4] Apache Spark. 2026. pyspark.sql.DataFrame.nearestByJoin. PySpark 4.2.0 API Reference. https://spark.apache.org/docs/4.2.0/api/python/reference/pyspark. sql/api/pyspark.sql.DataFrame.nearestByJoin.html Accessed: 2026-10-06. [5] Felipe Aramburú, William Malpica, Kaouther Abrougui, Amin Aramoon, Ro-mulo Auccapuclla, Claude Brisson, Matthijs Brobbel, Colby Farrell, Pradeep Garigipati, Joost Hoozemans, Supun Kamburugamuve, Akhil Nair, Alexan-der Ocsa, Johan Peltenburg, Rubén Quesada López, Deepak Sihag, Ahmet Uyar, Dhruv Vats, Michael Wendt, Jignesh M. Patel, and Rodrigo Aramburú. 2025. Theseus: A Distributed and Scalable GPU-Accelerated Query Process-ing Platform Optimized for Efficient Data Movement. arXiv:2508.05029 https://arxiv.org/abs/2508.05029 [6] Arvind Arasu, Surajit Chaudhuri, Zhimin Chen, Kris Ganjam, Raghav Kaushik, and Vivek Narasayya. 2011. Towards a Domain Independent Platform for Data Cleaning. IEEE Data Engineering Bulletin 34, 3 (2011), 43–50. [7] Saleh Ashkboos, Amirkeivan Mohtashami, Maximilian L. Croci, Bo Li, Pashmina Cameron, Martin Jaggi, Dan Alistarh, Torsten Hoefler, and James Hensman. 2024. QuaRot: Outlier-Free 4-Bit Inference in Rotated LLMs. In Advances in Neural Information Processing Systems , Vol. 37. https://doi.org/10.52202/079017-3180 [8] Payal Bajaj, Daniel Campos, Nick Craswell, Li Deng, Jianfeng Gao, Xiaodong Liu, Rangan Majumder, Andrew McNamara, Bhaskar Mitra, Tri Nguyen, Mir Rosenberg, Xia Song, Alina Stoica, Saurabh Tiwary, and Tong Wang. 2016. MS MARCO: A Human Generated MAchine Reading COmprehension Dataset. arXiv:1611.09268. [9] Kevin Beyer, Jonathan Goldstein, Raghu Ramakrishnan, and Uri Shaft. 1999. When Is “Nearest Neighbor” Meaningful?. In Proceedings of the 7th International Conference on Database Theory (ICDT ’99) . 217–235. https://doi.org/10.1007/3-540-49257-7_15 [10] Christian Böhm, Bernhard Braunmüller, Florian Krebs, and Hans-Peter Kriegel. 2001. Epsilon Grid Order: An Algorithm for the Similarity Join on Massive High-Dimensional Data. In Proceedings of the 2001 ACM SIGMOD International Conference on Management of Data (SIGMOD ’01) . 379–388. https://doi.org/10. 1145/375663.375714 [11] Christian Böhm and Florian Krebs. 2004. The k-Nearest Neighbour Join: Turbo Charging the KDD Process. Knowledge and Information Systems 6 (2004), 728– 749. https://doi.org/10.1007/s10115-003-0122-9 [12] Thomas Brinkhoff, Hans-Peter Kriegel, and Bernhard Seeger. 1993. Efficient Processing of Spatial Joins Using R-trees. In Proceedings of the 1993 ACM SIG-MOD International Conference on Management of Data (SIGMOD ’93) . 237–246. https://doi.org/10.1145/170035.170075 [13] Surajit Chaudhuri, Venkatesh Ganti, and Raghav Kaushik. 2006. A Prim-itive Operator for Similarity Joins in Data Cleaning. In Proceedings of the 22nd International Conference on Data Engineering (ICDE ’06) . 5. https: //doi.org/10.1109/ICDE.2006.9 [14] Yanqi Chen, Xiao Yan, Alexandra Meliou, and Eric Lo. 2025. DiskJoin: Large-scale Vector Similarity Join with SSD. Proceedings of the ACM on Management of Data 3, 6 (2025), 1–27. https://doi.org/10.1145/3769780 [15] ClickHouse. 2026. Exact and Approximate Vector Search. https://clickhouse. com/docs/engines/table-engines/mergetree-family/annindexes Accessed: 2026-09-03. [16] Cohere Labs. 2024. TREC-RAG 2024 Corpus (MS MARCO 2.1) Encoded with Cohere Embed English v3. Hugging Face dataset. https://huggingface.co/ datasets/CohereLabs/msmarco-v2.1-embed-english-v3 Accessed: 2026-11-05. [17] Brian Curless and Michael Gowanlock. 2025. Fast and Scalable Mixed Precision Euclidean Distance Calculations Using GPU Tensor Cores. In Proceedings of the 54th International Conference on Parallel Processing (ICPP ’25) . 288–298. https://doi.org/10.1145/3754598.3754636 [18] Databricks. 2026. ai_query Function. Databricks SQL Language Manual. https: //docs.databricks.com/aws/en/sql/language-manual/functions/ai_query Ac-cessed: 2026-10-06. [19] Databricks. 2026. vector_search Function. Databricks SQL Language Man-ual. https://docs.databricks.com/aws/en/sql/language-manual/functions/ vector_search Accessed: 2026-10-08. [20] Matthijs Douze, Alexandr Guzhva, Chengqi Deng, Jeff Johnson, Gergely Szilvasy, Pierre-Emmanuel Mazaré, Maria Lomeli, Lucas Hosseini, and Hervé Jégou. 2024. The Faiss Library. arXiv:2401.08281 https://arxiv.org/abs/2401.08281 [21] DuckDB Community Extensions. 2026. quackformers: Embedding Functions for DuckDB. https://duckdb.org/community_extensions/extensions/quackformers Accessed: 2026-09-22. [22] DuckDB Labs. 2024. What’s New in the Vector Similarity Search Exten-sion? https://duckdb.org/2024/10/23/whats-new-in-the-vss-extension Ac-cessed: 2026-09-25. [23] DuckDB Labs. 2026. Vector Similarity Search Extension. https://duckdb.org/ docs/current/core_extensions/vss Accessed: 2026-09-03. [24] Peter Eisentraut. 2025. Waiting for SQL:202y: Vectors. http://peter.eisentraut. org/blog/2025/06/24/waiting-for-sql-202y-vectors Accessed: 2026-09-25. [25] Elastic. 2026. Accelerate Dense Vector Indexing with a GPU in Elasticsearch. https://www.elastic.co/docs/solutions/search/vector/gpu-vector-indexing Ac-cessed: 2026-11-25. [26] Rui Fang, Bingsheng He, Mian Lu, Ke Yang, Naga K. Govindaraju, Qiong Luo, and Pedro V. Sander. 2007. GPUQP: Query Co-Processing Using Graphics Processors. In Proceedings of the 2007 ACM SIGMOD International Conference on Management of Data (SIGMOD ’07) . 1061–1063. https://doi.org/10.1145/1247480.1247606 [27] Massimiliano Fasi, Nicholas J. Higham, Mantas Mikaitis, and Srikara Pranesh. 2021. Numerical behavior of NVIDIA tensor cores. PeerJ Computer Science 7(2021), e330. https://doi.org/10.7717/peerj-cs.330 [28] Jianyang Gao and Cheng Long. 2024. RaBitQ: Quantizing High-Dimensional Vectors with a Theoretical Error Bound for Approximate Nearest Neighbor Search. Proceedings of the ACM on Management of Data 2, 3 (2024), 1–27. https://doi.org/10.1145/3654970 [29] Siddharth Gollapudi, Neel Karia, Varun Sivashankar, Ravishankar Krish-naswamy, Nikit Begwani, Swapnil Raz, Yiyong Lin, Yin Zhang, Neelam Ma-hapatro, Premkumar Srinivasan, Amit Singh, and Harsha Vardhan Simhadri. 2023. Filtered-DiskANN: Graph Algorithms for Approximate Nearest Neighbor Search with Filters. In Proceedings of the ACM Web Conference 2023 (WWW ’23) .ACM, 3406–3416. https://doi.org/10.1145/3543507.3583552 [30] Google Cloud. 2026. The AI.GENERATE_EMBEDDING Function – Big-Query. https://docs.cloud.google.com/bigquery/docs/reference/standard-sql/bigqueryml-syntax-ai-generate-embedding Accessed: 2026-09-22. [31] Google Cloud. 2026. Create a ScaNN Index – AlloyDB for PostgreSQL. https: //docs.cloud.google.com/alloydb/docs/ai/create-scann-index Accessed: 2026-09-23. [32] Google Cloud. 2026. Introduction to Embeddings and Vector Search – BigQuery. https://docs.cloud.google.com/bigquery/docs/vector-search-intro Accessed: 2026-09-03. [33] Google Cloud. 2026. Search Functions (VECTOR_SEARCH) – Big-Query. https://docs.cloud.google.com/bigquery/docs/reference/standard-sql/search_functions Accessed: 2026-09-24. [34] Naga K. Govindaraju, Brandon Lloyd, Wei Wang, Ming Lin, and Dinesh Manocha. 2004. Fast Computation of Database Operations Using Graphics Processors. In Proceedings of the 2004 ACM SIGMOD International Conference on Management of Data (SIGMOD ’04) . 215–226. https://doi.org/10.1145/1007568. 1007594 [35] Fabian Groh, Lukas Ruppert, Patrick Wieschollek, and Hendrik P. A. Lensch. 2023. GGNN: Graph-Based GPU Nearest Neighbor Search. IEEE Transactions on Big Data 9, 1 (2023), 267–279. https://doi.org/10.1109/TBDATA.2022.3161156 [36] Bingsheng He, Ke Yang, Rui Fang, Mian Lu, Naga Govindaraju, Qiong Luo, and Pedro Sander. 2008. Relational Joins on Graphics Processors. In Proceedings of the 2008 ACM SIGMOD International Conference on Management of Data (SIGMOD ’08) . 511–524. https://doi.org/10.1145/1376616.1376670 [37] Dong He, Supun Nakandala, Dalitso Banda, Rathijit Sen, Karla Saur, Kwanghyun Park, Carlo Curino, Jesús Camacho-Rodríguez, Konstantinos Karanasos, and Matteo Interlandi. 2022. Query Processing on Tensor Computation Runtimes. 
+
+Proc. VLDB Endow. 15, 11 (2022), 2811–2825. https://doi.org/10.14778/3551793. 3551833 [38] HEAVY.AI. 2026. HeavyDB. https://www.heavy.ai/product/heavydb Accessed: 2026-10-12. [39] Nicholas J. Higham. 2002. Accuracy and Stability of Numerical Algorithms (2nd ed.). SIAM. [40] Zhisheng Hu, Zhifang Li, Junjie Chen, Ke Xu, Yuxuan Li, Chufeng Chen, Rui Chen, Zhe Chen, and Ming-Chang Yang. 2026. SieveIVF: Threshold-Aware IVF Execution for Large-Scale Training Data Deduplication. arXiv:2608.03199 https://arxiv.org/abs/2608.03199 [41] Jui-Ting Huang, Ashish Sharma, Shuying Sun, Li Xia, David Zhang, Philip Pronin, Janani Padmanabhan, Giuseppe Ottaviano, and Linjun Yang. 2020. Embedding-based Retrieval in Facebook Search. In Proceedings of the 26th ACM SIGKDD Conference on Knowledge Discovery and Data Mining (KDD ’20) . 2553– 2561. https://doi.org/10.1145/3394486.3403305 [42] Matteo Interlandi, Nicolas Bruno, Brandon Haynes, Carlo Curino, et al. 2026. CoddSpeed: Hardware Accelerated Query Processing in Microsoft Fabric. In 
+
+Companion of the 2026 International Conference on Management of Data . 359–372. https://doi.org/10.1145/3788853.3803077 [43] Hervé Jégou, Matthijs Douze, and Cordelia Schmid. 2011. Product Quantization for Nearest Neighbor Search. IEEE Transactions on Pattern Analysis and Machine Intelligence 33, 1 (2011), 117–128. https://doi.org/10.1109/TPAMI.2010.57 [44] Zhuoran Ji and Cho-Li Wang. 2022. Efficient Exact K-Nearest Neighbor Graph Construction for Billion-Scale Datasets Using GPUs with Tensor Cores. In 
+
+Proceedings of the 36th ACM International Conference on Supercomputing (ICS ’22) . 1–12. https://doi.org/10.1145/3524059.3532368 [45] Jeff Johnson, Matthijs Douze, and Hervé Jégou. 2021. Billion-Scale Similarity Search with GPUs. IEEE Transactions on Big Data 7, 3 (2021), 535–547. https: //doi.org/10.1109/TBDATA.2019.2921572 [46] Kyoungmin Kim, Lennart Roth, Liang Liang, and Anastasia Ailamaki. 2026. Fast Approximate Vector Joins via Offline-Online Co-Design. arXiv:2603.16360 https://arxiv.org/abs/2603.16360 [47] Younghoon Kim and Kyuseok Shim. 2012. Parallel Top-K Similarity Join Algo-rithms Using MapReduce. In Proceedings of the 28th IEEE International Conference 
+
+> 13
+
+on Data Engineering (ICDE ’12) . 510–521. https://doi.org/10.1109/ICDE.2012.87 [48] Kinetica. 2026. Kinetica. https://www.kinetica.com/ Accessed: 2026-10-12. [49] Kinetica. 2026. Vector Search. https://www.kinetica.com/features/vector-search/ Accessed: 2026-09-28. [50] Masaru Kitsuregawa, Hidehiko Tanaka, and Tohru Moto-oka. 1983. Application of Hash to Data Base Machine and Its Architecture. New Generation Computing 
+
+1, 1 (1983), 63–74. https://doi.org/10.1007/BF03037022 [51] Zihan Liu, Wentao Ni, Jingwen Leng, Yu Feng, Cong Guo, Quan Chen, Chao Li, Minyi Guo, and Yuhao Zhu. 2024. JUNO: Optimizing High-Dimensional Approximate Nearest Neighbour Search with Sparsity-Aware Algorithm and Ray-Tracing Core Mapping. In Proceedings of the 29th ACM International Confer-ence on Architectural Support for Programming Languages and Operating Systems, Volume 2 (ASPLOS ’24) . 549–565. https://doi.org/10.1145/3620665.3640360 [52] Wei Lu, Yanyan Shen, Su Chen, and Beng Chin Ooi. 2012. Efficient Processing of k Nearest Neighbor Joins using MapReduce. Proceedings of the VLDB Endowment 
+
+5, 10 (2012), 1016–1027. https://doi.org/10.14778/2336664.2336674 [53] Vasilis Mageirakos, Joel André, Marko Kabić, Bowen Wu, Yannis Chronis, and Gustavo Alonso. 2026. To GPU or Not to GPU: Vector Search in Relational Engines. arXiv:2605.15957 https://arxiv.org/abs/2605.15957 [54] Yu A. Malkov and D. A. Yashunin. 2020. Efficient and Robust Approximate Nearest Neighbor Search Using Hierarchical Navigable Small World Graphs. 
+
+IEEE Transactions on Pattern Analysis and Machine Intelligence 42, 4 (2020), 824–836. https://doi.org/10.1109/TPAMI.2018.2889473 [55] Stefano Markidis, Steven Wei Der Chien, Erwin Laure, Ivy Bo Peng, and Jeffrey S. Vetter. 2018. NVIDIA Tensor Core Programmability, Performance & Precision. In Proceedings of the 2018 IEEE International Parallel and Distributed Processing Symposium Workshops (IPDPSW ’18) . 522–531. https://doi.org/10.1109/IPDPSW. 2018.00091 [56] Maxxen. 2026. Add NEAREST BY Join Support. DuckDB GitHub Pull Request #24137. https://github.com/duckdb/duckdb/pull/24137 Merged: Jul 28, 2026. Accessed: 2026-09-03. [57] Meta AI. 2026. Guidelines to choose an index. https://github.com/ facebookresearch/faiss/wiki/Guidelines-to-choose-an-index Faiss wiki. Ac-cessed: 2026-10-28. [58] Meta Platforms, Inc. and affiliates. 2026. faiss/contrib/big_batch_search.py. Faiss source code. https://github.com/facebookresearch/faiss/blob/main/contrib/ big_batch_search.py Accessed: 2026-10-28. [59] Microsoft. 2026. AI_GENERATE_EMBEDDINGS (Transact-SQL) – SQL Server. https://learn.microsoft.com/en-us/sql/t-sql/functions/ai-generate-embeddings-transact-sql?view=sql-server-ver17 Accessed: 2026-09-22. [60] Microsoft. 2026. CREATE VECTOR INDEX (Transact-SQL) – SQL Server. https://learn.microsoft.com/en-us/sql/t-sql/statements/create-vector-index-transact-sql?view=sql-server-ver17 Accessed: 2026-09-23. [61] Microsoft. 2026. Vector Data Type – SQL Server. https://learn.microsoft.com/ en-us/sql/t-sql/data-types/vector-data-type?view=sql-server-ver17 Accessed: 2026-09-03. [62] Microsoft. 2026. VECTOR_SEARCH (Transact-SQL) – SQL Server. https://learn.microsoft.com/en-us/sql/t-sql/functions/vector-search-transact-sql?view=sql-server-ver17 Accessed: 2026-09-25. [63] Milvus. 2026. GPU Index Overview – Milvus Documentation. https://milvus. io/docs/gpu-index-overview.md Accessed: 2026-09-23. [64] Corey J Nolet, Divye Gala, Edward Raff, Joe Eaton, Brad Rees, John Zedlewski, and Tim Oates. 2022. GPU semiring primitives for sparse neighborhood methods. 
+
+Proceedings of Machine Learning and Systems 4 (2022), 95–109. [65] NVIDIA Corporation. 2026. cuVS Bench: Reproducible Benchmarks for Vector Search. NVIDIA cuVS Documentation. https://docs.nvidia.com/cuvs/user-guide/benchmarking-guide/cu-vs-bench-tool/introduction Version 26.08, de-fault parameter grids. Accessed: 2026-11-19. [66] NVIDIA Corporation. 2026. Epsilon Neighborhood. NVIDIA cuVS C++ API Ref-erence. https://docs.nvidia.com/cuvs/api-reference/cpp-api-neighbors-epsilon-neighborhood Accessed: 2026-10-14. [67] NVIDIA Corporation. 2026. NeMo Curator: Scalable Data Curation for Gen-erative AI. GitHub repository. https://github.com/NVIDIA-NeMo/Curator Version 1.4.0. Accessed: 2026-11-25. [68] NVIDIA Corporation. 2026. NVIDIA cuDF: GPU-Accelerated Tabular Data Processing. NVIDIA cuDF Documentation. https://docs.nvidia.com/cudf/latest/ Accessed: 2026-11-24. [69] NVIDIA Corporation. 2026. NVIDIA cuVS: A Library for Vector Search on the GPU. NVIDIA cuVS Documentation. https://docs.nvidia.com/cuvs/home Accessed: 2026-09-02. [70] Hiroyuki Ootomo, Akira Naruse, Corey Nolet, Ray Wang, Tamas Feher, and Yong Wang. 2024. CAGRA: Highly Parallel Graph Construction and Approximate Nearest Neighbor Search for GPUs. In Proceedings of the 40th IEEE International Conference on Data Engineering (ICDE ’24) . 4236–4247. https://doi.org/10.1109/ ICDE60146.2024.00323 [71] OpenAI. 2024. New Embedding Models and API Updates. https://openai.com/ blog/new-embedding-models-and-api-updates Accessed: 2026-11-05. [72] Oracle. 2026. Introducing the Vector Index Service. https://blogs.oracle.com/ database/introducing-the-vector-index-service Accessed: 2026-09-28. [73] Oracle. 2026. ML_EMBED_ROW – MySQL HeatWave User Guide. https:// dev.mysql.com/doc/heatwave/en/mys-hwgenai-ml-embed-row.html Accessed: 2026-09-22. [74] Oracle. 2026. Oracle AI Vector Search User’s Guide, 26ai. https://docs.oracle. com/cd/G47991_01/vecse/ Accessed: 2026-11-25. [75] Oracle. 2026. The VECTOR Type – MySQL 9.7 Reference Manual. https: //dev.mysql.com/doc/refman/9.7/en/vector.html Accessed: 2026-09-28. [76] Jinsol Park, Corey J. Nolet, Edward Raff, Tim Oates, and Akira Naruse. 2026. Massive-Scale Out-Of-Core UMAP on the GPU. In Proceedings of Machine Learning and Systems (MLSys) . 1786–1802. [77] Liana Patel, Peter Kraft, Carlos Guestrin, and Matei Zaharia. 2024. ACORN: Per-formant and Predicate-Agnostic Search Over Vector Embeddings and Structured Data. Proc. ACM Manag. Data 2, 3 (2024), 120:1–120:27. [78] pgvector Contributors. 2026. pgvector: Open-Source Vector Similarity Search for Postgres. https://github.com/pgvector/pgvector Accessed: 2026-09-03. [79] pg_vectorize Contributors. 2026. pg_vectorize: Full-Text and Semantic Search on Any Postgres. https://github.com/ChuckHend/pg_vectorize Accessed: 2026-11-25. [80] Pinecone. 2026. Pinecone Documentation. https://docs.pinecone.io/guides/get-started/overview Accessed: 2026-09-03. [81] Qdrant. 2024. dbpedia-entities-openai3-text-embedding-3-large-3072-1M: 1M OpenAI Embeddings of DBpedia Entities. Hugging Face dataset. https://huggingface.co/datasets/Qdrant/dbpedia-entities-openai3-text-embedding-3-large-3072-1M Accessed: 2026-11-05. [82] Zero Qu, Alexis Schlomer, Akash Nayar, Yingyi Bu, and Sergei Tsarev. 2026. NEAREST BY Join: Scaling Vector Search in Databricks Runtime. Databricks Blog. https://www.databricks.com/blog/nearest-join-scaling-vector-search-databricks-runtime Accessed: 2026-10-06. [83] Mark Raasveldt and Hannes Mühleisen. 2019. DuckDB: an Embeddable Analyti-cal Database. In Proceedings of the 2019 International Conference on Management of Data (SIGMOD ’19) . 1981–1984. https://doi.org/10.1145/3299869.3320212 [84] Douglas Rolins Santana, Paulo Henrique Santos Lima, and Leonardo Andrade Ribeiro. 2025. EM-Join: Efficient Entity Matching Using Embedding-Based Similarity Join. In Proceedings of the 27th International Conference on Enterprise Information Systems (ICEIS 2025) , Vol. 1. 402–409. https://doi.org/10.5220/ 0013483700003929 [85] Douglas Rolins de Santana and Leonardo Andrade Ribeiro. 2023. Approximate Similarity Joins over Dense Vector Embeddings. In Anais do Simpósio Brasileiro de Banco de Dados (SBBD) . SBC, 51–62. https://sol.sbc.org.br/index.php/sbbd/ article/view/25516 [86] Kyuseok Shim, Ramakrishnan Srikant, and Rakesh Agrawal. 1997. High-Dimensional Similarity Joins. In Proceedings of the 13th International Conference on Data Engineering (ICDE ’97) . 301–311. https://doi.org/10.1109/ICDE.1997. 581814 [87] Yasin N. Silva, Walid G. Aref, and Mohamed H. Ali. 2010. The Similarity Join Database Operator. In Proceedings of the 26th IEEE International Conference on Data Engineering (ICDE ’10) . 892–903. https://doi.org/10.1109/ICDE.2010. 5447873 [88] Snowflake. 2026. AI_EMBED – Snowflake Documentation. https://docs. snowflake.com/en/sql-reference/functions/ai_embed Accessed: 2026-09-22. [89] Snowflake. 2026. Vector Data Types. https://docs.snowflake.com/en/sql-reference/data-types-vector Accessed: 2026-09-03. [90] Michael Stonebraker and Andrew Pavlo. 2024. What Goes Around Comes Around... And Around... SIGMOD Record 53, 2 (2024), 21–37. https://doi.org/10. 1145/3685980.3685984 [91] Bing Tian, Haikun Liu, Yuhang Tang, Shihai Xiao, Zhuohui Duan, Xiaofei Liao, Hai Jin, Xuecang Zhang, Junhua Zhu, and Yu Zhang. 2025. Towards High-throughput and Low-latency Billion-scale Vector Search via CPU/GPU Collaborative Filtering and Re-ranking. In 23rd USENIX Conference on File and Storage Technologies (FAST ’25) . 171–185. https://www.usenix.org/conference/ fast25/presentation/tian-bing [92] Karthik Venkatasubba, Saim Khan, Somesh Singh, Harsha Vardhan Simhadri, and Jyothi Vedurada. 2025. BANG: Billion-Scale Approximate Nearest Neigh-bour Search Using a Single GPU. IEEE Transactions on Big Data 11, 6 (2025), 3142–3157. https://doi.org/10.1109/TBDATA.2025.3581085 [93] Navneet Verma, Corey Nolet, Kshitiz Gupta, Dylan Tong, Nathan Stephens, and Vamshi Vijay Nakkirtha. 2025. GPU-Accelerated Vector Search in OpenSearch: A New Frontier. https://opensearch.org/blog/gpu-accelerated-vector-search-opensearch-new-frontier/ Accessed: 2026-09-23. [94] Jizhe Wang, Pipei Huang, Huan Zhao, Zhibo Zhang, Binqiang Zhao, and Dik Lun Lee. 2018. Billion-scale Commodity Embedding for E-commerce Recommendation in Alibaba. In Proceedings of the 24th ACM SIGKDD Interna-tional Conference on Knowledge Discovery & Data Mining (KDD ’18) . 839–848. https://doi.org/10.1145/3219819.3219869 [95] Jianguo Wang, Xiaomeng Yi, Rentong Guo, Hai Jin, Peng Xu, Shengjun Li, Xiangyu Wang, Xiangzhou Guo, Chengming Li, Xiaohai Xu, Kun Yu, Yuxing 
+
+> 14
+
+Yuan, Yinghao Zou, Jiquan Long, Yudong Cai, Zhenxiang Li, Zhifeng Zhang, Yihua Mo, Jun Gu, Ruiyi Jiang, Yi Wei, and Charles Xie. 2021. Milvus: A Purpose-Built Vector Data Management System. In Proceedings of the 2021 International Conference on Management of Data (SIGMOD ’21) . 2614–2627. https://doi.org/10.1145/3448016.3457550 [96] Roger Weber, Hans-Jörg Schek, and Stephen Blott. 1998. A Quantitative Analysis and Performance Study for Similarity-Search Methods in High-Dimensional Spaces. In Proceedings of the 24th International Conference on Very Large Data Bases (VLDB ’98) . 194–205. [97] Chenyi Xia, Hongjun Lu, Beng Chin Ooi, and Jing Hu. 2004. Gorder: An Efficient Method for KNN Join Processing. In Proceedings of the 30th International Conference on Very Large Data Bases (VLDB ’04) . 756–767. https://doi.org/10. 1016/B978-012088469-8.50067-X [98] Chuan Xiao, Wei Wang, Xuemin Lin, and Haichuan Shang. 2009. Top-k Set Similarity Joins. In Proceedings of the 25th IEEE International Conference on Data Engineering (ICDE ’09) . 916–927. https://doi.org/10.1109/ICDE.2009.111 [99] Dong Xie, Feifei Li, Bin Yao, Gefei Li, Liang Zhou, and Minyi Guo. 2016. Simba: Efficient In-Memory Spatial Analytics. In Proceedings of the 2016 International Conference on Management of Data (SIGMOD ’16) . 1071–1085. https://doi.org/ 10.1145/2882903.2915237 [100] Jiadong Xie, Jeffrey Xu Yu, and Yingfan Liu. 2025. Fast Approximate Similarity Join in Vector Databases. Proceedings of the ACM on Management of Data 3, 3 (2025), 1–26. https://doi.org/10.1145/3725403 [101] Lee Xiong, Chenyan Xiong, Ye Li, Kwok-Fung Tang, Jialin Liu, Paul N. Bennett, Junaid Ahmed, and Arnold Overwijk. 2021. Approximate Nearest Neighbor Neg-ative Contrastive Learning for Dense Text Retrieval. In International Conference on Learning Representations (ICLR ’21) . https://arxiv.org/abs/2007.00808 [102] Bobbi Yogatama, Yifei Yang, Kevin Kristensen, Devesh Sarda, Abigale Kim, Adrian Cockcroft, Yu Teng, Joshua Patterson, Gregory Kimball, Wes McKinney, Weiwei Gong, and Xiangyao Yu. 2026. Rethinking Analytical Processing in the GPU Era. In Proceedings of the 16th Conference on Innovative Data Systems Research (Chaminade, USA) (CIDR ’26) . https://arxiv.org/abs/2508.04701 [103] Qianxi Zhang, Shuotao Xu, Qi Chen, Guoxin Sui, Jiadong Xie, Zhizhen Cai, Yaoqi Chen, Yinxuan He, Yuqing Yang, Fan Yang, Mao Yang, and Lidong Zhou. 2023. VBASE: Unifying Online Vector Similarity Search and Relational Queries via Relaxed Monotonicity. In 17th USENIX Symposium on Operating Systems Design and Implementation (OSDI ’23) . 377–395. https://www.usenix.org/conference/ osdi23/presentation/zhang-qianxi [104] Yunan Zhang, Shige Liu, and Jianguo Wang. 2024. Are There Fundamental Limitations in Supporting Vector Data Management in Relational Databases? A Case Study of PostgreSQL. In Proceedings of the 40th IEEE International Con-ference on Data Engineering (ICDE ’24) . 3640–3653. https://doi.org/10.1109/ ICDE60146.2024.00280 [105] Zili Zhang, Fangyue Liu, Gang Huang, Xuanzhe Liu, and Xin Jin. 2024. Fast Vector Query Processing for Large Datasets Beyond GPU Memory with Re-ordered Pipelining. In 21st USENIX Symposium on Networked Systems Design and Implementation (NSDI ’24) . 23–40. https://www.usenix.org/conference/ nsdi24/presentation/zhang-zili-pipelining [106] Weijie Zhao, Shulong Tan, and Ping Li. 2020. SONG: Approximate Nearest Neighbor Search on GPU. In Proceedings of the 36th IEEE International Conference on Data Engineering (ICDE ’20) . 1033–1044. https://doi.org/10.1109/ICDE48307. 2020.00094 [107] Zilliz. 2026. VectorDBBench: A Benchmark Tool for VectorDB. https://github. com/zilliztech/VectorDBBench Accessed: 2026-11-05. 
+
+> 15
+
+## A VEC-H STATEMENTS 
+
+Listings 1–8 give the eight statements of Section 6.5, as we ran them on Sirius. DuckDB ran QF, J1 and J2 in equivalent rewritten forms, which are faster for it; the artifact repository 2 lists them. They read the Vec-H data [53]: the TPC-H tables, reviews_v (product reviews with a text embedding) and images_main (part images with an image embedding). The clauses that express the vector join have been highlighted. 
+
+SELECT count (*) AS reviews, sum (n) AS pairs 
+
+FROM (SELECT l.rv_reviewkey, count (*) AS n
+
+FROM (SELECT * FROM reviews_v 
+
+WHERE rv_rating = 1 
+
+AND rv_helpful_vote >= 50) l 
+
+JOIN reviews_v r 
+
+ON array_cosine_similarity( l.rv_embedding, r.rv_embedding) >= 0.9 
+
+WHERE r.rv_rating = 5 
+
+AND l.rv_custkey <> r.rv_custkey 
+
+GROUP BY l.rv_reviewkey); 
+
+Listing 1: QF (threshold join): 1-star reviews with at least 50 helpful votes, matched to other customers’ 5-star reviews. 
+
+SELECT p.p_brand, count (*) AS matches, round( avg (m.sim), 4) AS mean_sim 
+
+FROM (SELECT r.rv_reviewkey, r.rv_embedding 
+
+FROM reviews_v r 
+
+JOIN part p ON r.rv_partkey = p.p_partkey 
+
+WHERE p.p_brand = 'Brand#13' 
+
+AND p.p_container = 'SM DRUM') q, 
+
+LATERAL (SELECT r2.rv_partkey, array_cosine_similarity( q.rv_embedding, r2.rv_embedding) AS sim 
+
+FROM reviews_v r2 
+
+ORDER BY sim DESC LIMIT 5) m 
+
+JOIN part p ON m.rv_partkey = p.p_partkey 
+
+WHERE p.p_brand <> 'Brand#13' 
+
+GROUP BY p.p_brand 
+
+ORDER BY matches DESC , p.p_brand LIMIT 5; 
+
+Listing 2: QJ (per-row top-5 join): the nearest reviews of each review of one brand’s parts, counted by the other brands they hit. 
+
+SELECT c.c_name, count (*) AS recs 
+
+FROM (SELECT r.rv_reviewkey, r.rv_embedding, r.rv_custkey 
+
+FROM reviews_v r 
+
+JOIN customer c ON r.rv_custkey = c.c_custkey 
+
+JOIN nation n ON c.c_nationkey = n.n_nationkey 
+
+WHERE n.n_name = 'GERMANY' 
+
+AND c.c_mktsegment = 'AUTOMOBILE' 
+
+AND r.rv_rating <= 2 
+
+AND r.rv_helpful_vote >= 1) q, 
+
+LATERAL (SELECT r2.rv_partkey, r2.rv_custkey, r2.rv_rating, array_cosine_similarity( q.rv_embedding, r2.rv_embedding) AS sim 
+
+FROM reviews_v r2 
+
+ORDER BY sim DESC LIMIT 10) m 
+
+JOIN customer c ON c.c_custkey = q.rv_custkey 
+
+WHERE m.rv_rating = 5 
+
+AND q.rv_custkey <> m.rv_custkey 
+
+AND NOT EXISTS (
+
+SELECT 1 FROM orders o 
+
+JOIN lineitem l ON o.o_orderkey = l.l_orderkey 
+
+WHERE o.o_custkey = q.rv_custkey 
+
+AND l.l_partkey = m.rv_partkey) 
+
+GROUP BY c.c_name 
+
+> 2
+
+https://github.com/ducndh/sirius/tree/vldb2027-submission/vldb2027-artifact 
+
+ORDER BY recs DESC , c.c_name LIMIT 5; 
+
+Listing 3: QE (per-row top-10 join): recommendations for low-rated reviews of one customer segment, keeping 5-star matches for parts the customer never ordered. 
+
+SELECT count (*) AS pairs 
+
+FROM images_main a JOIN images_main b 
+
+ON array_cosine_similarity( a.i_embedding, b.i_embedding) >= 0.95 
+
+WHERE a.i_partkey <> b.i_partkey; 
+
+Listing 4: J1 (threshold join): an image self-join over different parts. 
+
+WITH rev AS (
+
+SELECT l_suppkey AS s, 
+
+sum (l_extendedprice*(1-l_discount)) AS r
+
+FROM lineitem 
+
+WHERE l_shipdate >= DATE '1996-01-01' 
+
+AND l_shipdate < DATE '1996-04-01' 
+
+GROUP BY 1 ORDER BY r DESC LIMIT 10), bal AS (SELECT s_suppkey AS s FROM supplier 
+
+ORDER BY s_acctbal DESC LIMIT 10), lhs AS (SELECT rv_reviewkey, rv_embedding 
+
+FROM reviews_v WHERE rv_partkey IN (
+
+SELECT ps_partkey FROM partsupp 
+
+WHERE ps_suppkey IN (SELECT s FROM rev))), rhs AS (SELECT rv_reviewkey, rv_embedding 
+
+FROM reviews_v WHERE rv_partkey IN (
+
+SELECT ps_partkey FROM partsupp 
+
+WHERE ps_suppkey IN (SELECT s FROM bal))) 
+
+SELECT count (*) AS matched_reviews, round( avg (sim), 4) AS avg_sim, 
+
+sum (CASE WHEN sim >= 0.9 THEN 1 ELSE 0 END )
+
+AS near_identical 
+
+FROM lhs, LATERAL (
+
+SELECT array_cosine_similarity( lhs.rv_embedding, rhs.rv_embedding) AS sim 
+
+FROM rhs ORDER BY sim DESC LIMIT 1) t; 
+
+Listing 5: J2 (per-row top-1 join): from the reviews of the top-revenue suppliers’ parts to the reviews of the top-balance suppliers’ parts. 
+
+SELECT count (*) AS recs 
+
+FROM (SELECT rv_reviewkey, rv_embedding, rv_custkey 
+
+FROM reviews_v WHERE rv_custkey IN (
+
+SELECT c_custkey FROM customer 
+
+JOIN nation ON c_nationkey = n_nationkey 
+
+WHERE n_name = 'GERMANY')) q, 
+
+LATERAL (SELECT r2.rv_partkey, r2.rv_custkey, array_cosine_similarity( q.rv_embedding, r2.rv_embedding) AS sim 
+
+FROM reviews_v r2 
+
+ORDER BY sim DESC LIMIT 5) m 
+
+WHERE q.rv_custkey <> m.rv_custkey 
+
+AND NOT EXISTS (
+
+SELECT 1 FROM orders o 
+
+JOIN lineitem l ON o.o_orderkey = l.l_orderkey 
+
+WHERE o.o_custkey = q.rv_custkey 
+
+AND l.l_partkey = m.rv_partkey); 
+
+Listing 6: J3 (per-row top-5 join): recommendations for the reviews of one nation’s customers, minus their own reviews and the parts they already ordered. 
+
+WITH ... -- rev, bal, lhs, rhs as in J2 
+
+SELECT lhs.rv_reviewkey AS l, rhs.rv_reviewkey AS r, array_cosine_distance( lhs.rv_embedding, rhs.rv_embedding) AS d     
+
+> 16 FROM lhs, rhs ORDER BY dLIMIT 100;
+
+Listing 7: J4 (global top-100 join): the nearest pairs over J2’s two inputs, with J2’s WITH clause.                
+
+> SELECT count (*) AS pairs
+> FROM images_main a
+> JOIN part pa ON a.i_partkey = pa.p_partkey
+> JOIN images_main b
+> ON array_cosine_similarity( a.i_embedding, b.i_embedding) >= 0.9
+> JOIN part pb ON b.i_partkey = pb.p_partkey
+> WHERE a.i_partkey <> b.i_partkey
+> AND pb.p_retailprice
+> BETWEEN pa.p_retailprice * 0.99
+> AND pa.p_retailprice * 1.01;
+
+Listing 8: QB (threshold join): an image join for parts priced within 1% of each other. 
+
+## B EXACTNESS OF THE IN-GPU JOIN 
+
+Section 3.4 states that filtering on quantized vectors never removes a pair of the answer. This appendix explains why, for FP16 vectors and Euclidean distance. Two things separate the distance of two quantized vectors from the distance of the two vectors: the quan-tized vectors are rounded copies of the vectors (Section B.1), and the GPU rounds its arithmetic (Section B.2). The widened threshold 
+
+𝐿 ′ 
+
+> 𝑟
+
+has one term for each. Section B.3 then goes from one kernel call to a whole join, Section B.4 covers the other precisions and metrics, and Section B.5 states what the guarantee assumes. Throughout, the distance 𝛿 (𝑟, 𝑠 ) is the squared distance that Sirius computes in FP32 from the two rows. It is the value a join returns, so it defines the answer. The quantized distance 𝛿 (𝑟 ′, 𝑠 ′) is what the GEMM computes from the two quantized vectors. The kernel keeps a pair when its quantized distance is at most the widened threshold 𝐿 ′ 
+
+> 𝑟
+
+. The claim of Section 3.4 is that a pair of the answer always passes this test: Lemma B.1. For FP16 vectors, if 𝛿 (𝑟, 𝑠 ) ≤ 𝐿 𝑟 , then 𝛿 (𝑟 ′, 𝑠 ′) ≤ 𝐿 ′ 
+
+> 𝑟
+
+,where 
+
+𝐿 ′ 
+
+> 𝑟
+
+=
+
+ √︁ 𝐿 𝑟 + 𝑒 𝑟 + 𝑒 
+
+|{z} 
+
+> (1) quantization
+
+2 + 𝜂 𝑟 
+
+|{z} 
+
+> (2) rounding
+
+  1 + 2−20 | {z }
+
+> (3) the threshold itself
+
+and 𝜂 𝑟 = 2𝑑 2−24 𝑁 2 
+
+> 𝑟
+
+, with 𝑁 𝑟 = ∥𝑟 ′ ∥ + max 𝑠 ∈𝑆 ∥𝑠 ′ ∥.
+
+The threshold adds three things to 𝐿 𝑟 , one for each way the quantized distance of a pair can come out larger than its distance. (1) The quantized vectors are not the original vectors: 𝑒 𝑟 and 𝑒 say how far a quantized vector can be from its original. (2) The GPU rounds its arithmetic: 𝜂 𝑟 is at least the sum of all the rounding errors that matter. (3) Sirius computes 𝐿 ′ 
+
+> 𝑟
+
+itself in FP32, with a few operations that round as well; multiplying by 1 + 2−20 makes sure the computed threshold is not below the formula. Section 3.4 writes (3) as part of 𝜂 𝑟 . Sections B.1 and B.2 show that (1) and (2) are large enough, which proves the lemma. 
+
+Example. Take vectors of unit length with 1,024 dimensions and a threshold of 𝐿 𝑟 = 0.5. (1) FP16 keeps 11 bits of each dimen-sion, so 𝑒 𝑟 + 𝑒 ≤ 2 · 2−11 ≈ 0.001, which raises the threshold to 
+
+(√0.5 + 0.001 )2 ≈ 0.5014. (2) Two unit vectors give 𝑁 𝑟 = 2, so           
+
+> 𝑒 𝑟
+> 𝑒
+> ∥𝑟 −𝑠 ∥∥𝑟 ′−𝑠 ′∥
+> 𝑟 𝑠 𝑟 ′𝑠 ′
+
+Figure 12: A quantized vector lies within its quantization error of its vector, so two quantized vectors are at most 𝑒 𝑟 + 𝑒 
+
+farther apart than their vectors. 
+
+𝜂 𝑟 = 2 · 1,024 · 2−24 · 22 ≈ 0.0005, which raises it to 0 .5019. (3) The last factor changes the seventh digit. The filter thus compares quantized distances with about 0 .502 instead of 0 .5: the threshold is less than half a percent wider. A pair that passes only because of the widening costs one extra FP32 distance; how many such pairs there are depends on how many lie that close to the threshold. 
+
+## B.1 The Quantization Error 
+
+A quantized vector is a slightly moved copy of the original: 𝑟 ′ is within 𝑒 𝑟 of 𝑟 , and 𝑠 ′ is within 𝑒 of 𝑠 , the largest quantization error on the build side (Figure 12). Moving the two ends of a pair can lengthen it by at most the two moves together, which is the triangle inequality: 
+
+∥𝑟 ′ − 𝑠 ′ ∥ ≤ ∥𝑟 − 𝑠 ∥ + 𝑒 𝑟 + 𝑒. 
+
+A pair within the threshold has ∥𝑟 − 𝑠 ∥ ≤ √𝐿 𝑟 , so its quantized vectors are at a squared distance of at most (√𝐿 𝑟 + 𝑒 𝑟 + 𝑒 )2. This is the first term of 𝐿 ′ 
+
+> 𝑟
+
+, and with exact arithmetic it would be the whole threshold. 
+
+## B.2 The Rounding of the GPU 
+
+The GPU rounds the result of every FP32 operation, so three num-bers in the argument above are slightly off: 
+
+• the quantized distance, which the GEMM computes with 𝑑 
+
+additions per pair; 
+
+• the distance 𝛿 (𝑟, 𝑠 ) itself: the answer is defined by a value that Sirius computes in FP32, not by the exact ∥𝑟 − 𝑠 ∥2;
+
+• the quantization errors 𝑒 𝑟 and 𝑒 , which Sirius also computes in FP32 when it builds the quantized vectors. The term 𝜂 𝑟 is a budget that covers these errors together. 
+
+Why 𝜂 𝑟 depends on the norms. One FP32 operation is off by at most 𝑢 = 2−24 of its result. A sum of 𝑑 products, such as the dot product 𝑟 ′ · 𝑠 ′ inside the GEMM, is off by at most about 𝑑 𝑢 times the size of its terms [39], and the terms of 𝑟 ′ · 𝑠 ′ are as large as the two norms multiplied, however close 𝑟 ′ and 𝑠 ′ are. A rounding error is therefore measured against the norms of the vectors, not against their distance. With the largest norms a pair of 𝑟 can have, 
+
+𝑁 𝑟 = ∥𝑟 ′ ∥ + max 𝑠 ∈𝑆 ∥𝑠 ′ ∥, the textbook bound on the rounding error of a quantized distance is 𝑑 𝑢 𝑁 2 
+
+> 𝑟
+
+.
+
+Why twice the textbook bound. The textbook bound assumes that every addition rounds to the nearest FP32 value, and it covers only the GEMM. Two things go beyond it. First, tensor cores do not round to nearest: they truncate their partial sums, and under the model that Fasi et al. measured [27] the error of the GEMM is at most 1 .25 𝑑 𝑢 𝑁 2 
+
+> 𝑟
+
+. Second, the other rounded numbers add their 
+
+> 17
+
+own errors: the distance 𝛿 (𝑟, 𝑠 ), the quantization errors, and the norms inside the quantized distance. These are computed on the GPU’s ordinary cores, which sum a row in 32 parallel chains, so a term passes through about 𝑑 /32 additions instead of 𝑑 ; by the standard analysis of such sums [39], together they add at most 
+
+(0.1 𝑑 + 8.4) 𝑢 𝑁 2 
+
+> 𝑟
+
+beyond what (3) already absorbs. Sirius therefore sets the budget to twice the textbook bound, 𝜂 𝑟 = 2𝑑 𝑢 𝑁 2 
+
+> 𝑟
+
+, which is above the sum of the two, (1.35 𝑑 + 8.4) 𝑢 𝑁 2 
+
+> 𝑟
+
+, whenever 𝑑 ≥ 13; FP16 vectors exist only for widths that are multiples of 16, so the budget is enough for all of them. This completes the argument for Lemma B.1. With exact values, the quantized vectors of a pair of the answer are at a squared distance of at most (√𝐿 𝑟 + 𝑒 𝑟 + 𝑒 )2 (Section B.1), and the values that the GPU computes differ from the exact ones by less than 𝜂 𝑟 
+
+in total. 
+
+## B.3 From One Kernel Call to the Join 
+
+Lemma B.1 is about one kernel call. A join makes many calls, and Theorem B.2 states what follows for each mode; the paragraphs after it give the reason for each. Theorem B.2. Under the assumptions of Section B.5, a threshold join returns exactly the pairs with 𝛿 (𝑟, 𝑠 ) ≤ 𝐿 𝑟 ; a per-row top-𝑘 join returns, for every probe row, 𝑘 build rows with the 𝑘 smallest 𝛿 (𝑟, 𝑠 );and a global top-𝑘 join returns the 𝑘 pairs with the smallest 𝛿 (𝑟, 𝑠 ).Ties at the 𝑘 -th distance are broken arbitrarily. Threshold join. A threshold join passes the same 𝐿 𝑟 to every kernel call, so Lemma B.1 applies directly: no pair of the answer is filtered out. The filter may keep pairs outside the answer, so Sirius computes 𝛿 (𝑟, 𝑠 ) for every pair that passes and returns only those within 𝐿 𝑟 . (When the query does not return distances, Sirius skips this computation for a pair whose quantized distance is below 𝐿 𝑟 
+
+by the same widening, which proves the pair is in the answer.) 
+
+Per-row top-𝑘 join. A top-𝑘 join lowers 𝐿 𝑟 between kernel calls as it finds closer pairs (Section 4.2). This is safe as long as 𝐿 𝑟 never falls below the true 𝑘 -th smallest distance of 𝑟 , because then Lemma B.1 still protects the 𝑘 nearest pairs. Sirius lowers 𝐿 𝑟 only to a value that 𝑘 pairs of 𝑟 are known to be within; if 𝑘 pairs are within 𝐿 𝑟 ,the 𝑘 -th nearest pair is too. A pair is known to be within a value in one of two ways. Either its distance has been computed, or only its quantized distance 𝑐 is known, and then the argument of Lemma B.1 read in the other direction bounds its distance: 
+
+𝛿 (𝑟, 𝑠 ) ≤  √𝑐 + 𝜂 𝑟 + 𝑒 𝑟 + 𝑒 2  1 + 2−20 .
+
+The 𝑘 nearest pairs of 𝑟 therefore pass every filter, and the final selection keeps the 𝑘 smallest computed distances. (If the kernel’s output buffer overflows, the call is run again, so no pair is lost there.) 
+
+Global top-𝑘 join. Each of the 𝑘 nearest pairs overall is among the 𝑘 nearest of its probe row, so a global top-𝑘 join is a per-row top-𝑘 join followed by one more selection. The approximate join of Section 5 runs the same kernel on each partition, so it returns, for every probe row, the exact top 𝑘 among the build rows of the partitions it visits. Its only approximation is which partitions it visits. 
+
+## B.4 Other Precisions and Metrics 
+
+The other cases keep both parts of the argument, the quantization error and the rounding budget; only the terms change. 
+
+INT8 vectors. An INT8 vector stores each dimension as a whole number of steps of one size 𝜎 , after a rotation of the vector. The GEMM multiplies and adds these integers, which is exact, so the rounding budget 𝜂 𝑟 disappears. Its result counts squared steps, so the threshold is converted to the same unit: 𝐿 ′ 
+
+> 𝑟
+
+= (√𝐿 𝑟 + 𝑒 𝑟 +
+
+𝑒 )2/𝜎 2, times 1 + 2−20 as before. The one new rounding is in the rotation, which is computed in FP32; Sirius adds a bound on it to each recorded quantization error. 
+
+Inner product. An inner product is not a length, so there is no triangle inequality, but the same idea works on the product directly. Replacing one vector at a time, 
+
+𝑟 ′ · 𝑠 ′ − 𝑟 · 𝑠 = 𝑟 ′ · ( 𝑠 ′ − 𝑠 ) + ( 𝑟 ′ − 𝑟 ) · 𝑠, 
+
+and each term is at most a norm times a quantization error, so 
+
+|𝑟 ′ · 𝑠 ′ − 𝑟 · 𝑠 | ≤ ∥ 𝑟 ′ ∥ 𝑒 + 𝑒 𝑟 ∥𝑠 ∥. The threshold is widened by this amount, plus a rounding budget of the same form as 𝜂 𝑟 .
+
+Cosine. For vectors of unit length, ∥𝑟 − 𝑠 ∥2 = 2 − 2 cos (𝑟, 𝑠 ), so a cosine join is a Euclidean join over the normalized rows. Sirius normalizes every row in FP32 and runs that join; 𝛿 is defined on the normalized rows. 
+
+## B.5 Assumptions and Scope 
+
+Arithmetic. The guarantee assumes that FP32 operations on the GPU’s ordinary cores follow IEEE 754 and round to nearest, which NVIDIA documents, and that the tensor cores follow the model of Fasi et al. [27], which NVIDIA does not document: products of FP16 values are exact, and they are added in blocks of at least four with truncation. Fasi et al. measured this on three other GPUs. We probed the A5000 in the same way, both the tensor-core instruction of our kernel and the cuBLAS FP16 GEMM. Both fit the model with blocks of eight, for a constant of 1.125 in place of the 1.25 of Section B.2, and the largest error we observed over random and adversarial inputs corresponds to a constant of 0.18. The guarantee therefore rests on a measured model of the hardware, and another GPU needs its own probe before it is claimed there. The budget leaves room for a GPU that is somewhat worse: Lemma B.1 holds for any constant up to 1.4. 
+
+Inputs. The bounds hold when FP32 neither overflows nor un-derflows on the way. Sirius checks the conditions that ensure this: every dimension is finite; every row norm is below 65,504, FP16’s largest value; no nonzero dimension of a quantized row is below 2−63 in magnitude; not every build row is within √𝑑 2−14 of the origin; and for cosine, no row is zero. Where a check fails, Sirius uses the FP32 kernel or refuses the quantized vectors; a zero row in a cosine join is an error. 
+
+Limitations. Two paths of Sirius are outside the guarantee, and the evaluation uses neither. First, when the build side is larger than host memory, the approximate join builds the quantized vectors while it scans the rows and skips the last two input checks, so the guarantee does not extend to inputs with extremely small values there. Second, an approximate join over partitions that the user 
+
+> 18
+
+chose to store in FP32 returns the GEMM’s values as distances, without computing 𝛿 (𝑟, 𝑠 ).
