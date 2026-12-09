@@ -48,17 +48,17 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-08</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-09</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">共 19 篇</strong>
+    <strong class="dpr-home-dashboard-count">共 23 篇</strong>
   </div>
   <dl class="dpr-home-dashboard-stats">
     <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>1 次</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>6</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>13</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>9</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>14</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-08 06:33:07 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-09 04:11:13 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,9 +69,9 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日共筛出19篇（精读6、速读13），重点在端侧RAG与LLM Agent记忆机制。</p>
-<p>最值得看的是9.0分的《EdgeVDB：324 KB、亚毫秒级端侧RAG向量库》，以及8.0分、受海马体-新皮层启发的稀疏-稠密记忆自组织方案Nomi-Mem。</p>
-<p>普通读者可先精读EdgeVDB以判断端侧RAG的落地边界，再速览ORGWorld等Agent协作评测，快速建立全局认识。</p>
+<p>今日筛读 23 篇论文，其中精读 9 篇、速读 14 篇，重点聚焦智能体评估与向量检索增强。</p>
+<p>最值得看的是两篇 9.0 分工作：TIGER 用图增强和查询自适应搜索处理 OOD 向量查询，以及从失败角度系统评估智能体系统。</p>
+<p>普通读者可先读这两篇精读，再按兴趣补看智能体记忆混合检索、实时世界操作与科研智能体等速读方向。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -80,12 +80,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">精读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">6 篇</strong>
+    <strong class="dpr-home-dashboard-count">9 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="EdgeVDB: A 324 KB Vector Database for Sub-Millisecond On-Device RAG">EdgeVDB: A 324 KB Vector Database for Sub-Millisecond On-Device RAG</span></li><li><span class="dpr-home-dashboard-paper-title" title="Nomi-Mem: Hippocampus-Neocortex-Inspired Sparse-Dense Memory Self-Organization for LLM Agents">Nomi-Mem: Hippocampus-Neocortex-Inspired Sparse-Dense Memory Self-Organization for LLM Agents</span></li><li><span class="dpr-home-dashboard-paper-title" title="EBM: Evolving Belief Memory for Continual Learning Agents">EBM: Evolving Belief Memory for Continual Learning Agents</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="TIGER: Traversal-Informed Graph Enhancement with Query-Adaptive Search for OOD Vector Queries">TIGER: Traversal-Informed Graph Enhancement with Query-Adaptive Search for OOD Vector Queries</span></li><li><span class="dpr-home-dashboard-paper-title" title="When Do Agents Go Wrong: A Failure-Centric Evaluation of Agentic Systems">When Do Agents Go Wrong: A Failure-Centric Evaluation of Agentic Systems</span></li><li><span class="dpr-home-dashboard-paper-title" title="TriviumDB: Resource-Bounded Embedded Vector, Graph, and Document Storage for Agentic Data Engineering">TriviumDB: Resource-Bounded Embedded Vector, Graph, and Document Storage for Agentic Data Engineering</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-bench <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent <strong>2</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-bench <strong>4</strong></span><span class="dpr-home-dashboard-tag">agent <strong>2</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>2</strong></span><span class="dpr-home-dashboard-tag">ann-graph <strong>1</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -93,12 +93,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">速读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">13 篇</strong>
+    <strong class="dpr-home-dashboard-count">14 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="ORGWorld: Benchmarking AI Agents as Collaborative Coworkers in Realistic Company Environments">ORGWorld: Benchmarking AI Agents as Collaborative Coworkers in Realistic Company Environments</span></li><li><span class="dpr-home-dashboard-paper-title" title="Bit-Aware Scaling Laws for Memory-Bounded Dense Retrieval">Bit-Aware Scaling Laws for Memory-Bounded Dense Retrieval</span></li><li><span class="dpr-home-dashboard-paper-title" title="SPHENE: Rethinking Oblivious ANN Indexes with Differential Privacy">SPHENE: Rethinking Oblivious ANN Indexes with Differential Privacy</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Threshold-able Hybrid Search on Metadata and Text with Applications to Agentic Memory Stores in Security">Threshold-able Hybrid Search on Metadata and Text with Applications to Agentic Memory Stores in Security</span></li><li><span class="dpr-home-dashboard-paper-title" title="LiveWorldBench: Can Frontier Agents Operate in Live and Real-time Worlds?">LiveWorldBench: Can Frontier Agents Operate in Live and Real-time Worlds?</span></li><li><span class="dpr-home-dashboard-paper-title" title="ResearchWorld: Evaluating and Improving AI Research Agents">ResearchWorld: Evaluating and Improving AI Research Agents</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-bench <strong>4</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>3</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent <strong>2</strong></span><span class="dpr-home-dashboard-tag">vq-ann <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-bench <strong>8</strong></span><span class="dpr-home-dashboard-tag">agent <strong>4</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>2</strong></span></div>
 </section>
 </div>
 

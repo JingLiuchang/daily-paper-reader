@@ -1,0 +1,649 @@
+Title: TriviumDB: Resource-Bounded Embedded Vector, Graph, and Document Storage for Agentic Data Engineering
+
+URL Source: https://arxiv.org/pdf/2612.11517v1
+
+Published Time: Tue, 08 Dec 2026 06:54:54 GMT
+
+Number of Pages: 12
+
+Markdown Content:
+TRIVIUMDB 1
+
+# TRIVIUM DB: Resource-Bounded Embedded Vector, Graph, and Document Storage for Agentic Data Engineering 
+
+Wenxuan Xiao, Xu Cao, and Chengcheng Li 
+
+Abstract —Long-running autonomous agents maintain evolving memory across dense embeddings, document attributes, sparse text, and entity-relationship graphs. When an application coordinates separate vector, document, and graph stores, each retrieval stage crosses an API boundary and each store manages its own recovery and memory budget. We present T RIVIUM DB, an embedded Rust storage engine that unifies vector, graph, sparse-text, and document storage under a single NodeId identity, a shared write-ahead log, and a 64 KiB-aligned index container. T RIVIUM DB pairs hot Q UIV ER SM-L2 routing and optional centered-INT8 SSD reranking with TQL pipelines, a bounded Cascades physical planner, atomic file-group checkpoints, and a shared ResourceRuntime that reserves maintenance memory across co-located stores. Evaluated on Cohere-100K (768d) and LongMemEval-S using held-out queries and Linux cgroup v2 caps, T RIVIUM DB reaches 30.9 kQPS on eight-client vector search ( 6.67 × relational PostgreSQL 17+ pgvector ), achieves zero torn cross-modal states across 120 ext4 SIGKILL trials, sustains 10 .58 × lower P95 latency than PostgreSQL at 384 MiB RAM where DuckDB+VSS OOMs, and cuts per-agent private RAM by 6.2× across 50 co-located stores. 
+
+Index Terms —Agentic data engineering, embedded storage engine, multimodal retrieval, hybrid query optimization, resource-bounded execution, crash recovery. 
+
+F
+
+1 INTRODUCTION 
+
+# AUTONOMOUS language agents can interleave reason-ing with tool use [1] and retain information across interactions [2], [3]. A single memory may have a textual account, a vector for semantic retrieval, and links to the evidence that supports or supersedes it [4], [5], [6]. Updating a fact can therefore change both the record a query should retrieve and the evidence it should follow. One implementation composes a vector service, a rela-tional or document store, and a graph engine in application code (Fig. 1(a)). When those stores commit independently and the application executes each retrieval stage separately, four costs arise: 1) Cross-store serialization and lock tax. Routine hybrid queries (semantic recall → 1-hop graph expansion →
+
+active filter → rerank) devolve into multiple IPC or API round trips, repeated JSON decoding, and host-side joins that saturate under concurrency. 2) Blind cross-modal planning. Without shared statistics across modalities, host glue fixes either attribute pre-filtering or vector over-fetching. Across filter selectivities from 0.5% to 50%, optimal operator order flips sharply: decoding payloads for 25% of a 100K store parses tens of megabytes of JSON and degrades P95 latency by nearly two orders of magnitude. 3) Torn cross-store crash recovery. Interleaved vector, at-tribute, and graph mutations across uncoordinated stores leave dangling edges or orphaned embeddings after abrupt process termination. 
+
+• W. Xiao, X. Cao, and C. Li are with Astrmira Tech. (e-mail: w.xiao@astrmira.com, x.cao@astrmira.com, bcc@astrmira.com). 
+
+4) Memory pressure across stores. Each resident index con-sumes part of the same container budget. Independently sized caches and checkpoint workspaces also compete with foreground queries. We measure the resulting page reads, failed operations, and scheduling delays in Sec-tions 6.4 and 6.5. Existing engines already combine several of these oper-ations. PostgreSQL with pgvector integrates vectors into SQL [7], and NaviX supports graph predicates and vector search inside Kùzu [8]. Our question is how to execute such pipelines, publish updates atomically, and budget memory for queries and checkpoints when many embedded agent stores share a host. We present TRIVIUM DB, a resource-bounded embed-ded multimodal storage engine in Rust with Python and Node.js bindings (Fig. 1(b)). All modalities share a 64-bit 
+
+NodeId , a single WAL, and a 64 KiB-aligned index container (.idx ) published atomically with cold vectors ( .vec ) and generation-scoped payloads ( .pld.<gen> ) via a SHA-256 commit marker ( .flush_ok ). Rather than proposing an isolated ANN index, this paper presents the end-to-end sys-tems architecture integrating Q UIV ER [9], source-blocked graphs, property/text indexes, declarative TQL execution, and multi-tenant lifecycle control, measuring where each mechanism delivers gains and where engineering trade-offs apply. 
+
+Contributions. 
+
+• Hot/cold unified storage (Section 3). A tightly bound file group consolidating Q UIV ER SM-L2 routing, sparse text (AC+BM25), property indexes (Hash/ART/Roar-ing), graph directories, and centered-INT8/INT4 SSD rerank rows into one 64 KiB-aligned .idx container with 
+
+madvise -reclaimable cold vectors. arXiv:2612.11517v1 [cs.DB] 7 Dec 2026 TRIVIUMDB 2   
+
+> Fig. 1. Contrast between (a) a fragmented multi-store agent stack with host glue and torn cross-store failure modes, and (b) the unified embedded TRIVIUM DB kernel co-locating vector, graph, document, and sparse-text engines under one NodeId , single WAL, atomic file-group publication, and shared ResourceRuntime .
+> •
+
+Declarative hybrid pipelines and plan selection (Sec-tion 4). TQL and a bounded Cascades optimizer with controlled materialization and workspace admission, an-alyzing the Property-First vs. ANN-First cost trade-off across selectivities and validating post-expansion destination-filter selection under out-degree skew.  
+
+> •
+
+Atomic lifecycle and multi-instance governance (Section 5). Unified WAL and atomic file-group checkpoint recovery (Invariant 1), zero-write read-only GenerationStore snapshots, and a shared 
+
+ResourceRuntime with reserved maintenance head-room and four-phase draining shutdown.  
+
+> •
+
+End-to-end systems evaluation (Section 6). Repro-ducible Cohere-100K and LongMemEval-S evaluations against PostgreSQL 17+ pgvector , DuckDB+VSS, and SQLite+ sqlite-vec with measured retrieval quality and Linux cgroup v2 limits, characterizing concurrent scaling, low-RAM survival, ext4 crash consistency, 50-store R/W isolation across Python and Rust, and tem-poral/graph memory ranking. 
+
+2 AGENTIC WORKLOADS AND DESIGN PRINCI -
+
+> PLES
+
+Persistent agent memory supports knowledge updates and retrieval across sessions [3], [10]. Our workload models an update as a vector, text, JSON attributes, and labeled links such as SUPERSEDES . A read may retrieve semantic seeds, follow evidence links, apply predicates, and rerank the survivors. These operations recur in memory and graph retrieval systems [4], [5], [11]. We study how an embedded engine executes them when many agent stores share a host and when a container limits memory to 256 MiB–2 GiB. Table 1 separates deployment and indexing choices. Kùzu’s NaviX brings filtered vector search into the graph engine. The SQLite configuration timed here computes exact cosine distances over a BLOB column. DuckDB’s VSS index must fit in RAM [14]. On our Cohere workload it exhausted the cgroup at 512 MiB and below. PostgreSQL continued serving queries, with more index pages read as the cap fell (Table 3). These observations yield four design principles for T RIV -
+
+> IUM
+
+DB:  
+
+> •
+
+P1 (Single-identity unity): Key vector, graph, text, and JSON facts by one NodeId under a single WAL and atomic file-group commit boundary.  
+
+> •
+
+P2 (Hot routing, reclaimable cold facts): Keep only compact routing and index metadata in non-reclaimable anonymous RAM; place raw vectors and JSON payloads in cold files with madvise reclamation and optional compressed SSD reranking.  
+
+> •
+
+P3 (Single-statement pipelines): Execute vector recall, graph expansion, filtering, and reranking inside one declarative TQL plan with controlled materialization and workspace admission.  
+
+> •
+
+P4 (Multi-instance lifecycle control): Govern co-located stores under a shared ResourceRuntime with reserved maintenance headroom, zero-write read-only snapshots, and deterministic handle draining. 
+
+3 UNIFIED HOT /C OLD MULTIMODAL STORAGE 
+
+This section presents TRIVIUM DB’s unified data model, physical file-group layout, hot/cold memory stratification, and Q UIV ER vector indexing path (Fig. 2). 
+
+3.1 Unified Multimodal Data Model 
+
+Rather than projecting graphs onto relational join tables or bolting external vector IDs onto document rows, T RIV -
+
+> IUM
+
+DB models an agent memory store as a single multi-modal graph-document-vector database keyed by a dense 64-bit external identifier. 
+
+Definition 1 (Multimodal Memory Store) . A TRIVIUM DB 
+
+database instance of dimension D ∈ [1 , 3072] and scalar type 
+
+τ ∈ { f32 , f16 , u64 } is a tuple D = ( V, G, T , I), where: TRIVIUMDB 3                                                   
+
+> TABLE 1 Architectural comparison of storage substrates used for agentic memory and multimodal retrieval.
+> System Deploy Native Modalities Consistency scope Cold Vector / Disk Path Hybrid Planner Resource scope
+> PG 17+ pgvector [7], [12] Server Rel., JSONB, Vec. Single-DB ACID Shared buffers + OS cache SQL optimizer Server pool DuckDB+VSS [13], [14] Embedded Rel., JSON, HNSW DB transactions In-memory HNSW Columnar SQL Buffer manager SQLite+ sqlite-vec [15], [16] Embedded Rel., JSON, Exact Vec. Single-DB ACID BLOB cosine scan Cost-based SQL Per-conn cache Kùzu [8], [17] Embedded Property Graph, Vec. Single-DB ACID Disk HNSW (NaviX) Cypher joins Per-DB buffer Milvus [18], [19] Distributed Vec., Scalar Filter Configurable reads Segment indexes Scalar pushdown Cluster quota Mem0 / Zep [4], [5] App Stack Vec. + Graph + Doc Backend-dependent Backend-dependent Application logic Backend-dependent
+> TRIVIUM DB Embedded Vec., Graph, Doc, Text Single WAL+FG SM-L2 + INT8 SSD/mmap TQL+Cascades ResourceRuntime
+> •
+
+V maps active node identifiers u ∈ NodeId to a triple 
+
+(xu, p u, σ u), comprising a vector xu ∈ τ D , a semi-structured JSON payload pu, and internal slot/tombstone metadata σu. 
+
+> •
+
+G = {G0, G 1, . . . , G m} is a collection of labeled directed graphs sharing V, consisting of a default graph G0 and user-defined named graphs Gi = ( Vi, E i, r i) with member sets Vi ⊆ dom (V), directed weighted labeled edges e =(u, v, ℓ, w, m e) ∈ Ei, and monotonic structural revision ri. 
+
+> •
+
+T stores registered document text and keyword dictionaries bound to nodes and document-chunk provenance records.  
+
+> •
+
+I maintains secondary indexes over V and G: QUIV ER 
+
+Euclidean ANN (or optional Pelorus hyperbolic ANN [20]), sparse text (Aho–Corasick [21] + BM25 [22]), and typed property indexes (Hash, Adaptive Radix Tree [23], Roaring bitmaps [24], composite, and N-gram). 
+
+Keying all four structures by the same NodeId (mapped internally to compact dense u32 slots) eliminates cross-store ID translation tables. Deleting a node cascades atomically to its slot tombstone, vector exclusion, property postings, text postings, and default/named graph memberships within a single transaction. 
+
+3.2 Unified File Group and Aligned .idx Container 
+
+TRIVIUM DB consolidates persistent state into a tightly bound file group sharing a 16-byte immutable db_id and per-checkpoint 16-byte checkpoint_id : 
+
+> •
+
+Main file ( <db>.tdb ). A 110-byte header carries format metadata, dtype/dimension, db_id , checkpoint_id ,and extended CRC32, followed by node identities, de-fault/named graph blocks, document archives, edit re-ceipts, and checkpoint state. Rom mode embeds vectors/-payloads inline; default Mmap mode stores cold facts externally.  
+
+> •
+
+Unified index container ( <db>.idx ). Consolidates all auxiliary indexes into one container fronted by a 512-byte CRC header ( TDBINDEX ) and 32-byte directory entries. Every component starts on a 64 KiB boundary matching Windows MapViewOfFile and native Direct I/O align-ment, packing Q UIV ER , sparse text, property indexes, source-blocked GraphDir , optional ColdRerank , and Pelorus [20] into a single mapped artifact. Open verifies overflow bounds, non-overlap, alignment, identity pair-ing, and component CRCs.  
+
+> •
+
+Cold vectors (.vec ) and generation payloads (.pld.<gen> ). Full-precision f32 /f16 vectors live sequentially in .vec ; immutable generation-scoped 
+
+.pld.<gen> files enable zero-copy reader pinning while staging generation g + 1 . 
+
+> •
+
+Durability controls. .wal logs unified multimodal transactions; .publish tracks staged checkpoints; 
+
+.flush_ok (81 B) commits Mmap checkpoints with an external-payload SHA-256; and .lock holds cross-process leases. 
+
+3.3 Hot/Cold Memory Stratification and Q UIV ER SSD Reranking 
+
+Memory mapping delegates page replacement to the op-erating system [25]. An HNSW index stores graph links in addition to the vectors [26]; whether those links can be evicted depends on the implementation. T RIVIUM DB keeps a bounded anonymous working set for navigation and places cold data in reclaimable storage (Fig. 2(a)): 
+
+Training-free SM-L2 navigation. For f32 /f16 vectors, TRIVIUM DB uses Q UIV ER [9] once node count exceeds clamp (⌈666 ,667 /D ⌉, 209 , 834) (834 nodes for D = 768 ). Graph construction uses two-bit binary quantization (BQ) with signature-diversity pruning and an entry-reachable spanning tree ( u32 parent per node) so incremental mu-tations never disconnect regions. During search, Q UIV ER 
+
+navigates via training-free SM-L2 representation: two com-pact bit-planes (sign and strong/weak magnitude) plus per-vector scalar metadata (weak amplitude, amplitude delta, and reconstruction norm), requiring 16 ⌈D/ 64 ⌉ + 20 bytes per node (212 bytes/node at D = 768 , or ≈ 21 MB for 100K vectors) with zero codebook training or sample cali-bration. Conceptually, each coordinate reconstructs as ˆxj =
+
+sj (aw + bj ∆a), and SM-L2 evaluates squared Euclidean distance using SIMD popcount and bit-plane arithmetic. 
+
+Reclaimable cold vectors and centered-INT8/INT4 SSD reranking. By default, Top-K scoring reranks a bounded pool (default max( K, 64) ) against exact vectors in .vec .After startup CRC verification, T RIVIUM DB advises the OS to reclaim clean .vec pages ( madvise(MADV_DONTNEED) 
+
+on Unix; cold remapping on Windows), keeping anonymous heap for 100K ×768d vectors at 143.5 MiB. When hard RAM caps fall below .vec (307 MiB at 100K ×768d), applications enable T RIVIUM DB’s compressed cold reader inside .idx .Vectors are unit-normalized, centered against a generation-fixed FP32 mean sampled from up to 32,768 active rows, and quantized in 128-dimensional groups with per-group FP32 scale/bias, inverse reconstruction norm, and CRC32:  
+
+> •
+
+centered_int8 (accuracy ): encodes [−127 , 127] ,shrinking a 3,072-byte 768d vector to 824 B payload (832 B at 64B alignment; 1,024 B Direct I/O)— 3.7× smaller with near-exact rerank fidelity.  
+
+> •
+
+centered_int4 (compact ): packs two 4-bit codes 
+
+[0 , 15] per byte ( ≈ 6.8× smaller), but higher quantization variance can widen rerank pools at tight recall targets (Section 6.4). TRIVIUMDB 4      
+
+> Fig. 2. Physical storage and persistence architecture of T RIVIUM DB: (a) separation of the bounded anonymous working set from the on-disk file group ( .tdb , 64 KiB-aligned .idx container, .vec , and generation-scoped .pld.<gen> ); (b) four-step atomic checkpoint publication and crash-recovery protocol using a shared WAL and SHA-256 .flush_ok commit marker.
+
+The compressed reader borrows Q UIV ER ’s SM-L2 routing graph under the core R/W lock (no graph copy) and fetches cold rows via aligned Direct I/O or pread with a byte-capped Ready-row LRU and Pending coalescing. 
+
+Property, graph, and payload caches. Secondary prop-erty indexes map field values to compact posting struc-tures: Hash for equality, ART [23] for ordered range scans and prefix/order-preserving pagination, and Roar-ing bitmaps [24] for low-cardinality intersections. Busi-ness graph edges persist in source-blocked adjacency seg-ments ( MappedGraphStore inside .idx ) accompanied by incoming-neighbor and edge-label directories. Cold JSON payloads in .pld.<gen> are cached through an explicit byte-bounded LRU; every lookup charges raw JSON byte length and decoded allocation against a query-scoped pay-load ledger (Section 4.4). 
+
+4 DECLARATIVE HYBRID QUERY EXECUTION AND 
+
+PLANNING 
+
+Co-locating multimodal state inside one file group re-moves network serialization, yet multi-call host APIs still incur repeated lock acquisition, boundary conversion, and missed optimization across stages. T RIVIUM DB addresses this through TQL (Trivium Query Language), a bounded Cascades physical optimizer, and budget-governed materi-alization. 
+
+4.1 TQL Composable Multimodal Pipelines 
+
+TQL unifies document filtering ( FIND ), Cypher-inspired graph patterns (MATCH ) [27], named graphs (GRAPH ), dense/hyperbolic vector search (SEARCH ), sparse text (TEXT ), and document provenance ( DOCUMENTS ) into single-statement pipelines connected by WITH . Fig. 3 shows the exact timed Q4 hybrid query evaluated in Section 6: top-10 vector seed recall, 1-hop cites graph expansion, status == "active" filtering, exact vector reranking, and projec-tion of id and summary .   
+
+> SEARCH VECTOR <q> TOP 10 AS seed WITH seed EXPAND seed [:cites*1..1] AS rel WITH rel WHERE rel.status == "active" RANK rel BY VECTOR <q> TOP 10 RETURN rel.id AS id, rel.summary AS summary
+> Fig. 3. Timed single-statement TQL hybrid pipeline (Q4): top-10 vec-tor seeds, 1-hop cites expansion, active filter, vector rerank, and
+> id /summary projection.
+
+TQL supports prepared statements (PreparedTql )that parse and validate AST structure, column scopes, and parameter slots once, attaching UTF-8 source spans (query_span ) across five diagnostic stages ( lex , parse ,
+
+bind , plan , execute ). Crucially, pushing the entire multi-stage workflow into one TQL statement acquires a single read snapshot, keeps intermediate candidates as compact 
+
+NodeId vectors inside Rust, and releases the Python GIL for the entire pipeline duration. 
+
+4.2 Bounded Cascades Physical Optimizer 
+
+TRIVIUM DB compiles TQL queries through a two-tier plan-ner combining an AccessPath selector ( planner.rs ) and a bounded Cascades memo optimizer ( cascades.rs ) [28]. Each query entry and pipeline stage forms a Memo Group whose logical operators ( SearchSource , Expand , Filter ,
+
+Rank , TextSearch , Return ) expand into bounded physical alternatives—including QuiverVectorSearch ,
+
+ExactVectorSearch , PropertyHashLookup ,
+
+PropertyOrderedLookup , PropertyBitmapLookup ,
+
+PropertyIndexIntersection , GraphExpandSerial ,
+
+GraphExpandParallel , PayloadFilterScan , and 
+
+ExactRerankHeap .Every physical alternative tracks six physical proper-ties— ordering , exactness (Exact vs. Approximate ), 
+
+materialization (Streaming vs. Materialized ), 
+
+available_columns , score , and path —and is scored by a deterministic cost vector aggregating estimated cardinality, temporary memory bytes, and modality-specific page reads TRIVIUMDB 5
+
+(vector, payload, and graph pages). To prevent optimizer latency from dwarfing sub-millisecond embedded queries, Cascades enforces strict group/expression exploration caps and deterministic tie-breaking; exceeding the exploration budget degrades cleanly to a valid fallback plan rather than stalling execution. 
+
+4.3 Cross-Modal Plan-Selection Cost Model 
+
+A central trade-off in filtered vector search is choosing between Property-First execution (evaluate attribute index 
+
+→ verify residual predicates → exact vector scoring over survivors) and ANN-First execution (navigate Q UIV ER SM-L2 with candidate budget B → filter candidates → ex-act reranking of qualifying hits) [29], [30], [31]. Let N be corpus size, s ∈ (0 , 1] predicate selectivity, Cidx (sN ) the index lookup cost, cpld per-candidate payload verification cost when a predicate is not index-covered, and cvec per-candidate exact scoring cost. Property-First incurs 
+
+TPF (s) = Cidx (sN ) + sN (cpld + cvec ),
+
+where the verification and scoring terms are linear in the number of survivors. Under ANN-First, a discrete candidate budget B(s, R ⋆) is calibrated from fixed search tiers ( e.g. ,
+
+{128 , 512 , 2048 , 4096 }) to meet target recall R⋆, yielding 
+
+TAF (s, B ) ≈ Cnav (B) + Bc pld + min( B, sB )cvec .
+
+On Cohere-100K, Property-First had the lower P95 at 1% se-lectivity (9.60 vs. 19.50 ms). At 2%, ANN-First took 10.05 ms compared with 19.30 ms for Property-First, with B = 2 ,048 
+
+and sN = 2 ,000 .
+
+Planner scope. In the evaluated implementation, Cascades applies cost-based operator selection automatically to post-expansion destination filters (EXPAND ... WHERE ), choosing between PayloadFilterScan and bitmap intersection from frontier cardinality and index statistics. By contrast, the single-clause vector-filter shorthand ( SEARCH VECTOR ... WHERE ) executes Property-First statically. Section 6.3 compares the two plans through the same Rust entry point across the full selectivity sweep. 
+
+4.4 Controlled Materialization and Workspace Admis-sion 
+
+Classical column stores delay tuple reconstruction until after selective predicates [32]. T RIVIUM DB adapts this principle to multimodal agent pipelines as controlled materializa-tion :1) ID-only navigation and intersection. QUIV ER SM-L2 routing operates strictly on compact bit-planes and dense u32 slots; multi-predicate AND filters sort in-dexed equality predicates by posting cardinality and intersect Roaring bitmaps [24] before touching payloads; and search_ids / search_ids_batch omit payload reads altogether when callers consume only IDs. 2) Scoped payload ledger and conservative admission. 
+
+Whenever a pipeline stage must inspect unindexed JSON fields, recheck composite predicates, or project final 
+
+RETURN rows, every cold payload read passes through a query-scoped payload ledger. Before copying vectors, adjacency slices, or decoded JSON objects into RETURN ,
+
+GROUP BY , DISTINCT , or ORDER BY buffers, TQL re-serves estimated peak workspace bytes against both the instance limit and the shared ResourceRuntime .3) Fail-fast budget rejection with zero partial mu-tation. If workspace reservation exceeds available headroom, execution aborts immediately with astructured ResourceBudgetExceeded error carry-ing (resource, requested, used, limit) and re-leases all temporary reservations via RAII guards; for DML statements, admission occurs prior to WAL append, preserving atomicity. Notably, controlled materialization does not imply zero payload decoding prior to final projection: when Property-First rechecks unindexed or residual predicates over 25 ,000 
+
+candidates at 25% selectivity, T RIVIUM DB explicitly meters and bounds the resulting 16.4 MB payload scan, exposing the exact byte cost in query profiles and quantifying the headroom for ANN-First switching at broader selectivities. 
+
+5 ATOMIC PERSISTENCE , SNAPSHOTS , AND 
+
+MULTI -I NSTANCE LIFECYCLE 
+
+Agentic platforms rarely run a single static store in-side a dedicated host. Instead, they co-locate dozens of mutable stores inside memory-capped containers, check-point continuously, take point-in-time snapshots for roll-back or debugging, and terminate workers unpredictably. This section details T RIVIUM DB’s crash-consistent publica-tion protocol, zero-write read-only snapshots, and shared 
+
+ResourceRuntime .
+
+5.1 Unified WAL and Atomic File-Group Publication 
+
+In a fragmented stack, inserting a memory node requires updating a vector engine, a document database, and a graph engine independently; crashing mid-sequence leaves torn cross-modal state. T RIVIUM DB eliminates this failure class by binding all mutations to a single WAL and publishing checkpoints as atomic file groups (Fig. 2(b)). 
+
+Single-WAL transaction commit. Write-ahead logging or-ders log persistence before data-page updates [33]. In TRIVIUM DB, direct CRUD, batch inserts, and explicit 
+
+TxBuilder transactions validate dimensions, uniqueness, and workspace admission before appending one atomic frame to .wal carrying vector, payload, graph, and receipt mutations under a shared checkpoint seal. In-memory appli-cation occurs only after WAL durability ( fsync or strongest mode in group_commit() ); post-WAL apply failures en-gage recovery protection. 
+
+Four-step checkpoint publication. Compaction or flush() 
+
+publishes generation g + 1 without mutating generation g in place: 1) WAL capture: Sync pending WAL frames and record generation-g files in .publish .2) Staged build: Stream-write candidate .tdb , 64 KiB-aligned .idx , .vec , and .pld.<g+1> with incremental CRCs and SHA-256 digests, leaving generation g intact. 3) Atomic commit marker: fsync staged files, swap container/main pointers, write-and-fsync the 81-byte 
+
+.flush_ok commit marker (carrying checkpoint_id 
+
+and external-payload SHA-256), and sync the parent directory. TRIVIUMDB 6
+
+4) Reclamation: Swap in a synced empty WAL bound to the new seal and GC generation g once reader leases drain. 
+
+Invariant 1 (Zero-Torn Cross-Modal Publication) . Under fail-stop process crashes with durable filesystem syncs, any crash before .flush_ok is published in Step 3 rolls back to the intact prior generation g via .publish and replays .wal ;any crash after Step 3 validates the complete generation-g + 1 
+
+container and components before cleaning staging remnants. Thus vector, payload, property-index, and graph state always reflect an identical prefix of committed transactions. 
+
+5.2 Zero-Write Read-Only and GenerationStore 
+
+Parallel evaluators and readers often inspect historical agent memory without risking unintended mutations. TRIVI -
+
+> UM
+
+DB enforces physical zero-write semantics in ReadOnly 
+
+and Immutable modes: opening, querying, and closing never modify database artifacts or WAL files and fail struc-turally on missing or mismatched containers. For point-in-time archival and cross-worker mi-gration, create_snapshot , verify_snapshot ,
+
+restore_snapshot , and GenerationStore checkpoint pending WAL state, stream-copy the full file group (includ-ing .idx and SSD rerank segments) into a hidden staging directory, write a manifest recording each file’s size, CRC32, and SHA-256 digest, and publish via exclusive rename plus directory fsync . verify_snapshot rejects symlinks, stray WAL/temp files, or digest mismatches; readers hold shared generation leases so concurrent GC never unlinks mapped files on Unix or triggers Windows sharing violations. 
+
+5.3 Shared ResourceRuntime and Deterministic Shut-down 
+
+When an application mounts M embedded agent stores inside one process, uncoordinated per-store thread pools and caches cause thread oversubscription and memory over-shoot [34]. T RIVIUM DB introduces ResourceRuntime , a governor that stores in the same process can share through the Rust, Python, or Node.js API. It enforces four limits:  
+
+> •
+
+memory_limit : aggregate cap over all registered database instance quotas plus transient query and main-tenance workspaces.  
+
+> •
+
+maintenance_memory_limit : protected headroom re-served inside memory_limit for flushes, compactions, snapshots, and shutdown checkpoints (defaulting to 18
+
+of any finite memory_limit so foreground traffic can-not starve persistence). Foreground availability subtracts 
+
+max( reserved , active_maint ); maintenance may borrow idle foreground headroom while respecting the global cap.  
+
+> •
+
+max_threads (≤ 64 ): upper bound on cached compute-pool worker threads shared across all attached databases.  
+
+> •
+
+max_active_tasks : concurrency ceiling for fore-ground root operations, kept independent of mainte-nance root slots (capped at max_threads ) so shutdown drains are never deadlocked behind saturated queries. 
+
+Four-phase draining shutdown. Because Windows forbids deleting or moving memory-mapped files while any view remains open, relying on garbage-collected finalizers causes nondeterministic resource leaks. T RIVIUM DB implements a four-phase state machine, 
+
+open −→ draining −→ flushing −→ closed ,
+
+with a retryable failed state if persistence errors occur. Calling request_shutdown() immediately rejects new operations, halts periodic compaction, and prioritizes clos-ing over routine maintenance once active_operations 
+
+reaches zero. Calling close() or close_timeout(d) 
+
+waits until pending reads drain, final checkpoints and WAL syncs complete, and all WAL writers, vector/payload 
+
+mmap views, index handles, hooks, and file locks are re-leased—guaranteeing immediate file movement, deletion, or reopening upon return, even if host-language wrapper objects remain alive. 
+
+Binding concurrency boundary (PyO3 GIL). While the Rust core releases locks per-instance and executes con-current reads and writes across distinct stores in par-allel under ResourceRuntime , the evaluated Python binding exhibits a host-runtime asymmetry: query calls (search , search_ids , tql ) and close_timeout release the Python GIL, whereas synchronous flush() retains the GIL during file-group publication. Section 6.5 isolates this boundary by contrasting same-process Python, separate-process Python, and native same-process Rust under iden-tical 50-store workloads. 
+
+6 EXPERIMENTAL EVALUATION 
+
+We evaluate TRIVIUM DB across five dimensions: 
+
+Q1 online concurrency and hybrid pipelines against PostgreSQL 17+ pgvector , DuckDB+VSS, and SQLite+ sqlite-vec (Section 6.2); Q2 selectivity plan switching and Cascades skew stability (Section 6.3); Q3 hard Linux cgroup v2 RAM caps from 2,048 down to 256 MiB (Section 6.4); Q4 ext4 SIGKILL crash recovery, 50-agent resident density, and mixed R/W isolation across Python and Rust (Section 6.5); and Q5 agent memory retrieval ranking on LongMemEval-S (Section 6.6). 
+
+6.1 Experimental Setup and Protocols 
+
+Hardware and software. All server-side benchmarks execute on a Tencent Cloud KVM virtual machine (AMD EPYC 9K85, 8 vCPUs across 4 physical cores, 15.1 GiB RAM, swap disabled) running Linux 6.12 (Debian 13) on an ext4 filesystem (/dev/vda3 ). We evaluate TRIVIUM DB v0.9.5 (commit 686ec7f7 )against PostgreSQL 17.12 with pgvector 0.8.0 (HNSW 
+
+m=16 , ef_construction =128 , prepared statements, rela-tional and JSONB schemas), DuckDB 2.0.1 with VSS (HNSW M =16 , ef_construction =128 ), and SQLite 3 with 
+
+sqlite-vec (exact cosine scoring over a single vector column). 
+
+Datasets and workloads. 
+
+1) Cohere-100K (768d): the first 100,000 corpus vectors and the separate query file from the Cohere Wikipedia benchmark [35] (disjoint validation val=[0:256) for calibration and test eval=[256:556) for evaluation), augmented with deterministic JSON attributes (category, active status, score, timestamp) and a directed labeled TRIVIUMDB 7
+
+graph (5 cites edges + 1 derived_from edge per node) defining five queries: Q0 (Top-10 ANN), Q1 
+
+(1% bucket + active filter + exact vector rank), Q2 
+
+(50% bucket + active filter + Top-10 ANN), Q3b (1– 3 outgoing cites hops, filter on active , then exact vector ranking over 91.5 candidates on average), and 
+
+Q4 (top-10 vector seeds → 1-hop cites expansion →
+
+status=="active" filter → exact vector rerank return-ing Top-10 id and summary , Fig. 3). 2) LongMemEval-S [10]: Official per-question in-dependent conversation histories encoded with 
+
+BAAI/bge-small-en-v1.5 (384d) [36], [37], covering all 72 answerable knowledge-update (KU) questions plus a stratified control sample of 40 non-KU questions (8 per category across 5 non-KU types). 
+
+Measurement methodology. Tunable ANN paths use search budgets selected on disjoint validation queries targeting 95% Recall@10, and single-statement TQL uses the pub-lic defaults. We report the quality achieved on held-out queries. Request timing includes argument conversion and returned fields. TQL encodes float32 query components as round-trip-safe decimal literals. In the online matrix each path processes the same 300 held-out queries in the same shuffled order in each of five rounds. Each round starts with 16 validation requests. We test Q0 and Q4 at 1, 2, 4, and 8 closed-loop clients, and Q1, Q2, and Q3b at one client. An n-client run uses the same 
+
+n vCPUs across engines, assigning physical cores before SMT siblings. Throughput is the mean of the five round rates. P95 pools individual request times. Hard-memory benchmarks run inside isolated systemd-run cgroup v2 scopes ( MemorySwapMax=0 , IOAccounting=yes , cold OS page cache per cell, 2,000-resample Bootstrap 95% CIs over 250 steady queries after 50 cold queries). PostgreSQL runs inside the same cgroup ( pg_in_same_cgroup=true ,
+
+shared_buffers at 25% of MemoryMax ) with EXPLAIN (ANALYZE, BUFFERS) confirming Index Scan on every cell. All raw outputs are SHA-256 archived offline. 
+
+6.2 Online Concurrency and Hybrid Query Perfor-mance 
+
+Ingest and vector search (Q0). The TRIVIUM DB store took 14.57 s to build and flush on ext4. The relational PG build took 27.38 s through loading, indexing and ANALYZE ,followed by 2.51 s for its checkpoint (29.89 s total). Both builds include the graph and attribute indexes. At eight clients, the T RIVIUM DB API delivered 30,863 QPS at 95.00% Recall@10, compared with 4,628 QPS at 94.87% for relational PG (Fig. 4a). The same 300 queries give single-client P95s of 2.726 ms for DuckDB+VSS and 149.86 ms for exact SQLite. An exact scan through the T RIVIUM DB API took 592.78 ms P95 with 100.00% recall. 
+
+Vector–graph pipelines (Q4). With one client the T RIV -
+
+> IUM
+
+DB multi-call API handled 1,289 QPS and single-statement TQL handled 855 QPS. The former crosses the Python/Rust boundary for seed search, edges, attributes, and reranking. The latter sends a vector literal and executes the pipeline under one read snapshot. At eight clients, TQL reached 4,134 QPS (4.83 × its single-client rate) with 90.67% top-10 oracle overlap. The multi-call API delivered 3,012 QPS at 93.43% overlap, and relational PG delivered 3,525 QPS at 93.23%. Table 2 gives eight-client results for every path, including DuckDB and SQLite. 
+
+Filtered and graph-bounded search (Q1, Q2, Q3b). On Q1, the narrow bucket and active predicates yielded P95s of 7.916 ms for TQL, 3.999 ms for relational PG (3.292 ms in rounds 2–5; 2.885 ms JSONB), and 3.050 ms for SQLite. On Q3b, TQL took 1.335 ms, whereas PG took 0.736 ms on JSONB and 2.571 ms pooled across all five rounds on the relational schema (0.744 ms in rounds 2–5 after round-1 cold pages). On broad-filter Q2, the T RIVIUM DB API reached 93.47% Recall@10 at 0.575 ms P95 and relational PG reached 93.50% at 1.557 ms. Single-statement TQL used Property-First for this broad filter, returning 100.00% at 318.06 ms. DuckDB returned 100.00% at 68.343 ms on the same queries. 
+
+6.3 Cross-Modal Plan Switching and Skew Stability 
+
+To measure the cost model of Section 4.3 without binding overhead, we instrument a same-entry Rust TQL harness verified for exact Top-10 equivalence (20/20 queries) against the unmodified TQL engine. 
+
+Selectivity switch in SEARCH VECTOR ... WHERE .
+
+Fig. 5(a) sweeps attribute selectivity from 0.5% to 50% on Cohere-100K, calibrating ANN-First candidate width on 48 validation queries from {128 , 512 , 2048 , 4096 } and testing on 80 held-out queries. The default Property-First path shows linear P95 growth from 4.773 ms (0.5%) and 9.595 ms (1%) to 19.298 ms (2%), 48.481 ms (5%), 97.80 ms (10%), 247.88 ms (25%), and 497.16 ms (50%), parsing 16.4 MB of payloads across 25,000 candidates per query at 25%. On this workload, Property-First is faster at 0.5% and 1% selectivity (4.77/9.60 ms vs. 19.02/19.50 ms), whereas ANN-First becomes faster at 2%. At the three selectivities where both paths reach the 95% recall target on validation and test splits—2% (97.63% Rec., B=2048 ), 5% (98.88% Rec., B=2048 ), and 25% (97.88% Rec., B=512 )—same-entry ANN-First lowers P95 latency by 1.92 ×, 4.47 ×, and 59.80 ×
+
+(4.145 ms vs. 247.88 ms at 25%, 95% CI [59 .03 , 60 .56] ). At 10% ( B=512 ) and 50% ( B=128 ), validation-calibrated ANN-First ran in 3.159 ms and 1.497 ms but measured 94.63% and 93.38% on held-out queries; both are plotted as hollow markers and excluded from qualifying speedups. 
+
+Cascades destination-filter choice under skew. Fig. 5(b) evaluates Cascades’ production operator choice for post-expansion destination filtering ( EXPAND [:cites*1..1] ... WHERE ) across seed counts g ∈ {2, 10 , 40 } on 100K nodes and a 10K control graph correlating source-matched seeds with high out-degree hubs (out-degree 32 vs. 4.04 shuffled). Across all five cases, Cascades selects 
+
+PayloadFilterScan over PropertyBitmapLookup in-tersection, staying within < 0.7% of the best forced operator (0.426, 0.989, and 3.320 ms vs. 1.392, 1.954, and 4.257 ms for forced bitmap intersection on g=2 /10 /40 ). Even when correlated out-degree caused Cascades to underestimate expanded cardinality by 8.4× (estimated 38 vs. actual 320 nodes), its operator choice remained optimal (3.467 ms auto vs. 3.471 ms forced scan vs. 3.587 ms forced bitmap) because scanning small expanded frontiers stays cheaper than inter-secting corpus-wide bitmaps. TRIVIUMDB 81 2 4 8
+
+Concurrent Closed-Loop Clients 
+
+> 10 100 1k 10k 100k
+> Throughput (queries/s, log)
+
+(a) Q0 Vector Top-10 Scaling (Log Scale)    
+
+> 30.9 kQPS (6.67× PG) P95 = 0.36 ms
+> DuckDB: 1.82 kQPS
+> SQLite exact: 7–15 QPS
+> 1248
+
+Concurrent Closed-Loop Clients 
+
+> 012345
+> Throughput (kQPS, linear)
+
+(b) Q4 Vector–Graph Pipeline (Linear Scale) 
+
+> TQL: 4.13 kQPS (4.83×) P95 = 2.05 ms
+> 4.13k 3.53k 3.01k (sat.) 2.92k 0.77k 0.01k
+> TriviumDB API TriviumDB TQL PG (relational) PG (JSONB) DuckDB+VSS SQLite+sqlite-vec
+
+Fig. 4. Closed-loop throughput on Cohere-100K under an identical query stream and CPU set across all six paths (five-round mean ± 1 SD): (a) Q0 Top-10 vector search on a log scale to keep exact SQLite visible alongside ANN paths; (b) Q4 vector–graph–filter–rerank pipeline on a linear kQPS scale exposing multi-call API saturation vs. single-statement TQL scaling. TABLE 2 Cohere-100K, five paired rounds of 300 queries per entry. Single-client latencies are P95 in ms. Parentheses give Recall@10 for Q0 and Q2 and top-10 oracle overlap for Q4. At eight clients we report QPS and P95 in ms.                                                      
+
+> System / path Build (s) Q0 (Rec.) Q0 8-client QPS / P95 Q1 Q2 (Rec.) Q3b Q4 8-client QPS / P95 (ov.)
+> TRIVIUM DB API 14.57 0.236 (95.00%) 30,863 / 0.361 20.381 0.575 (93.47%) 2.631 3,012 / 3.308 (93.43%) TRIVIUM DB TQL 14.57 0.533 (92.50%) 5,292 / 1.687 7.916 318.06 (100.00%) 1.335 4,134 / 2.051 (90.67%) PG (relational) 29.89 15.054 (94.87%) 4,628 / 2.401 3.999 1.557 (93.50%) 2.571 3,525 / 3.216 (93.23%) PG (JSONB) 26.76 1.217 (94.60%) 4,137 / 2.619 2.885 1.483 (93.37%) 0.736 2,921 / 3.600 (92.80%) DuckDB+VSS 18.93 2.726 (95.77%) 1,819 / 6.142 2.939 68.343 (100.00%) 6.129 775 / 14.395 (94.77%) SQLite+ sqlite-vec 3.64 149.86 (100.00%) 13 / 614.66 3.050 95.932 (100.00%) 4.461 13 / 610.88 (100.00%) Build time covers one completed build per physical layout on ext4, including the final flush or checkpoint. The two T RIVIUM DB paths share a store. Q1 and Q2 apply an active predicate in addition to the 1% and 50% bucket predicates. For relational PG at one client, round 1 incurred cold-page latency on Q0 (60.76 ms), Q1 (26.26 ms), and Q3b (3.55 ms); pooled rounds 2–5 P95s were 1.212, 3.292, and 0.744 ms, respectively. Q3b expands 1–3 outgoing cites hops before filtering (91.5 active candidates on average).
+
+6.4 Hard Container Memory Budgets ( cgroup v2 )
+
+Fig. 6 and Table 3 evaluate survival and steady-state latency as hard container RAM shrinks from 2,048 MiB down to 256 MiB (below the 307 MiB raw FP32 vector array). 
+
+Anonymous heap cliff vs. reclaimable page cache. 
+
+At 2,048 MiB, DuckDB+VSS allocates 1,022.2 MiB of non-reclaimable anonymous heap (peak 1,716.7 MiB) for its in-memory HNSW structure and is OOM-killed ( SIGKILL ,exit −9) at 512, 384, and 256 MiB (Fig. 6(b)). In contrast, TRIVIUM DB’s SM-L2 routing graph and metadata hold only 
+
+143.5–156.5 MiB of anonymous RAM while vectors remain in reclaimable file pages or compact centered_int8 rows. 
+
+Flat SSD rerank latency vs. page-fault thrashing. When RAM fits the 307 MiB .vec file (2,048 and 1,024 MiB), 
+
+TDB-Mmap sustains 0.454–0.455 ms steady P95 ( 48 × faster than DuckDB, 103 × faster than cold-started PG 17). At 512 and 384 MiB, TDB-Mmap incurs 10,947 and 16,799 ma-jor page faults, rising to 13.18 ms and 19.67 ms. Enabling 
+
+TDB-INT8-SSD removes this cliff: 3.7×-compressed Direct-I/O rows paired with hot SM-L2 routing keep steady P95 flat at 11.50–11.77 ms down to 384 MiB with only 7–8 major faults —delivering 10.58 × lower P95 latency than Post-greSQL 17 (123.29 ms) at 384 MiB and 6.36 × lower P95 
+
+at 256 MiB (31.29 ms vs. 199.02 ms) at zero recall loss vs. FP32 Mmap (92.87%). PostgreSQL’s EXPLAIN (ANALYZE, BUFFERS) telemetry confirms the cause: even on Index Scan(idx_pg_e3_vec) , HNSW page traversal shifts from 1,196 hits / 26 reads (2,048 MiB, 461.6 MiB I/O) to 554 hits / 668 reads (384 MiB, 1,483.6 MiB I/O) and 361 hits / 861 reads (256 MiB, 1,838.4 MiB I/O). 
+
+Low-RAM operating trade-offs. First, TDB-INT4-SSD 
+
+reaches 7.46–9.89 ms down to 384 MiB, but 4-bit quanti-zation forces a 4× wider rerank pool ( recall_k=512, rerank_limit=256 , validation recall 94.69%); at 256 MiB, reading 256 cold rows per query drives 3,250.2 MiB of disk reads and spikes P95 to 96.16 ms, making centered_int8 
+
+the predictable low-RAM preset. Second, upfront CRC verification and SM-L2 loading give TRIVIUM DB 1.69– 2.53 s cold open time but near-instant first-query latency (cold_ttfq 0.87 ms Mmap at 2,048 MiB, 16.5 ms INT8-SSD), whereas DuckDB and PostgreSQL open in 0.14 s and 0.06 s but pay 1,601 ms and 344 ms on the first query. 
+
+6.5 Crash Recovery, Multi-Agent Density, and Isolation 
+
+ext4 writer-SIGKILL crash recovery. Table 4(a) injects 360 abrupt writer-process SIGKILL faults on ext4 (100 random mid-stream kills plus 20 deterministic boundary kills—placed immediately before commit() for single-transaction engines and between DB1 and DB2 commits for split SQLite) while updating vector, payload, and edge ver-sions synchronously. Both T RIVIUM DB single-transaction persistence and single-database SQLite record 0/100 random torn states, 0/20 boundary torn states, and 0/120 lost ac-knowledgments (reopen+verify P95 2.47 ms vs. 0.95 ms for SQLite). Splitting vector/document and graph state across two uncoordinated SQLite databases suffers 44/100 random TRIVIUMDB 90.5% 1% 2% 5% 10% 25% 50% 
+
+Attribute Filter Selectivity 
+
+10 0
+
+10 1
+
+10 2
+
+10 3
+
+> P95 Latency (ms, log scale)
+> Switch (1% → 2%)
+> 59.80× (97.9% Rec.)
+
+(a) Same-Entry Filter Plan Crossover (Rust TQL)     
+
+> Stock TQL Default (Property-First, 99.9–100%) Same-Entry ANN-First (Filled: ≥95% Test Rec.)
+> Seed=2 Seed=10 Seed=40 Skew (Correl.) Shuffled (Indep.)
+
+012345   
+
+> P95 Latency (ms)
+> 100K Graph (Seeds) 10K Skew Control
+> 0.43 1.39 0.99 1.95 3.32 4.26 3.47 3.59 1.51 1.62
+
+(b) Destination Filter Operator Choice (<0.7% Gap) 
+
+> Cascades Auto Forced Payload Scan Forced Bitmap
+
+Fig. 5. Same-entry Rust TQL physical-plan evaluation: (a) selectivity sweep from 0.5% to 50% on Cohere-100K comparing default Property-First against same-entry ANN-First calibrated on {128 , 512 , 2048 , 4096 } (filled diamonds meet ≥ 95% recall on both validation and held-out test splits; hollow diamonds fall below 95% on test); (b) Cascades automatic destination-filter selection after EXPAND across seed counts and correlated 10K out-degree skew, within < 0.7% of the best forced operator. 2048 1024 512 384 256 
+
+cgroup v2 MemoryMax (MiB, Swap=0) 
+
+10 0
+
+10 1
+
+10 2
+
+10 3
+
+> Steady P95 Latency (ms, log)
+> DuckDB OOM (-9) (anon > 1 GiB)
+> 10.6× vs PG
+
+(a) Hard Memory Budget Survival & Steady P95 
+
+> TDB-Mmap (92.9%) TDB-INT8-SSD (92.9%) TDB-INT4-SSD (94.1%*) DuckDB+VSS (92.9%) PG17+pgvec (93.7%)
+
+TDB Mmap TDB INT8 DuckDB +VSS PG17 +pgvec 
+
+0500 1000 1500 2000 
+
+> cgroup v2 Memory at 2048 MiB (MiB)
+> 144M
+> Peak 706M
+> 156M
+> Peak 833M
+> 1022M
+> Peak 1717M Peak 957M
+
+(b) Anon Heap vs. Reclaimable File Cache 
+
+> 512 MiB Hard Cap
+> 36M
+> Non-Reclaimable Anon Heap Reclaimable File Page Cache
+
+Fig. 6. Hard Linux cgroup v2 memory-budget evaluation on Cohere-100K (zero swap, cold page cache per cell, PostgreSQL server inside the same cgroup): (a) steady-state 250-query P95 latency with 95% Bootstrap CIs (2,000 resamples) from 2,048 down to 256 MiB; (b) 2,048 MiB non-reclaimable anonymous heap vs. reclaimable file page cache explaining why DuckDB+VSS OOMs at ≤ 512 MiB while T RIVIUM DB degrades smoothly. 
+
+and 20/20 boundary torn recoveries in unacknowledged transactions. This test verifies fail-stop writer termination under ext4 syncs; it does not inject step-by-step faults across the four checkpoint stages or simulate host power loss or block-device write reordering. 
+
+50-agent resident density. Fig. 7(a) measures isolated-process net incremental Private_Dirty memory across 1, 10, 25, and 50 mounted agent stores ( 2K × 768 d each). TRIVIUM DB scales linearly at 4.37 MiB/agent (218.6 MiB at 50 agents, warm P95 0.191 ms, close P95 0.81 ms)— 6.2 ×
+
+lower than DuckDB+VSS (27.16 MiB/agent, 1,358.2 MiB to-tal, warm P95 4.21 ms). Exact SQLite+ sqlite-vec uses 2.12 MiB/agent because it holds no ANN graph, at 12 .2×
+
+slower warm queries (2.33 ms) and 220 × slower cold first queries (50.62 ms vs. 0.23 ms). 
+
+50-store mixed R/W isolation across Python and Rust. 
+
+Fig. 7(b) and Table 4(b) subject 50 co-located stores to 8 readers firing 4,000 RPS (20 ms SLO) while a writer updates the 50th store at 16 upd/s with flush() every 4 commits under 1,280 MiB (no reclaim) and 640 MiB (active cgroup reclaim, 0 OOM): 1) Controlled Python isolation pair (1,280 MiB): Holding the Python runtime, per-store independent runtimes, and ext4 disk constant and moving only the 50th-store writer to a separate process restores 20 ms SLO adherence from 
+
+82.85% (49,709/60,000, P95 11.560 ms ; shared RT 82.88%, 11.612 ms) to 100.00% (60,000/60,000, P95 0.164 ms ). Be-cause 97–98% of same-process misses overlap flush() 
+
+intervals (which span only 24–25% of requests), this pair isolates synchronous PyO3 flush() GIL retention as the deployment bottleneck and gives Python operators a direct process-isolation mitigation. 2) 640 MiB active reclaim in Python: Under 412 
+
+memory.events.max reclaim events (0 OOM), same-process Python drops to 80.61% (P95 15.051 ms). With a separate writer, 96.39% of scheduled reads met the deadline when each reader store had its own runtime TRIVIUMDB 10 
+
+TABLE 3 Hard Linux cgroup v2 memory matrix (zero swap, Cohere-100K 768d, 300 queries = 50 cold + 250 steady). Steady P95 in ms; PG 17 runs inside the same cgroup with EXPLAIN (ANALYZE, BUFFERS) verifying Index Scan on all 5 cells. 
+
+Engine / Mode Rec. 2048M 1024M 512M 384M 256M Anon (2G) Open / TTFQ 384M I/O 384M Flt / Hit:Rd 
+
+TRIVIUM DB-Mmap 92.9% 0.454 0.455 13.18 19.67 38.93 143.5 M 1.69 s / 0.87 ms 812.4 M § 16,799 majflt TRIVIUM DB-INT8-SSD 92.9% 11.77 11.50 11.65 11.65 31.29 156.5 M 1.87 s / 16.5 ms 863.1 M 8 majflt 
+
+TRIVIUM DB-INT4-SSD ∗ 94.1% ∗ 7.46 7.65 7.51 9.89 96.16 163.1 M 1.85 s / 63.4 ms 896.2 M § 8 (40.7K @256M) DuckDB+VSS 92.9% 21.86 22.96 OOM OOM OOM 1,022.2 M 0.14 s / 1,601 ms — SIGKILL (-9) PG 17+ pgvec 93.7% 46.81 46.39 66.05 123.29 199.02 36.2 M 0.06 s / 344 ms 1,483.6 M 554:668 (384M) 
+
+> ∗
+
+TDB-INT4-SSD requires 4× wider rerank pool (rk=512, rl=256 ; val recall 94.69% < 95% target) and incurs 3,250.2 MiB read I/O at 256 MiB. 
+
+> §
+
+cgroup_io_read_mb spans cold open + 300 queries; PG 17 buffer hit:read shifts from 1,196:26 (2048M) → 1,026:196 (1024M) → 657:565 (512M) → 554:668 (384M) → 361:861 (256M). 1 10 25 50 
+
+Concurrent Mounted Agent Stores (2K × 768d each) 
+
+0200 400 600 800 1000 1200 1400 
+
+> Net Private_Dirty Memory (MiB)
+
+6.2× lower anon than DuckDB+VSS 
+
+(a) 50-Agent Resident Memory Scaling (Isolated Procs) 
+
+> DuckDB+VSS (27.2 MiB/ag) TriviumDB (4.37 MiB/ag) SQLite-vec Exact (2.12 MiB/ag)
+
+1,280 MiB Cap (No Reclaim) 640 MiB Cap (Active Reclaim) 10 −1 
+
+10 0
+
+10 1
+
+10 2 
+
+> Read P95 Latency (ms, log)
+> 11.56ms (82.8%) 0.16ms (100.0%) 0.09ms (100.0%) 15.05ms (80.6%) 0.74ms (96.0%) 1.02ms (96.9%)
+
+(b) 50-Store Mixed R/W Isolation (8R 4kRPS + 1W) 
+
+> Python Same-Proc (GIL flush) Python Separate-Proc Writer Rust Native Same-Proc (Shared RT)
+
+Fig. 7. Multi-agent density and mixed R/W isolation: (a) isolated-process net Private_Dirty memory scaling from 1 to 50 co-located agent stores (2K × 768 d each), where T RIVIUM DB uses 6.2× less private RAM than DuckDB+VSS; (b) 50-store active mixed workload (8 readers at 4,000 RPS + 1 writer at 16 upd/s, flush/4) comparing same-process Python, separate-process Python writer, and native same-process Rust. TABLE 4 ext4 writer-SIGKILL crash verification (360 trials) and 50-store mixed R/W isolation (8 readers × 500 RPS = 4,000 RPS + 50th-store writer 16 upd/s, flush/4). 
+
+(a) ext4 Writer-SIGKILL Injection (360 Trials) (b) 50-Store Mixed R/W Isolation (20 ms SLO) Engine Rand. Bdry. Lost Open+Chk Stack (Cap) RO P95 RW P95 RW ≤20ms Isolation Regime 
+
+TRIVIUM DB 1-Tx 0/100 0/20 0/120 2.47 ms Py Same (1280M) ‡ 0.151 11.560 82.85% PyO3 flush() GIL SQLite 1-DB 0/100 0/20 0/120 0.95 ms Py Sep. (1280M) ‡ — 0.164 100.00% Writer isolated SQLite 2-DB 44/100 20/20 0/120 0.93 ms Rust Same (1280M) 0.080 0.092 100.00% GIL-free core 50-Agent Net Private_Dirty (isolated procs): Py Same (640M) 0.395 15.051 80.61% GIL + reclaim TDB 4.37 vs. DuckDB 27.16 ( 6.2×) vs. SQLite 2.12 MiB/ag Py Sep. (640M) † — 0.692–0.736 96.02–96.39% Reclaim + I/O (Warm P95: TDB 0.191 vs. DuckDB 4.21, SQLite 2.33 ms) Rust Same (640M) 0.096 1.020 96.88% Pure kernel floor 
+
+> ‡
+
+Controlled Python pair at 1,280 MiB uses identical per-store independent runtimes (shared-RT Py Same: 11.612 ms, 82.88%). †At 640 MiB the 49 reader stores used per-store runtimes (0.692 ms, 96.39%) or one shared runtime (0.736 ms, 96.02%). The writer had its own runtime in the same cgroup. Reader service P95 0.144–0.154 ms; 412 memory.events.max , 0 OOM. Rust 640M RW service P95 = 0.408 ms; recall 98.63–98.64%. 
+
+(P95 0.692 ms), and 96.02% when all 49 reader stores shared one ResourceRuntime (P95 0.736 ms). In both cases the writer used its own runtime, and the two processes shared the 640 MiB cgroup cap. 3) Native same-process Rust (shared ResourceRuntime ,240K reads): Running the complete 50-store workload natively in Rust removes the Python runtime and GIL en-tirely: at 1,280 MiB, read-write P95 is 0.0919 ms (+11.5 μsover read-only 0.0804 ms, 100.00% SLO); at 640 MiB, na-tive Rust attains 99.28% RO (P95 0.096 ms) and 96.88% RW (P95 1.020 ms, service P95 0.408 ms), isolating the 
+
+≈ 2.4 pp cost of Linux page-cache reclaim and syn-chronous disk I/O under tight container limits. 
+
+6.6 Agent Memory Study on LongMemEval-S 
+
+We evaluate retrieval ordering on official per-question 
+
+LongMemEval-S histories (72 answerable knowledge-update queries + 40 stratified non-update controls) inside TRIVIUM DB using BAAI/bge-small-en-v1.5 (384d) em-beddings and BM25 lexical scoring. Each conversation turn is stored as a node; heuristic supersession relations linking updated facts to earlier turns are stored as typed edges in the same store. Over the same 20 hybrid seeds, we compare four ranking strategies returning Top-10 memory blocks: (i) base hybrid vector+BM25 ( M4 ), (ii) no-graph near-tie temporal sorting (∆ ≤ 0.04 ), (iii) supersession-edge reranking restricted to existing seeds, and (iv) supersession-edge reranking with out-of-seed graph expansion ( M5c ). On the 72 answerable KU queries, ranking the latest ground-truth session ahead TRIVIUMDB 11 
+
+of superseded sessions improves from 50/72 (69.44%) (M4 )to 62/72 (86.11%) (near-tie time) and 65/72 (90.28%) for both seed-only and expanded edge paths (15W–0L vs. M4 , two-sided exact binomial test on the discordant pairs (McNemar design [38]) p = 6 .1 × 10 −5; +3/72 vs. time, p = 0 .375 ). On the stricter turn-level evidence-block ordering metric (n=70 questions with turn annotations on both sides), the four strategies score 44/70 (M4 ) → 55/70 (near-tie time) →
+
+59/70 (seed-only edge reranking) → 59/70 (edge reranking + expansion) (15W–0L vs. M4 , p = 6.1 × 10 −5; +4/70 or +5.71 pp vs. time, 6W–2L, exact McNemar p = 0 .289 ). Because seed-only edge reranking matches full expansion item-for-item ( 59/70 vs. 59/70 ), the visible ordering gain on this subset comes primarily from promoting already-retrieved newer evidence ahead of stale turns, while graph expansion substitutes 87 out-of-seed nodes across 48/72 queries without changing the strict-order count. Across the 40 stratified non-update control queries (single-session user/assistant/preference, multi-session, temporal reason-ing), all four methods produced identical results on the measured retrieval metrics ( 38/40 full-evidence hit, 96.25% 
+
+mean session recall) with no observed degradation. 
+
+7 RELATED WORK AND ENGINEERING BOUND -
+
+> ARIES
+
+7.1 Related Work 
+
+Agent memory. Li et al. [39] distinguish memory oper-ators from their storage substrates. MemGPT pages con-versation context between memory tiers [3]. Mem0 ex-tracts and consolidates salient facts, with a graph variant for relations [4]. Zep tracks changing facts in a temporal knowledge graph [5], while A-Mem links notes and up-dates their descriptions as new memories arrive [6]. Hip-poRAG ranks evidence with personalized PageRank [11]. GraphRAG answers corpus-wide questions using commu-nity summaries [40]. AkasicMEM runs on a unified vector– graph–relational backend and tracks authorization across derived memories [41]. Our unit of study is the embedded store that commits a memory update, retrieves its evidence, and shares a host memory budget with other stores. 
+
+Embedded and hybrid query engines. SQLite supports ex-act vector scoring through sqlite-vec [15], [16]. DuckDB adds HNSW through VSS [13], [14], and PostgreSQL ex-poses vector operators through pgvector [7], [12]. NaviX integrates vector search into Kùzu [8], [17]. It stores HNSW on disk and passes the qualifying node set from a graph subquery to vector search. T RIVIUM DB uses two-bit routing and optional compressed SSD reranking. In our hybrid workload, a query retrieves vector seeds first, then expands labeled edges, filters nodes, and fetches documents under one read snapshot. 
+
+Vector search and resource management. Milvus provides a vector DBMS [18]. AnalyticDB-V combines vector and struc-tured predicates [29], while VBASE interleaves relational operators with similarity search via relaxed monotonic-ity [30]. Filtered-DiskANN and ACORN incorporate pred-icates into graph search [31], [42]. DiskANN traverses an SSD-resident graph [43], SPANN keeps cluster centroids in memory and posting lists on disk [44], and SPFresh supports incremental updates to a partitioned index [45]. RaBitQ bounds distance-estimation error with compact codes [46]. TRIVIUM DB builds on Q UIV ER ’s two-bit graph construction and navigation [9]. RocksDB already coordinates caches and background work across instances [34]. Here the shared bud-get covers hybrid query workspaces and reserves memory for checkpoint publication across agent stores. 
+
+7.2 Threats to Validity and Engineering Boundaries 
+
+Five concrete boundaries scope our current implementation and evaluation: 1) Scale. Experiments cover 100K ×768d vectors (plus 50 ×2K fleets). The separate Q UIV ER index evaluation covers 1M–5M vectors [9]. Here the graph adjacency remains resident as the store grows. 2) Filter shorthand and narrow predicates. The single-clause SEARCH VECTOR ... WHERE shorthand cur-rently executes Property-First only, leaving Section 6.3’s 
+
+1.92 × –59 .80 × ANN-First speedup as a planned short-hand integration; on 1% narrow filters (Q1), inline rela-tional B-trees still outpace JSON payload rechecks. 3) PyO3 flush() GIL. Synchronous Python flush() cur-rently retains the GIL. Under the 1,280 MiB cap, isolating the writer let all scheduled reads finish within 20 ms (Table 4(b)). 4) Crash and startup scope. ext4 crash tests cover abrupt writer-process SIGKILL rather than host power loss or step-by-step checkpoint injection. Upfront CRC/SM-L2 loading yields 0.87 ms first queries at 1.69–2.53 s cold open on 100K stores, favoring long-lived agents over ephemeral functions. 5) Retrieval-only LongMemEval-S. Section 6.6 measures retrieval order. On the 70 questions with turn-level ev-idence annotations, supersession-edge reranking orders 59 correctly, compared with 44 for vector+BM25 ( p =6.1 × 10 −5) and 55 for near-tie recency ( p = 0 .289 ). 
+
+8 CONCLUSION 
+
+We presented TRIVIUM DB, a resource-bounded embed-ded Rust storage engine unifying dense vectors, labeled named graphs, sparse text, and JSON documents un-der a single NodeId namespace, a shared WAL, and a 64 KiB-aligned .idx container. Two decoupled storage mechanisms address distinct agentic systems requirements: shared-WAL transactions with atomic file-group publica-tion eliminate cross-modal torn crash states under writer 
+
+SIGKILL , while separating compact Q UIV ER SM-L2 rout-ing from madvise -reclaimable cold vectors and centered-INT8 SSD reranking bounds anonymous RAM and sustains low-memory query latency across co-located stores gov-erned by ResourceRuntime .Evaluations on Cohere-100K and LongMemEval-S demonstrate 30.9 kQPS concurrent vector search ( 6.67 × re-lational PostgreSQL 17), 4.83 × single-TQL hybrid scaling, 0/120 torn states across ext4 SIGKILL trials, 11.65 ms vs. 123.29 ms P95 latency against PostgreSQL at 384 MiB RAM where DuckDB+VSS OOMs, and 4.37 vs. 27.16 MiB/agent private RAM across 50 stores. Under mixed reads and writes at 1,280 MiB, all scheduled reads finished within 20 ms in both writer-isolated Python and native Rust. At 640 MiB, TRIVIUMDB 12 
+
+native Rust met the same deadline on 96.88% of reads. Future work targets three directions: unifying cost-based ANN-First routing and binary vector binding into TQL’s filter shorthand, releasing the Python GIL inside PyO3 
+
+flush() , and paging navigation adjacency from SSD for multi-million-node agents. 
+
+REFERENCES 
+
+[1] S. Yao et al. , “ReAct: Synergizing reasoning and acting in language models,” in Proc. ICLR , 2023. [2] L. Wang et al. , “A survey on large language model based au-tonomous agents,” Front. Comput. Sci. , vol. 18, no. 6, p. 186345, 2024. [3] C. Packer et al. , “MemGPT: Towards LLMs as operating systems,” 
+
+arXiv:2310.08560v2 , 2024. [4] P. Chhikara et al. , “Mem0: Building production-ready AI agents with scalable long-term memory,” in Proc. European Conf. Artificial Intelligence (ECAI) , 2025, pp. 2993–3000. [5] P. Rasmussen et al. , “Zep: A temporal knowledge graph architec-ture for agent memory,” arXiv:2501.13956 , 2025. [6] W. Xu et al. , “A-Mem: Agentic memory for LLM agents,” in Adv. Neural Inf. Process. Syst. (NeurIPS) , vol. 38, 2025, pp. 20 004–20 031. [7] A. Kane, “pgvector v0.8.0,” https://github.com/pgvector/ pgvector/tree/v0.8.0, 2024. [8] G. Sehgal and S. Saliho ˘ glu, “NaviX: A native vector index design for graph DBMSs with robust predicate-agnostic search perfor-mance,” Proc. VLDB Endow. , vol. 18, no. 11, pp. 4438–4450, 2025. [9] W. Xiao et al. , “QuIVer: Efficient graph indexing with two-bit construction and navigation,” arXiv:2605.02171v4 , 2026. [10] D. Wu et al. , “LongMemEval: Benchmarking chat assistants on long-term interactive memory,” in Proc. ICLR , 2025. [11] B. Jiménez Gutiérrez et al. , “HippoRAG: Neurobiologically in-spired long-term memory for large language models,” in Adv. Neural Inf. Process. Syst. (NeurIPS) , vol. 37, 2024, pp. 59 532–59 569. [12] M. Stonebraker and L. A. Rowe, “The design of POSTGRES,” in 
+
+Proc. ACM SIGMOD , 1986, pp. 340–355. [13] M. Raasveldt and H. Mühleisen, “DuckDB: An embeddable ana-lytical database,” in Proc. ACM SIGMOD , 2019, pp. 1981–1984. [14] DuckDB Project, “DuckDB vector similarity search extension,” https://github.com/duckdb/duckdb-vss. [15] SQLite Project, “SQLite release 3.46.1,” https://sqlite.org/ releaselog/3_46_1.html, 2024. [16] A. Garcia, “sqlite-vec v0.1.9,” https://github.com/asg017/ sqlite-vec/tree/v0.1.9, 2026. [17] X. Feng et al. , “Kùzu graph database management system,” in Proc. CIDR , 2023. [18] J. Wang et al. , “Milvus: A purpose-built vector data management system,” in Proc. ACM SIGMOD , 2021, pp. 2614–2627. [19] Milvus Project, “Consistency levels in Milvus,” https://milvus.io/ docs/consistency.md. [20] W. Xiao and X. Cao, “Pelorus: Warped-product graph indexing for hyperbolic vector search,” arXiv:2611.22159 , 2026. [21] A. V. Aho and M. J. Corasick, “Efficient string matching: An aid to bibliographic search,” Commun. ACM , vol. 18, no. 6, pp. 333–340, 1975. [22] S. Robertson and H. Zaragoza, “The probabilistic relevance frame-work: BM25 and beyond,” Found. Trends Inf. Retr. , vol. 3, no. 4, pp. 333–389, 2009. [23] V. Leis, A. Kemper, and T. Neumann, “The adaptive radix tree: ARTful indexing for main-memory databases,” in Proc. IEEE ICDE ,2013, pp. 38–49. [24] D. Lemire, G. Ssi-Yan-Kai, and O. Kaser, “Consistently faster and smaller compressed bitmaps with Roaring,” Softw. Pract. Exper. ,vol. 46, no. 11, pp. 1547–1569, 2016. [25] A. Crotty, V. Leis, and A. Pavlo, “Are you sure you want to use MMAP in your database management system?” in Proc. CIDR ,2022. [26] Y. A. Malkov and D. A. Yashunin, “Efficient and robust approx-imate nearest neighbor search using hierarchical navigable small world graphs,” IEEE Trans. Pattern Anal. Mach. Intell. , vol. 42, no. 4, pp. 824–836, 2020. [27] N. Francis et al. , “Cypher: An evolving query language for prop-erty graphs,” in Proc. ACM SIGMOD , 2018, pp. 1433–1445. [28] G. Graefe, “The Cascades framework for query optimization,” 
+
+IEEE Data Eng. Bull. , vol. 18, no. 3, pp. 19–29, 1995. [29] C. Wei et al. , “AnalyticDB-V: A hybrid analytical engine towards query fusion for structured and unstructured data,” Proc. VLDB Endow. , vol. 13, no. 12, pp. 3152–3165, 2020. [30] Q. Zhang et al. , “VBASE: Unifying online vector similarity search and relational queries via relaxed monotonicity,” in Proc. USENIX OSDI , 2023, pp. 377–395. [31] L. Patel et al. , “ACORN: Performant and predicate-agnostic search over vector embeddings and structured data,” Proc. ACM Manag. Data (SIGMOD) , vol. 2, no. 3, pp. 1–27, 2024. [32] D. J. Abadi et al. , “Materialization strategies in a column-oriented DBMS,” in Proc. IEEE ICDE , 2007, pp. 466–475. [33] C. Mohan et al. , “ARIES: A transaction recovery method sup-porting fine-granularity locking and partial rollbacks using write-ahead logging,” ACM Trans. Database Syst. , vol. 17, no. 1, pp. 94– 162, 1992. [34] S. Dong et al. , “RocksDB: Evolution of development priorities in a key-value store serving large-scale applications,” ACM Trans. Storage , vol. 17, no. 4, pp. 1–32, 2021. [35] YoKONCy, “Cohere-1M-wikipedia-768d,” https://huggingface. co/datasets/YoKONCy/Cohere-1M-wikipedia-768d, 2026, dataset, revision de34a7a. [36] S. Xiao et al. , “C-Pack: Packed resources for general chinese em-beddings,” in Proc. ACM SIGIR , 2024, pp. 641–649. [37] Beijing Academy of Artificial Intelligence, “BGE small english v1.5 model card,” https://huggingface.co/BAAI/bge-small-en-v1.5. [38] Q. McNemar, “Note on the sampling error of the difference between correlated proportions or percentages,” Psychometrika ,vol. 12, no. 2, pp. 153–157, 1947. [39] G. Li, J. Tian, and X. Zhou, “Data management for agentic memory: Foundations, systems, and challenges,” Proc. VLDB Endow. , vol. 19, no. 12, pp. 4888–4892, 2026. [40] D. Edge et al. , “From local to global: A graph RAG approach to query-focused summarization,” arXiv:2404.16130v2 , 2025. [41] J. Bae et al. , “AkasicMEM: Governed enterprise memory for agents,” arXiv:2609.25563 , 2026. [42] S. Gollapudi et al. , “Filtered-DiskANN: Graph algorithms for approximate nearest neighbor search with filters,” in Proc. ACM Web Conf. (WWW) , 2023, pp. 3406–3416. [43] S. J. Subramanya et al. , “DiskANN: Fast accurate billion-point nearest neighbor search on a single node,” in Adv. Neural Inf. Process. Syst. (NeurIPS) , vol. 32, 2019. [44] Q. Chen et al. , “SPANN: Highly-efficient billion-scale approxi-mate nearest neighbor search,” in Adv. Neural Inf. Process. Syst. (NeurIPS) , vol. 34, 2021, pp. 5199–5212. [45] Y. Xu et al. , “SPFresh: Incremental in-place update for billion-scale vector search,” in Proc. ACM SOSP , 2023, pp. 545–561. [46] J. Gao and C. Long, “RaBitQ: Quantizing high-dimensional vectors with a theoretical error bound for approximate nearest neighbor search,” Proc. ACM Manag. Data (SIGMOD) , vol. 2, no. 3, pp. 1–27, 2024. 
+
+Wenxuan Xiao is with Astrmira Tech. and is the creator of T RIVIUM DB. His research focuses on embedded multimodal storage engines, ANN indexing, and resource-bounded database systems for AI agents. 
+
+Xu Cao is with Astrmira Tech. His research interests include vector indexing, hyperbolic retrieval, and systems infrastructure for agentic AI. 
+
+Chengcheng Li is a C++ and Rust engineer with Astrmira Tech. and an author of open-source software. His experience includes deploying database systems and designing tests for them.
