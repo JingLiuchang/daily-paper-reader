@@ -48,7 +48,7 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-09</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-10</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
     <strong class="dpr-home-dashboard-count">共 23 篇</strong>
@@ -58,7 +58,7 @@
     <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>9</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>14</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-09 04:11:13 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-10 08:11:58 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,9 +69,9 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日筛读 23 篇论文，其中精读 9 篇、速读 14 篇，重点聚焦智能体评估与向量检索增强。</p>
-<p>最值得看的是两篇 9.0 分工作：TIGER 用图增强和查询自适应搜索处理 OOD 向量查询，以及从失败角度系统评估智能体系统。</p>
-<p>普通读者可先读这两篇精读，再按兴趣补看智能体记忆混合检索、实时世界操作与科研智能体等速读方向。</p>
+<p>今日共筛读 23 篇论文，其中精读 9 篇、速读 14 篇，重点覆盖自演化智能体的记忆可靠性、ANN 检索基准和长程智能体评测。</p>
+<p>最值得关注的是两篇 9.0 分工作：一篇提出联合维护“模式与内容”的记忆有效性机制，用于可信的自演化智能体；另一篇在固定检索质量下跨 CPU 架构对比 ANN 库，为向量检索选型提供实测依据。速读中“智能体保存状态却不校验状态”的结论，也值得与长程任务评测对照。</p>
+<p>普通读者可先读这两篇 9.0 分精读，再结合 CATCH 和 MariBench 理解长程与领域评测，最后按自身场景复核检索与记忆模块。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -83,9 +83,9 @@
     <strong class="dpr-home-dashboard-count">9 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="TIGER: Traversal-Informed Graph Enhancement with Query-Adaptive Search for OOD Vector Queries">TIGER: Traversal-Informed Graph Enhancement with Query-Adaptive Search for OOD Vector Queries</span></li><li><span class="dpr-home-dashboard-paper-title" title="When Do Agents Go Wrong: A Failure-Centric Evaluation of Agentic Systems">When Do Agents Go Wrong: A Failure-Centric Evaluation of Agentic Systems</span></li><li><span class="dpr-home-dashboard-paper-title" title="TriviumDB: Resource-Bounded Embedded Vector, Graph, and Document Storage for Agentic Data Engineering">TriviumDB: Resource-Bounded Embedded Vector, Graph, and Document Storage for Agentic Data Engineering</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Guarding Memory Validity: Learning Joint Schema and Content Maintenance for Trustworthy Self-Evolving Agents">Guarding Memory Validity: Learning Joint Schema and Content Maintenance for Trustworthy Self-Evolving Agents</span></li><li><span class="dpr-home-dashboard-paper-title" title="Evaluating Vector Search at Fixed Retrieval Quality: A Cross-Architecture CPU Benchmark of ANN Libraries">Evaluating Vector Search at Fixed Retrieval Quality: A Cross-Architecture CPU Benchmark of ANN Libraries</span></li><li><span class="dpr-home-dashboard-paper-title" title="MEDSWE-BENCH: A Benchmark for Biomedical Software Engineering Agents">MEDSWE-BENCH: A Benchmark for Biomedical Software Engineering Agents</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-bench <strong>4</strong></span><span class="dpr-home-dashboard-tag">agent <strong>2</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>2</strong></span><span class="dpr-home-dashboard-tag">ann-graph <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-bench <strong>4</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>2</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>2</strong></span><span class="dpr-home-dashboard-tag">agent <strong>1</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -96,9 +96,9 @@
     <strong class="dpr-home-dashboard-count">14 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Threshold-able Hybrid Search on Metadata and Text with Applications to Agentic Memory Stores in Security">Threshold-able Hybrid Search on Metadata and Text with Applications to Agentic Memory Stores in Security</span></li><li><span class="dpr-home-dashboard-paper-title" title="LiveWorldBench: Can Frontier Agents Operate in Live and Real-time Worlds?">LiveWorldBench: Can Frontier Agents Operate in Live and Real-time Worlds?</span></li><li><span class="dpr-home-dashboard-paper-title" title="ResearchWorld: Evaluating and Improving AI Research Agents">ResearchWorld: Evaluating and Improving AI Research Agents</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="MariBench: Benchmarking LLM Agents for Maritime Operational Judgment over Raw AIS Data">MariBench: Benchmarking LLM Agents for Maritime Operational Judgment over Raw AIS Data</span></li><li><span class="dpr-home-dashboard-paper-title" title="CATCH: Counterfactual Assessment of Trajectory Context Handling for Long-Horizon Agents">CATCH: Counterfactual Assessment of Trajectory Context Handling for Long-Horizon Agents</span></li><li><span class="dpr-home-dashboard-paper-title" title="Remembering Is Not Being Right: Long-Horizon Agents Hold State but Do Not Check It">Remembering Is Not Being Right: Long-Horizon Agents Hold State but Do Not Check It</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-bench <strong>8</strong></span><span class="dpr-home-dashboard-tag">agent <strong>4</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>2</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent <strong>6</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>4</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>3</strong></span><span class="dpr-home-dashboard-tag">ann-graph <strong>1</strong></span></div>
 </section>
 </div>
 
