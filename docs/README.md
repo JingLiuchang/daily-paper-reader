@@ -48,7 +48,7 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-10</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-21</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
     <strong class="dpr-home-dashboard-count">共 23 篇</strong>
@@ -58,7 +58,7 @@
     <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>9</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>14</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-10 08:11:58 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-21 03:23:47 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,9 +69,9 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日共筛读 23 篇论文，其中精读 9 篇、速读 14 篇，重点覆盖自演化智能体的记忆可靠性、ANN 检索基准和长程智能体评测。</p>
-<p>最值得关注的是两篇 9.0 分工作：一篇提出联合维护“模式与内容”的记忆有效性机制，用于可信的自演化智能体；另一篇在固定检索质量下跨 CPU 架构对比 ANN 库，为向量检索选型提供实测依据。速读中“智能体保存状态却不校验状态”的结论，也值得与长程任务评测对照。</p>
-<p>普通读者可先读这两篇 9.0 分精读，再结合 CATCH 和 MariBench 理解长程与领域评测，最后按自身场景复核检索与记忆模块。</p>
+<p>今日更新 23 篇论文，其中精读 9 篇，重点关注非一致性 CXL 内存上的多主机动态向量检索与长周期智能体的工作区记忆演化。</p>
+<p>最值得看的是《Clearline》与《WorkMem》两篇 9.0 分精读，分别涉及基础设施层的 CXL 内存检索和智能体记忆机制；速读中的《InfraMaint》和《RSI-Drift》也可作为补充。</p>
+<p>普通读者建议先读这两篇精读的高层结论，再根据自己关注的智能体记忆或基础设施维护方向，选读速读部分。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -83,9 +83,9 @@
     <strong class="dpr-home-dashboard-count">9 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Guarding Memory Validity: Learning Joint Schema and Content Maintenance for Trustworthy Self-Evolving Agents">Guarding Memory Validity: Learning Joint Schema and Content Maintenance for Trustworthy Self-Evolving Agents</span></li><li><span class="dpr-home-dashboard-paper-title" title="Evaluating Vector Search at Fixed Retrieval Quality: A Cross-Architecture CPU Benchmark of ANN Libraries">Evaluating Vector Search at Fixed Retrieval Quality: A Cross-Architecture CPU Benchmark of ANN Libraries</span></li><li><span class="dpr-home-dashboard-paper-title" title="MEDSWE-BENCH: A Benchmark for Biomedical Software Engineering Agents">MEDSWE-BENCH: A Benchmark for Biomedical Software Engineering Agents</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Clearline: Multi-Host Dynamic Vector Search on Non-Coherent CXL Memory">Clearline: Multi-Host Dynamic Vector Search on Non-Coherent CXL Memory</span></li><li><span class="dpr-home-dashboard-paper-title" title="WorkMem: Evolving Workspace Memory for Long-Horizon Agents">WorkMem: Evolving Workspace Memory for Long-Horizon Agents</span></li><li><span class="dpr-home-dashboard-paper-title" title="Return of the Graph: Cost-Effective Large-k ANNS for Production Search and Recommendation">Return of the Graph: Cost-Effective Large-k ANNS for Production Search and Recommendation</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-bench <strong>4</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>2</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>2</strong></span><span class="dpr-home-dashboard-tag">agent <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent <strong>3</strong></span><span class="dpr-home-dashboard-tag">ann-graph <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>1</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>1</strong></span><span class="dpr-home-dashboard-tag">vq-ann <strong>1</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -96,9 +96,9 @@
     <strong class="dpr-home-dashboard-count">14 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="MariBench: Benchmarking LLM Agents for Maritime Operational Judgment over Raw AIS Data">MariBench: Benchmarking LLM Agents for Maritime Operational Judgment over Raw AIS Data</span></li><li><span class="dpr-home-dashboard-paper-title" title="CATCH: Counterfactual Assessment of Trajectory Context Handling for Long-Horizon Agents">CATCH: Counterfactual Assessment of Trajectory Context Handling for Long-Horizon Agents</span></li><li><span class="dpr-home-dashboard-paper-title" title="Remembering Is Not Being Right: Long-Horizon Agents Hold State but Do Not Check It">Remembering Is Not Being Right: Long-Horizon Agents Hold State but Do Not Check It</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="InfraMaint: Can Coding Agents Maintain Low-Resource AI Infrastructure?">InfraMaint: Can Coding Agents Maintain Low-Resource AI Infrastructure?</span></li><li><span class="dpr-home-dashboard-paper-title" title="A Controlled Evaluation of Memory Architectures for Embodied Long-Horizon Planning">A Controlled Evaluation of Memory Architectures for Embodied Long-Horizon Planning</span></li><li><span class="dpr-home-dashboard-paper-title" title="RSI-Drift: Do Recursively Self-Improving Agents Evolve in the Right Direction When the World Changes?">RSI-Drift: Do Recursively Self-Improving Agents Evolve in the Right Direction When the World Changes?</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent <strong>6</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>4</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>3</strong></span><span class="dpr-home-dashboard-tag">ann-graph <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent <strong>6</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>4</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>4</strong></span></div>
 </section>
 </div>
 

@@ -1,0 +1,1939 @@
+A Composable Graph Index for Hybrid Vector Search
+Tengyue Guo
+2310724@stu.neu.edu.cn
+Northeastern University
+Shenyang, China
+Bin Wang∗
+binwang@mail.neu.edu.cn
+Northeastern University
+Shenyang, China
+Ziwen Song
+qingyunyimo@outlook.com
+Northeastern University
+Shenyang, China
+Xiaochun Yang
+yangxc@mail.neu.edu.cn
+Northeastern University
+Shenyang, China
+Abstract
+Hybrid search combines approximate nearest neighbor search with
+predicates over structured attributes, such as category or price con-
+ditions. For graph-based methods, a graph built over the full dataset
+typically reflects vector proximity and may lack useful edges among
+objects satisfying a predicate. When only a small fraction of objects
+satisfy it, restricting traversal to them may break search paths, while
+traversing other objects adds overhead. Building separate graphs
+for the potentially exponential number of subsets would require
+prohibitive space. The challenge is to provide effective navigation
+for different predicates while controlling search and storage costs.
+We present iPreGraph, a composable graph indexing framework
+for general Boolean predicates over multiple structured attributes.
+It organizes objects into attribute-based groups of different sizes
+and builds reusable base graphs for them. For each query, iPreGraph
+selects and combines edges from the base graphs to construct a
+predicate-dedicated graph over the objects satisfying the predicate.
+Search proceeds on this graph, with its edges composed on demand
+during traversal. This composition allows iPreGraph to reuse pre-
+built edges from attribute groups relevant to the current predicate,
+select more suitable neighbors, and reduce exploration of objects
+that fail the predicate without constructing a separate index for
+each predicate. Experiments on five real-world vector datasets cover
+numeric, categorical, and hybrid predicates. At Recall@10 ≥0.90,
+iPreGraph outperforms all evaluated baselines on most workloads,
+delivering up to 41.7× the throughput of the fastest baseline on the
+same workload.
+1
+Introduction
+Approximate nearest neighbor search (ANNS) [1–4, 12, 13, 16, 17, 20,
+21, 23, 29–31, 33, 37, 42] is a core component of high-dimensional
+retrieval, supporting applications such as question answering [22,
+27, 36] and retrieval-augmented generation (RAG) [6, 9, 39]. In
+practice, retrieval results must often satisfy SQL-like predicates
+over multiple structured attributes. For example, a user may search
+for pets visually similar to a reference image subject to (2 ≤age ≤
+4) ∧(weight < 14), with age measured in years and weight in
+kilograms, as illustrated in Figure 1. This combination of ANNS and
+attribute predicates is known as hybrid search. Objects satisfying
+the predicate are referred to as qualifying objects.
+Traditional filtering methods implement hybrid search by sepa-
+rating predicate evaluation from vector search. Pre-filtering first
+∗Corresponding author.
+Top-2 ANN for q WHERE 2 ≤ age ≤ 4 ∧ weight < 14
+Qualifying object
+Non-qualifying object
+(a) Post-filtering
+Full-index ANN
+2
+1
+4
+5
+7
+8
+6
+3
+Top-2
+6
+7
+(b) HQANN
+Attribute-fused ANN
+2
+1
+4
+5
+7
+8
+6
+3
+Top-2
+6
+7
+(c) ACORN
+After expansion
+2
+6
+7
+Unreached
+Top-2
+2
+6
+(d) SIEVE
+HNSW(φ₁)
+1
+3
+HNSW(φ₂)
+4
+8
+No suitable index
+Full-index ANN + filtering (a)
+Top-2
+6
+7
+(e) iPreGraph
+Pre-stored base graphs
+1
+2
+3
+4
+8
+2
+6
+5
+6
+7
+...
+...
+On-demand
+PDG
+2
+6
+7
+Top-2
+6
+7
+Figure 1: Illustration of hybrid search for the same query
+(target results: objects 6 and 7).
+identifies qualifying objects, but searching this subset can still in-
+cur substantial distance computation costs when it is large. Post-
+filtering searches a vector index and then removes non-qualifying
+results. When only a small fraction of objects satisfy the predicate,
+the search may examine many non-qualifying objects before ob-
+taining enough valid results, since the predicate does not guide
+navigation. Figure 1(a) illustrates this overhead: the search visits
+non-qualifying objects 1, 4, 5, 3, and 8 before returning objects 6
+and 7. These limitations motivate providing effective navigation di-
+rectly among qualifying objects, so that search can focus on promis-
+ing candidates without exhaustively scanning the qualifying subset
+or exploring many irrelevant objects.
+An ideal index for an individual query would provide neighbor-
+hood connections tailored to its qualifying subset. However, storing
+a dedicated graph for every possible subset is impractical: general
+Boolean predicates can induce exponentially many distinct subsets,
+and separate indexes would duplicate substantial neighborhood
+information. The central challenge is therefore to provide effec-
+tive navigation for changing qualifying subsets without incurring
+prohibitive index space or query-time exploration costs.
+Existing graph-based methods address this challenge in different
+ways. HQANN [43] incorporates attributes into distance evalua-
+tion (Figure 1(b)), but suitable encodings become difficult to design
+for heterogeneous attributes and complex predicates. ACORN [34]
+expands neighborhoods to improve reachability, while NaviX [35]
+1
+arXiv:2612.25910v1  [cs.DB]  16 Dec 2026
+
+
+adapts exploration according to the fraction of qualifying neighbors.
+Both explore predicate-agnostic graphs, where sparse qualifying
+objects can remain difficult to reach. In Figure 1(c), object 7 remains
+unreached after ACORN’s expansion. SIEVE [25] builds HNSW
+sub-indexes from historical workloads. When no suitable sub-index
+is available, its cost model selects full-index search or brute-force
+search. Figure 1(d) shows the full-index case with predicate fil-
+tering. To improve search when few objects qualify, Curator [19]
+complements graph search with a shared clustering tree containing
+label-specific indexes. For a complex predicate without a prebuilt
+or cached index, Curator constructs a temporary index from sorted
+qualifying IDs following the tree’s partitioning. Obtaining these IDs
+may require scanning attributes when no suitable attribute index
+is available.
+We address this problem with iPreGraph, a composable graph
+indexing framework for general Boolean predicates over multi-
+ple structured attributes. Inspired by iRangeGraph’s on-demand
+composition of range-dedicated graphs [44], iPreGraph organizes
+a hierarchy of reusable base graphs. Each base graph is a pre-built
+proximity graph over an attribute-based group of objects, with
+edges determined by vector distances. For any given query predi-
+cate, iPreGraph selects edges from relevant base graphs to compose
+a predicate-dedicated graph (PDG) for ANN search. Composition
+proceeds as objects are expanded during ANN search, allowing
+different qualifying subsets to reuse the shared index without con-
+structing a complete graph before each search. Figure 1(e) illustrates
+this idea: selecting edges 2 →6 and 6 →7 from two base graphs
+enables navigation among qualifying objects 2, 6, and 7.
+Realizing this framework requires addressing three technical
+challenges: (1) choosing which object subsets to index before query
+predicates are known, while balancing useful connections against
+construction and storage costs; (2) selecting effective connections
+from the base graphs when directly retained edges provide insuf-
+ficient navigation, without excessive exploration; and (3) locating
+relevant base graphs at suitable scales without inspecting the en-
+tire index or performing expensive predicate decomposition. We
+address these challenges through the following designs.
+Reusable base graphs over hierarchical attribute groups. iPre-
+Graph orders objects by their attributes and constructs a base graph
+for each segment in a hierarchy. Each object therefore has neigh-
+bors selected within attribute-based groups of different sizes. A
+qualifying neighbor missing from a global graph may become avail-
+able in a base graph constructed over fewer objects. Queries reuse
+edges from these groups according to their predicates. For 𝑛objects
+and a maximum out-degree of 𝑀, the hierarchy contains 𝑂(𝑛) base
+graphs with total graph storage of 𝑂(𝑛𝑀log𝑛), avoiding separate
+indexes for all predicate-induced subsets (Section 3.1).
+Coordinated, on-demand edge selection. iPreGraph develops
+an edge selection strategy that coordinates navigation between
+separated qualifying regions with local refinement within them. The
+strategy discovers qualifying neighbors through direct edges and
+short paths containing non-qualifying intermediate objects. These
+paths expose candidate edges that may be absent from the predicate-
+induced subgraphs of the base graphs. A separate candidate budget
+is reserved for local neighbors, allowing a unified ANN search
+to explore different qualifying regions while refining promising
+candidates within each region. Exploration depth and candidate
+budgets control selection overhead, and edges are selected only
+when an object is expanded during ANN search (Section 3.2).
+Efficient graph retrieval and scale selection. iPreGraph uses
+hierarchical traversal and conservative attribute summaries to iden-
+tify potentially relevant base graphs. Summary-guided graph se-
+lection prunes irrelevant segments and skips unnecessary layers
+without explicitly decomposing the predicate region. To provide
+more local neighbors when qualifying objects are fragmented, range
+merging enlarges local search domains while limiting the number
+of included non-qualifying objects. When exact decomposition is
+expensive, conservative covers can provide enlarged search do-
+mains directly. These techniques reduce graph selection and range-
+processing overhead while broadening local exploration. Predicate
+verification ensures that returned objects satisfy the original predi-
+cate (Section 4).
+The remainder of this paper is organized as follows. Section 2
+presents the preliminaries. Sections 3 and 4 describe iPreGraph
+and its optimizations. Section 5 reports the experimental results.
+Section 6 reviews related work, and Section 7 concludes the paper.
+2
+Preliminaries
+This section reviews iRangeGraph and then defines hybrid search
+with general predicates over multiple structured attributes.
+2.1
+Background
+iRangeGraph [44] is a graph-based method for approximate nearest
+neighbor search under numeric range constraints. In its basic single-
+attribute setting, it sorts objects by their numeric attribute values
+and organizes the sequence into a segment tree [8]. Each node stores
+an elemental graph: an approximate relative neighborhood graph
+(RNG) [38] constructed using vector distances over the objects in
+that segment. These graphs provide neighborhood connections at
+different attribute-range scales.
+At query time, qualifying objects form a contiguous range in
+the sorted sequence. iRangeGraph selects edges from the elemental
+graphs on demand to form a range-dedicated graph for ANN search.
+For each expanded object, edge selection follows its root-to-leaf
+path, prioritizing higher-layer edges and retaining neighbors within
+the query range. A layer is skipped when the current segment and
+its child containing the object cover the same qualifying objects.
+Selection stops when the candidate budget is reached or after pro-
+cessing a segment fully contained in the query range. Algorithm 1
+summarizes this strategy using our candidate-budget and visited-
+flag notation. In the algorithm, 𝑛denotes the number of objects,
+and object identifiers and range endpoints refer to positions in the
+sorted sequence.
+iRangeGraph also supports conjunctive range constraints over
+multiple numeric attributes. Its extension constructs the index using
+one attribute and selects a range-dedicated graph according to that
+attribute’s query range. Constraints on the remaining attributes
+are handled through in-filtering, post-filtering, or a probabilistic
+combination of the two. When only a small fraction of objects
+within the selected range satisfy the complete predicate, many
+neighbors in the selected graph may not qualify. Excluding these
+neighbors can interrupt paths to closer qualifying objects, whereas
+retaining them increases traversal and distance computation costs.
+2
+
+
+Algorithm 1: Edge Selection in iRangeGraph
+Input: 𝑜: current object; 𝑐𝑜𝑢𝑛𝑡: candidate budget; [𝐿, 𝑅]: query
+range; N = {N𝑙𝑎𝑦,𝑣}: neighbors of 𝑣at layer 𝑙𝑎𝑦; visited[]:
+visited flags.
+Output: U: at most 𝑐𝑜𝑢𝑛𝑡neighbor candidates.
+1 U ←∅; 𝑙𝑎𝑦←0; [𝑙,𝑟] ←[1,𝑛];
+2 while 𝑙< 𝑟and |U| < 𝑐𝑜𝑢𝑛𝑡do
+3
+[𝑙𝑐,𝑟𝑐] ←the child range of [𝑙,𝑟] containing 𝑜;
+4
+if [𝑙𝑐,𝑟𝑐] ∩[𝐿, 𝑅] ≠[𝑙,𝑟] ∩[𝐿, 𝑅] then
+5
+foreach 𝑢∈N𝑙𝑎𝑦,𝑜such that 𝐿≤𝑢≤𝑅and ¬visited[𝑢]
+do
+6
+U ←U ∪{𝑢};
+7
+if |U| ≥𝑐𝑜𝑢𝑛𝑡then
+8
+return U;
+9
+if [𝑙,𝑟] ⊆[𝐿, 𝑅] then
+10
+return U;
+11
+(𝑙,𝑟,𝑙𝑎𝑦) ←(𝑙𝑐,𝑟𝑐,𝑙𝑎𝑦+ 1);
+12 return U;
+To provide more suitable connections among objects satisfying
+the complete predicate, iPreGraph adapts both index organization
+and edge selection: it groups objects using multiple numeric and
+categorical attributes to construct reusable base graphs, and uses
+the complete predicate at query time to select qualifying neighbors
+through direct edges and short paths in these graphs, composing
+the PDG on demand.
+2.2
+Problem Definition
+Let 𝐷= {𝑜1, . . . ,𝑜𝑛} be a dataset, where each object 𝑜𝑖= (x𝑖,𝑎𝑖)
+consists of a 𝑑-dimensional vector x𝑖and an 𝑚-dimensional at-
+tribute tuple 𝑎𝑖= (𝑎(1)
+𝑖
+, . . . ,𝑎(𝑚)
+𝑖
+). The attributes may be numeric
+or categorical, and 𝛿(·, ·) denotes the distance between two vectors.
+Definition 2.1 (Attribute Predicate). An attribute predicate 𝜑is
+a Boolean expression formed by combining atomic comparisons
+𝑎(𝑦) opr 𝑐or 𝑎(𝑦) opr 𝑎(𝑧) using AND, OR, and NOT, where 𝑦,𝑧∈
+{1, . . . ,𝑚}, 𝑐is a constant, and opr ∈{=, ≠, <, ≤, >, ≥} is defined
+for the operand types.
+A hybrid query is specified by 𝑞= (x𝑞,𝜑𝑞,𝑘), where x𝑞is the
+query vector, 𝜑𝑞is an attribute predicate, and 𝑘is a positive integer
+specifying the requested number of results.
+Definition 2.2 (Hybrid Search). Given a dataset 𝐷and a query 𝑞=
+(x𝑞,𝜑𝑞,𝑘), let 𝐷𝜑𝑞= {𝑜𝑖∈𝐷| 𝜑𝑞(𝑎𝑖) = true} be the qualifying
+set. The hybrid search problem is to retrieve up to 𝑘approximate
+nearest neighbors of x𝑞from 𝐷𝜑𝑞under the distance function 𝛿.
+Every returned object must satisfy 𝜑𝑞; approximation applies only
+to nearest-neighbor retrieval.
+3
+Indexing and Search
+This section presents iPreGraph’s index organization and query
+processing. We first describe how attributes organize objects into
+reusable base graphs, then explain how edges from these graphs
+are selected on demand to compose a PDG during ANN search.
+3.1
+Index Structure
+Challenge 1 is to choose which object subsets should have their
+own base graphs so that the index provides useful edges for diverse
+predicates with manageable storage. A single global graph may con-
+tain too few useful edges among the objects satisfying a particular
+predicate, whereas maintaining a separate graph for every possible
+qualifying subset can require exponential space. We therefore seek
+a shared collection of base graphs whose edges can be reused across
+queries.
+Since predicates select objects through attribute conditions, a nat-
+ural approach is to organize objects into hierarchical attribute-based
+groups and construct a graph for each group. Spatial hierarchies,
+such as R-trees [15], quadtrees [11], and KD-trees [5], provide such
+groups at different scales. However, R-tree bounding rectangles may
+overlap, potentially requiring multiple intersecting regions to be
+examined. Quadtrees and their higher-dimensional extensions use
+multiway subdivision, offering fewer intermediate grouping scales
+than binary partitioning. KD-trees can also be binary and balanced,
+but each split in a standard KD-tree uses a single attribute, with dif-
+ferent attributes incorporated through successive levels. We instead
+use multiple attributes jointly to determine an object ordering, then
+organize the resulting positions into a binary hierarchy. This sep-
+arates attribute-specific ordering from hierarchical grouping and
+gives graph selection and composition a common position-range
+representation across numeric, categorical, and hybrid data.
+Specifically, we map each attribute tuple 𝑎𝑖to a scalar key 𝜋(𝑎𝑖)
+and sort objects by these keys, breaking ties deterministically. For
+numeric data, one option is to generate the key using a space-filling
+curve, such as Z-order [32]. For categorical data, objects can be
+ordered by label, where a label represents either a single categor-
+ical value or an encoded joint assignment of multiple categorical
+attributes. For hybrid data, numeric and label orderings can be com-
+bined: objects may first be grouped by label and then ordered by the
+numeric key within each group, or the numeric key may serve as
+the primary key with labels as the secondary key. Let 𝑝𝑖∈{1, . . . ,𝑛}
+denote the position of object 𝑜𝑖in the resulting sequence.
+We organize this sequence into a binary segment tree over [1,𝑛].
+Each internal node divides its range into two contiguous subranges
+of approximately equal size, and each leaf corresponds to one ob-
+ject. Each node stores an approximate RNG over its objects as a
+base graph. The use of segment trees and approximate RNGs fol-
+lows iRangeGraph [44]. Base graphs are constructed using vector
+distance 𝛿, with each object’s out-degree bounded by 𝑀. Thus, at-
+tributes determine which objects share a base graph, while vector
+distances determine its edges. The hierarchy contains 𝑂(𝑛) base
+graphs, and each object belongs to 𝑂(log𝑛) segments, giving total
+graph storage of 𝑂(𝑛𝑀log𝑛). Any contiguous position range can
+also be represented by 𝑂(log𝑛) tree nodes.
+Within this hierarchy, binary partitioning approximately halves
+the number of covered objects at each level. Compared with larger
+fanouts, it retains more intermediate grouping scales for edge se-
+lection. These additional scales are useful for multi-attribute predi-
+cates, whose qualifying objects may occupy multiple disjoint posi-
+tion ranges: they provide more choices of base graphs for selecting
+edges between ranges and local neighbors within each range. Sec-
+tion 5.5 evaluates this choice by varying the fanout and comparing
+3
+
+
+against a quadtree-based adaptation of iRangeGraph. The binary
+hierarchy achieves higher throughput on the evaluated workloads.
+A query predicate 𝜑𝑞defines a query region consisting of the
+attribute tuples satisfying the predicate. The positions of indexed
+objects in this region form a range set I𝑞= Ψ(𝜑𝑞) = {𝐼1, . . . , 𝐼𝑡},
+where the ranges are maximal, contiguous, mutually disjoint, and
+sorted by their left endpoints, satisfying
+𝑡⋃︂
+𝑗=1
+𝐼𝑗= {𝑝𝑖| 𝑜𝑖∈𝐷𝜑𝑞}.
+Each range contains only qualifying objects, and consecutive ranges
+are separated by non-qualifying objects. Hybrid search can there-
+fore be expressed as multi-range filtering ANN search over the
+sorted sequence. This representation applies to the attribute pred-
+icates defined earlier, including Boolean combinations, negation,
+and cross-attribute comparisons, allowing them to share the same
+graph composition and search mechanisms.
+The usefulness of a base graph depends not only on how many
+objects satisfy the predicate but also on how these objects are
+distributed in the sequence. To characterize this distribution, we
+distinguish global and local selectivity. The global selectivity is
+𝑠= |𝐷𝜑𝑞|/𝑛, the fraction of qualifying objects in the dataset, which
+is independent of the ordering. For 𝐷𝜑𝑞≠∅, we define the min-
+imum covering range as 𝐼min = [𝐿, 𝑅], where 𝐿= min𝑜𝑖∈𝐷𝜑𝑞𝑝𝑖
+and 𝑅= max𝑜𝑖∈𝐷𝜑𝑞𝑝𝑖. It covers the entire range set I𝑞, including
+non-qualifying objects in the intervening gaps. Its local selectivity
+is
+𝑠min =
+|𝐷𝜑𝑞|
+𝑅−𝐿+ 1,
+(1)
+where 𝑅−𝐿+1 is the number of objects in the covering range. Since
+|𝐷𝜑𝑞| ≤𝑅−𝐿+ 1 ≤𝑛, we have 𝑠≤𝑠min ≤1. A larger 𝑠min means a
+smaller proportion of non-qualifying objects within 𝐼min. Even when
+global selectivity is low, concentrating qualifying objects can make
+base graphs with a higher qualifying-object density available for
+edge selection. We therefore aim to increase 𝑠min through attribute-
+based ordering.
+The hierarchy provides reusable edges at multiple scales, while
+I𝑞identifies the objects selected by each query. Section 3.2 ad-
+dresses Challenge 2 by selecting these edges on demand to support
+navigation within and between ranges.
+3.2
+PDG Composition and Search
+Given the exact range set I𝑞, we compose a PDG on demand during
+ANN search. Its vertices are qualifying objects, and an object’s
+outgoing edges are selected when it is expanded. Each PDG edge
+either comes directly from a base graph or represents a short path
+through non-qualifying intermediate objects, with both endpoints
+satisfying the predicate.
+3.2.1
+Edge Selection Strategy. iRangeGraph’s edge selection strat-
+egy targets a single contiguous range. When a query region cor-
+responds to multiple disjoint ranges, a straightforward extension
+searches each range independently and merges the local results. If
+each of the 𝑡ranges contains at least 𝑘objects, this approach re-
+trieves 𝑡×𝑘local candidates although only𝑘final results are needed,
+incurring additional search and merging costs. It also ignores cross-
+range edges available in the base graphs. We therefore coordinate
+cross-range and intra-range edge selection within a unified ANN
+search over the objects represented by I𝑞. Cross-range selection
+considers the entire range set to support navigation between ranges,
+while intra-range selection reserves a separate neighbor budget for
+local exploration.
+Algorithm 2 extends iRangeGraph’s top-down traversal and skip-
+layer strategy (Algorithm 1). Each call examines base graphs along
+the root-to-leaf path containing its current object and initializes
+local bounds [𝐿, 𝑅] to 𝐼min = [𝐼1.𝑙, 𝐼𝑡.𝑟], where 𝐼𝑗.𝑙and 𝐼𝑗.𝑟denote
+the endpoints of 𝐼𝑗. Qualifying neighbors are retained as candidates.
+For a non-qualifying neighbor, DFS recursively restarts the same
+procedure from the root along that object’s tree path when the re-
+maining hop budget permits. With ℎ𝑜𝑝= 2, candidates are reached
+through at most two base-graph edges, potentially from different
+layers; tree descent does not consume graph hops. Non-qualifying
+intermediate objects serve only to discover qualifying endpoints:
+their query-vector distances are not computed, and they do not
+enter the ANN search queue.
+Algorithm 2: Cross-Range Edge Selection (CrossRange)
+Input: 𝑜; 𝑐𝑜𝑢𝑛𝑡; I𝑞= {𝐼1, . . . , 𝐼𝑡}: sorted, disjoint position ranges;
+𝜑𝑞: query predicate; N; ℎ𝑜𝑝: remaining hop budget.
+Output: U: at most 𝑐𝑜𝑢𝑛𝑡qualifying candidates.
+1 if ℎ𝑜𝑝≤0 or 𝑐𝑜𝑢𝑛𝑡≤0 or I𝑞= ∅then
+2
+return ∅;
+3 U ←∅; 𝑙𝑎𝑦←0; [𝑙,𝑟] ←[1,𝑛]; [𝐿, 𝑅] ←[𝐼1.𝑙, 𝐼𝑡.𝑟];
+4 while 𝑙< 𝑟and |U| < 𝑐𝑜𝑢𝑛𝑡do
+5
+[𝑙𝑐,𝑟𝑐] ←the child range of [𝑙,𝑟] containing the position of 𝑜;
+6
+if [𝑙𝑐,𝑟𝑐] ∩[𝐿, 𝑅] ≠[𝑙,𝑟] ∩[𝐿, 𝑅] then
+7
+foreach 𝑢∈N𝑙𝑎𝑦,𝑜do
+8
+if 𝜑𝑞(𝑎𝑢) = true then
+9
+U ←U ∪{𝑢};
+10
+else if ℎ𝑜𝑝> 1 then
+11
+U ←U ∪CrossRange(𝑢,𝑐𝑜𝑢𝑛𝑡−
+|U|, I𝑞,𝜑𝑞, N,ℎ𝑜𝑝−1);
+12
+if |U| ≥𝑐𝑜𝑢𝑛𝑡then
+13
+return U;
+14
+(𝑙,𝑟,𝑙𝑎𝑦) ←(𝑙𝑐,𝑟𝑐,𝑙𝑎𝑦+ 1);
+15 return U;
+Using 𝐼min alone can lead to unnecessary graph inspections be-
+cause it includes non-qualifying gaps between ranges. A segment
+may intersect 𝐼min without containing any qualifying objects. Like-
+wise, a segment and its child may cover the same qualifying objects
+despite having different intersections with 𝐼min. We therefore refine
+layer selection using the exact range set I𝑞. Let [𝑙,𝑟] denote the
+current segment and [𝑙𝑐,𝑟𝑐] its child containing the current object’s
+sorted position. The following two rules avoid inspections that the
+covering-range test cannot eliminate.
+Opt 1: Early termination. If [𝑙,𝑟] ∩
+(︂⋃︁
+𝐼∈I𝑞𝐼
+)︂
+= ∅, neither the
+current segment nor its descendants contain qualifying objects. We
+terminate the current call and return the candidates collected so
+far; other DFS branches continue.
+4
+
+
+Opt 2: Layer skipping. If the intersection is nonempty and [𝑙,𝑟] ∩
+(︂⋃︁
+𝐼∈I𝑞𝐼
+)︂
+= [𝑙𝑐,𝑟𝑐] ∩
+(︂⋃︁
+𝐼∈I𝑞𝐼
+)︂
+, the child covers all qualifying ob-
+jects in the current segment. We skip the current layer’s adjacency
+list and descend to the child, repeating this decision while the qual-
+ifying coverage remains unchanged.
+Algorithm 3: CrossRange: Optimized Layer Decisions
+/* Initialize (𝑗𝐿, 𝑗𝑅) ←(1,𝑡) before the while-loop in
+each call. Insert the following steps after Line 5
+of Algorithm 2.
+*/
+1 while 𝑗𝐿≤𝑗𝑅and 𝐼𝑗𝐿.𝑟< 𝑙do 𝑗𝐿←𝑗𝐿+ 1 ;
+2 while 𝑗𝐿≤𝑗𝑅and 𝐼𝑗𝑅.𝑙> 𝑟do 𝑗𝑅←𝑗𝑅−1 ;
+3 if 𝑗𝐿> 𝑗𝑅then return U ;
+4 [𝐿, 𝑅] ←[max(𝑙, 𝐼𝑗𝐿.𝑙), min(𝑟, 𝐼𝑗𝑅.𝑟)];
+Algorithm 3 tracks the first and last ranges intersecting the
+current segment. During descent, their indices move inward: if no
+intersecting range remains, the call terminates; otherwise, [𝐿, 𝑅]
+is tightened for the skip-layer test. Each recursive call initializes
+its own indices and bounds using the unchanged range set I𝑞. By
+terminating descent or skipping layers, these rules reduce graph
+inspections and the associated edge selection cost, at the expense
+of potentially omitting some two-hop paths.
+1
+2
+5
+6
+3
+4
+7
+8
+9
+10
+13
+14
+11
+12
+15
+16
+Attribute space
+Current object
+Search
+Selected candidate
+Skip
+Query region
+Pruning
+Graph edge
+Layer descent
+[1,16]
+Start
+sg1 [1,8]
+sg2 [9,16]
+Skipped
+[1,4]
+sg3 [5,8]
+Stop
+sg4 [9,12]
+sg5 [13,16]
+2
+7
+10
+16
+15
+6
+8
+13
+9
+14
+7
+4
+6
+8
+10
+15
+9
+14
+7
+5
+6
+8
+10
+9
+11
+L0
+L1
+L2
+[7,8]
+7
+8
+L3
+L4
+I1 = [1,4]
+I2 = [11,12]
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10 11 12 13 14 15 16
+Figure 2: Cross-range edge selection from object 2 (𝑀= 3,
+ℎ𝑜𝑝= 2, 𝑐𝑜𝑢𝑛𝑡= 2). IDs denote Z-order positions.
+Figure 2 illustrates selection for current object 2 with I𝑞=
+{[1, 4], [11, 12]}. The path 2 →7 →4 discovers object 4 through
+the edge 7 →4 in 𝑠𝑔1. Since 𝑠𝑔3 = [5, 8] contains no qualifying
+objects, Opt 1 terminates further descent from object 7 at this seg-
+ment. The edge 2 →10 initiates exploration from object 10. Here,
+𝑠𝑔2 and its child 𝑠𝑔4 have identical qualifying coverage, [11, 12], so
+Opt 2 skips 𝑠𝑔2. The edge 10 →11 in 𝑠𝑔4 then discovers object 11.
+These paths yield the PDG edges 2 →4 and 2 →11.
+(a) Expand o
+(b) Later expand b
+o
+t
+a
+b
+δ(xo, xa) < δ(xo, xb)
+o
+t
+b
+c
+xq
+δ(xq, xc) < δ(xq, xb)
+DFS path
+Intra-range edge
+Distance
+Figure 3: Intra-range selection: (a) a local neighbor of 𝑜; (b) re-
+finement after expanding 𝑏. Solid arrows denote intra-range
+edges; dashed arrows trace DFS through non-qualifying ob-
+ject 𝑡(×). Filled circles mark the current object.
+Cross-range selection does not reserve a separate budget for
+local neighbors. We therefore complement it with iRangeGraph’s
+intra-range strategy (Algorithm 1), applied to the range 𝐼∗∈I𝑞con-
+taining each expanded object’s sorted position. Figure 3 illustrates
+two benefits, with 𝑜,𝑎positioned in 𝐼1 and 𝑏,𝑐in 𝐼2. In panel (a),
+the path 𝑜→𝑡→𝑏reaches another range through non-qualifying
+object 𝑡, while intra-range selection exposes a direct neighbor 𝑎
+with 𝛿(x𝑜, x𝑎) < 𝛿(x𝑜, x𝑏). In panel (b), subsequently expanding 𝑏
+during ANN search exposes the within-range edge 𝑏→𝑐, where
+𝛿(x𝑞, x𝑐) < 𝛿(x𝑞, x𝑏). This expansion is separate from the earlier
+two-hop DFS initiated at 𝑜. Intra-range selection thus provides di-
+rect local edges and supports further refinement after transitions
+between ranges.
+3.2.2
+Search on the PDG. We perform standard ANN search from
+a small set of sampled qualifying entry points. For each expanded
+object, we combine the neighbors returned by intra-range and
+cross-range selection, compute query-vector distances for distinct
+unvisited candidates, and update the candidate queue and a result
+set of capacity 𝑒𝑓. The respective candidate budgets are 𝑀and
+⌈𝑀/2⌉, with ℎ𝑜𝑝= 2 for cross-range selection. In this basic mode,
+only qualifying objects enter the candidate queue and result set. The
+search returns up to 𝑘closest retained objects. PDG composition
+proceeds with the search, without materializing the complete graph
+beforehand.
+3.2.3
+Analysis. We analyze edge selection for one expanded object
+using the exact range set I𝑞. Let 𝑛be the number of objects, 𝑡=
+|I𝑞|, and 𝑀the maximum out-degree. With a candidate budget of
+𝑂(𝑀), intra-range selection follows iRangeGraph and has a worst-
+case cost of 𝑂(𝑀log𝑛) per call. Its amortized cost per object over
+all objects in a fixed contiguous range is 𝑂(𝑀+ log𝑛) [44]. For
+cross-range selection, let 𝑏1 count the base graphs whose adjacency
+lists are inspected in the initial call, and 𝑏2 be the maximum such
+count among its second-hop calls, with 𝑏2 = 0 if none occurs. Each
+call follows one root-to-leaf path, so 0 ≤𝑏1,𝑏2 ≤⌈log2 𝑛⌉. Each
+inspected graph contributes at most 𝑀neighbor examinations, and
+an object-level predicate check costs 𝑇𝜑.
+Within each call, the indices identifying the first and last inter-
+secting ranges move monotonically inward, excluding each range
+5
+
+
+at most once. Updating these indices and traversing the tree costs
+𝑂(log𝑛+ 𝑡). The initial call examines at most 𝑀𝑏1 neighbors and
+triggers at most 𝑀𝑏1 second-hop calls, each examining at most
+𝑀𝑏2 neighbors. With expected constant-time insertion and mem-
+bership tests for candidate sets, the total cross-range cost is 𝑂((1 +
+𝑀𝑏1)(log𝑛+𝑡)+𝑀𝑏1(1+𝑀𝑏2)𝑇𝜑). For constant-time predicate eval-
+uation, substituting 𝑏1,𝑏2 = 𝑂(log𝑛) gives the worst-case bound
+𝑂(𝑀2 log2 𝑛+ 𝑀𝑡log𝑛). Pruning, layer skipping, and termination
+upon reaching the candidate budget can reduce graph inspections
+and recursive calls. These bounds exclude range-set derivation,
+entry-point selection, and query-vector distance computations.
+Limitations. The basic PDG relies on the exact range set I𝑞, whose
+derivation and processing can be expensive. With Z-order, for ex-
+ample, the curve may repeatedly enter and leave a compact query
+region, producing many disjoint ranges. For label-sorted data, each
+label occupies a contiguous range, whether it represents a sin-
+gle categorical value or an encoded joint assignment. Selecting
+many labels scattered throughout the ordering can nevertheless pro-
+duce numerous disjoint ranges. Processing these ranges increases
+segment-location and edge-selection overhead. If individual ranges
+also contain few objects, they can restrict intra-range navigation
+and increase reliance on cross-range exploration. Section 4 ad-
+dresses these issues through two complementary optimizations.
+Summary-guided graph selection uses attribute summaries to guide
+edge selection without deriving or explicitly processing the com-
+plete exact range set. Range merging reduces the number of ranges
+and broadens intra-range exploration by combining nearby ranges
+while controlling the number of included non-qualifying objects.
+When exact decomposition is expensive, conservative approximate
+covers can instead provide enlarged navigation ranges directly.
+4
+PDG Optimization
+This section addresses Challenge 3: efficiently locating relevant base
+graphs and selecting suitable graph scales. In the basic procedure,
+graph selection relies on the exact range set, whose derivation and
+processing can both be costly when qualifying objects occupy many
+disjoint ranges. This can occur even with two numeric attributes.
+For example, consider 𝑛/2 grid rows, each containing two objects
+at 𝑥= 0 and 𝑥= 1. With a Morton encoding whose least significant
+bit comes from 𝑥, Z-order alternates between the two columns. A
+rectangular query selecting one column therefore produces 𝑛/2
+singleton ranges. Explicitly enumerating 𝑡exact ranges requires
+Ω(𝑡) time, resulting in Ω(𝑛) enumeration overhead in the worst
+case before ANN search begins.
+We address these costs through two complementary techniques.
+Summary-guided graph selection replaces exact-range tests with
+conservative predicate evaluation over segment summaries, al-
+lowing irrelevant segments and unnecessary layers to be skipped.
+Range merging reduces the number of navigation ranges and broad-
+ens intra-range exploration. The enlarged ranges can be obtained
+by merging existing exact ranges or by directly generating conser-
+vative covers; the latter also avoids exact range decomposition.
+4.1
+Summary-Guided Graph Selection
+We summarize each segment using numeric MBRs, label bitmaps,
+or both, according to its attribute types. Predicate evaluation over
+these summaries determines whether the segment can contain
+qualifying objects and guides the selection of its base graph.
+4.1.1
+Attribute Summaries and Graph Selection. Attribute sum-
+maries are constructed bottom-up from the objects in each segment.
+For a segment 𝑆, let Eval(𝑆,𝜑𝑞) return F if the summaries establish
+that no object satisfies the predicate, T if they establish that every
+object satisfies it, and U otherwise. An outcome of U means that
+neither conclusion can be established from the summaries.
+For numeric attributes, MBR(𝑆) is the smallest axis-aligned hy-
+perrectangle enclosing the objects’ numeric attribute tuples. Leaf
+bounds come from their objects, and internal nodes combine their
+children’s coordinate-wise minima and maxima. For a numeric
+box predicate defining query region 𝑅𝜑, evaluation returns F if
+the MBR is disjoint from 𝑅𝜑, T if it lies entirely within 𝑅𝜑, and
+U otherwise. These bounds also support conservative evaluation
+of cross-attribute comparisons. For example, if 𝑎(1) and 𝑎(2) have
+bounds [𝑙1,𝑢1] and [𝑙2,𝑢2] within 𝑆, then
+Eval(𝑆,𝑎(1) < 𝑎(2)) =
+⎧⎪⎪⎪⎨
+⎪⎪⎪⎩
+F,
+𝑙1 ≥𝑢2,
+T,
+𝑢1 < 𝑙2,
+U,
+otherwise.
+These tests use the original attribute values, independently of any
+normalization used for Z-order encoding.
+For label attributes, each segment stores a single bitmap record-
+ing the labels present among its objects. When multiple label at-
+tributes are present, their value combinations are encoded as com-
+posite labels and represented in the same bitmap. Internal-node
+bitmaps are obtained by taking the bitwise OR of their children’s
+bitmaps. A label condition corresponds to a set of qualifying labels
+under this encoding. Evaluation returns F if the segment’s label
+set is disjoint from this set, T if it is contained in this set, and U
+otherwise.
+For data containing both numeric and label attributes, each seg-
+ment maintains a global numeric MBR and a label bitmap. When
+the encoded label cardinality is small, we may additionally main-
+tain a numeric MBR for each label present in the segment. Each
+such MBR covers only objects carrying that label, providing tighter
+numeric bounds within the corresponding group. For larger label
+domains, we use the global MBR and label bitmap without these
+additional per-label summaries.
+A query predicate may combine the numeric and label condi-
+tions described above through Boolean operators. We evaluate the
+complete predicate by combining these conditions’ segment-level
+outcomes using conservative Boolean rules. AND returns F if any
+operand is F and T if all operands are T. OR returns F if all operands
+are F and T if any operand is T. NOT exchanges T and F while
+preserving U. All remaining cases return U.
+The result for the complete predicate then guides graph selection.
+A segment can be excluded only when its summary evaluation
+certifies that it contains no qualifying objects. We express this
+condition as
+Reject(𝑆) = (︁Eval(𝑆,𝜑𝑞) = F)︁.
+(2)
+Using Reject defined in Equation 2, we apply the two traversal
+rules from Section 3.2 through attribute summaries. For the current
+segment 𝑆, let 𝑆𝑐be its child containing the current object 𝑜, and
+let 𝑆𝑠be the sibling of 𝑆𝑐.
+6
+
+
+Opt 1: Early termination. If Reject(𝑆) holds, neither 𝑆nor its
+descendants contain qualifying objects. The current call returns
+its accumulated candidates without descending further; other DFS
+branches continue.
+Opt 2: Layer skipping. If Reject(𝑆𝑠) holds, all qualifying objects
+in 𝑆lie in 𝑆𝑐. We skip the current layer’s adjacency list and descend
+directly to 𝑆𝑐.
+Query region
+Searched
+Pruned
+Skipped
+Attribute space
+Search tree
+1
+2
+5
+6
+3
+4
+7
+8
+9
+10
+13
+14
+11
+12
+15
+16
+R1
+R2
+MBR(sg3)
+MBR(sg5)
+Rφ = R1 ∪ R2
+[1,16]
+sg1
+[1,8]
+sg2
+[9,16]
+[1,4]
+sg3
+[5,8]
+sg4
+[9,12]
+sg5
+[13,16]
+Skipped
+o = 7 o = 10
+Stop
+Reject
+Eval = F
+Eval = F
+L0
+L1
+L2
+Figure 4: MBR-based early termination and layer skipping.
+Example 1. Figure 4 illustrates the rules for numeric attributes.
+Since the MBR of 𝑠𝑔3 is disjoint from 𝑅𝜑, descent from object 7
+stops at 𝑠𝑔3. During exploration from object 10, sibling segment
+𝑠𝑔5 is rejected for the same reason. All qualifying objects in 𝑠𝑔2
+therefore lie in 𝑠𝑔4, allowing edge selection to skip 𝑠𝑔2 and descend
+directly to 𝑠𝑔4.
+Algorithm 4 replaces exact-range layer tests with Reject while
+retaining bounded-depth DFS. The intra-range component invokes
+this procedure with ℎ𝑜𝑝= 1 and skips visited objects before adding
+qualifying candidates to U, so visited objects do not consume its
+candidate budget. This component allocates a separate budget to
+direct qualifying neighbors without restricting them to a single
+exact range. The cross-range component uses ℎ𝑜𝑝= 2 to discover
+qualifying neighbors through direct edges or two-hop paths con-
+taining non-qualifying intermediate objects. For each expanded
+object, the candidate budgets for intra-range and cross-range edge
+selection are 𝑀and ⌈𝑀/2⌉, respectively.
+In the summary-guided implementation, entry points are sam-
+pled from conservative position covers and may therefore fail the
+predicate. These sampled entries may still be evaluated against
+the query vector, inserted into the ANN candidate queue, and ex-
+panded to initiate traversal. During DFS, objects encountered solely
+as non-qualifying intermediates serve only for edge discovery: their
+query-vector distances are not computed, and they are not inserted
+into the ANN queue. Only qualifying objects enter the retained
+result set.
+4.1.2
+Complexity Analysis. Across 𝑂(𝑛) segments, numeric MBRs
+require 𝑂(𝑛𝑚num) scalar values, where 𝑚num is the number of nu-
+meric attributes. Label bitmaps require 𝑂(𝑛𝐶) bits, where 𝐶is the
+cardinality of the encoded label domain, including composite labels
+Algorithm 4: CrossRange-Summary
+Input: 𝑜; 𝑐𝑜𝑢𝑛𝑡; ℎ𝑜𝑝; N; 𝜑𝑞.
+Output: U: at most 𝑐𝑜𝑢𝑛𝑡qualifying neighbor candidates.
+1 if ℎ𝑜𝑝≤0 or 𝑐𝑜𝑢𝑛𝑡≤0 then
+2
+return ∅;
+3 U ←∅; 𝑙𝑎𝑦←0; 𝑆←root segment;
+4 while 𝑆is not a leaf and |U| < 𝑐𝑜𝑢𝑛𝑡do
+5
+if Reject(𝑆) then
+6
+return U;
+7
+𝑆𝑐←the child of 𝑆containing 𝑜;
+8
+𝑆𝑠←the sibling of 𝑆𝑐;
+9
+if ¬Reject(𝑆𝑠) then
+10
+foreach 𝑢∈N𝑙𝑎𝑦,𝑜do
+11
+if 𝜑𝑞(𝑎𝑢) = true then
+12
+U ←U ∪{𝑢};
+13
+else if ℎ𝑜𝑝> 1 then
+14
+U ←U ∪CrossRange-Summary(𝑢,𝑐𝑜𝑢𝑛𝑡−
+|U|,ℎ𝑜𝑝−1, N,𝜑𝑞);
+15
+if |U| ≥𝑐𝑜𝑢𝑛𝑡then
+16
+return U;
+17
+(𝑆,𝑙𝑎𝑦) ←(𝑆𝑐,𝑙𝑎𝑦+ 1);
+18 return U;
+when multiple label attributes are combined. Hybrid data require
+both summaries. Optional per-label MBRs add 𝑂(𝑛¯𝑐𝑚num) scalar
+values and 𝑂(𝑛¯𝑐) label identifiers, where ¯𝑐is the average num-
+ber of these MBRs per segment. These costs are additional to the
+𝑂(𝑛𝑀log𝑛) base-graph storage.
+We analyze edge selection for one expanded object, reusing 𝑇𝜑
+from Section 3.2 for the cost of an object-level predicate check.
+Let 𝑇sum bound the cost of a segment-summary test, including
+bitmap processing and any per-label MBR tests for label and hybrid
+data. Each call descends along one root-to-leaf path and performs
+𝑂(log𝑛) summary tests, costing 𝑂(𝑇sum log𝑛), or 𝑂(𝑚num log𝑛)
+for numeric box predicates. If summaries identify every tested seg-
+ment containing no qualifying objects, they reproduce the rejection
+and layer-skipping decisions of exact-range tests. However, a seg-
+ment containing no qualifying objects may still have an MBR that
+intersects the query region. In this case, the summary cannot rule
+out the segment, potentially causing additional graph inspections.
+Using 𝑏1 and 𝑏2 from Section 3.2, the initial call examines at most
+𝑀𝑏1 neighbors and initiates at most 𝑀𝑏1 second-hop calls, each
+examining at most 𝑀𝑏2 neighbors. With expected constant-time
+insertion and membership tests for candidate sets, the two-hop cost
+is𝑂((1+𝑀𝑏1)𝑇sum log𝑛+𝑀𝑏1(1+𝑀𝑏2)𝑇𝜑). Since𝑏1,𝑏2 = 𝑂(log𝑛),
+the worst-case bound is 𝑂((𝑀𝑇sum + 𝑀2𝑇𝜑) log2 𝑛) for two-hop
+selection and 𝑂((𝑇sum + 𝑀𝑇𝜑) log𝑛) for one-hop selection.
+4.2
+Range Merging
+In the range-based search of Section 3.2, intra-range selection is
+confined to the exact range containing the expanded object. When
+qualifying objects occupy many small ranges, this restriction can
+leave too few objects for local refinement. We introduce range
+merging to absorb gaps between adjacent ranges and enlarge the
+7
+
+
+domain of intra-range selection. Objects in the absorbed gaps may
+participate in navigation, while the original predicate determines
+admission to the retained result set. Let Imerge denote the resulting
+navigation range set.
+(a) Before merging
+(b) After merging
+o
+a
+t
+b
+I1
+I2
+Local scope: I1
+...
+o
+a
+b
+xq
+o
+a
+t
+b
+J
+Local scope: J
+...
+o
+a
+b
+xq
+Cross-range may miss b
+Intra-range can reach b
+δ(xo, xb) < δ(xo, xa)
+δ(xq, xb) < δ(xq, xa)
+Figure 5: Range merging broadens intra-range navigation.
+Unlabeled circles represent objects in other ranges.
+Figure 5 illustrates this effect. Before merging, intra-range se-
+lection for 𝑜is restricted to 𝐼1, exposing neighbor 𝑎but excluding
+nearby object 𝑏, whose position lies in 𝐼2. Merging the two ranges
+into 𝐽allows the existing edge 𝑜→𝑏to be considered during
+intra-range selection.
+To limit the additional objects included in the navigation domain,
+we use 𝜌≥1 to require ∑︁
+𝐽∈Imerge |𝐽| ≤𝜌|𝐷𝜑𝑞| for a nonempty
+exact range set I𝑞. Here, |𝐽| counts the object positions in 𝐽, and
+|𝐷𝜑𝑞| is obtained by summing the lengths of the exact ranges. This
+bound applies to the entire navigation domain and limits the total
+number of included non-qualifying objects to (𝜌−1)|𝐷𝜑𝑞|; it does
+not impose the same ratio on each individual range.
+We construct the merged ranges by preferentially absorbing
+smaller gaps. Starting with 𝐼min, a max-heap selects the largest
+internal gaps as separators until the total number of objects in the
+remaining ranges satisfies the bound. Unselected gaps are absorbed
+into the navigation ranges, which are then emitted in position order.
+If 𝐼min already satisfies the bound, all internal gaps can be absorbed,
+and 𝐼min is used directly as a single navigation range.
+This merging procedure requires an existing exact range set.
+When deriving that set is expensive, an alternative is to gener-
+ate enlarged navigation ranges directly by stopping Morton-prefix
+decomposition early. For a numeric box predicate over Z-order
+data, each spatial cell corresponds to a contiguous code interval.
+Cells disjoint from the query region are discarded, and fully con-
+tained cells contribute their entire code intervals. For a partially
+intersecting cell 𝐶, we emit its code interval and stop subdivision
+when 𝑧max(𝐶) −𝑧min(𝐶) + 1 ≤𝜏, where 𝑧min(𝐶) and 𝑧max(𝐶) are
+its code bounds and 𝜏≥1 controls the stopping granularity. Other-
+wise, subdivision continues. The emitted code intervals are mapped
+to object-position ranges, and overlapping ranges are coalesced
+to form Imerge. This produces a conservative cover without first
+materializing the complete exact range set. Unlike 𝜌, 𝜏controls
+code-space granularity and does not bound the number of included
+non-qualifying objects relative to qualifying objects.
+Both constructions support ANN search over the union of Imerge,
+using the navigation range containing the current object’s position
+for intra-range selection. For range-based cross-range selection,
+layer decisions use I𝑞when available and the conservative cov-
+ering ranges otherwise. Cross-range edge selection returns only
+candidates satisfying the original predicate. Non-qualifying ob-
+jects reached through intra-range navigation may have their query-
+vector distances computed, enter the candidate queue, and be ex-
+panded. Objects visited solely as non-qualifying cross-range DFS
+intermediates remain limited to edge discovery. Only qualifying
+objects enter the retained result set, from which the search re-
+turns up to 𝑘nearest retained objects. Additional navigation objects
+therefore increase search work without occupying retained-result
+capacity.
+When 𝑠min is high, qualifying objects occupy a large fraction of
+𝐼min, so navigation within this covering range includes relatively
+few non-qualifying objects. ANN search within 𝐼min, while retaining
+only qualifying objects in the result set, can therefore be efficient.
+By Equation 1, 𝐼min satisfies the total-size bound if and only if
+𝑠min ≥1/𝜌, allowing it to serve directly as a single navigation
+range.
+4.3
+Discussion
+Both optimizations depend on the distribution of qualifying objects.
+Even with the same global and local selectivities, queries may in-
+duce different numbers and lengths of ranges, creating different
+opportunities for layer skipping and range merging. When 𝑠min is
+low and qualifying objects are dispersed throughout 𝐼min, coarse
+segments may contain qualifying objects in both children. Neither
+child can then be rejected, and the sibling test cannot skip the par-
+ent layer. At the same time, absorbing enough gaps to substantially
+reduce the number of navigation ranges may exceed the limit im-
+posed by 𝜌. Coarser approximate covers can reduce the number of
+ranges but may also admit many non-qualifying navigation objects.
+The gains from these optimizations may therefore be limited for
+predicates whose qualifying objects remain widely dispersed under
+the chosen ordering. Improving attribute ordering could further
+increase local selectivity and reduce fragmentation, strengthening
+graph selection and local navigation for such predicates.
+5
+Experiments
+We ask when composing a graph for the query predicate pays for
+the extra work of selecting its edges. We first compare three search
+strategies on the same base graphs. We then vary the number and
+locality of the filtering attributes, examine the effect of tree fanout,
+and quantify the cost of constructing and storing the hierarchy.
+5.1
+Experimental Setup
+Datasets and workloads. Table 1 lists the five datasets. We use the
+public SIFT and GIST vectors,1 the 10M subset of SpaceV,2 GloVe
+embeddings,3 and one million images from WIT.4 Each workload
+contains 1,000 query vectors. We use squared Euclidean distance
+and compute recall@10 against the exact ten nearest qualifying
+objects. Global selectivity is the fraction of objects satisfying a
+predicate. Each workload targets one of five values: 10%, 5%, 1%,
+1http://corpus-texmex.irisa.fr/
+2https://github.com/microsoft/SPTAG/tree/main/datasets/SPACEV1B
+3https://www.kaggle.com/datasets/jatinchawda/glove-corpus
+4https://github.com/google-research-datasets/wit
+8
+
+
+10
+5
+1
+0.5
+0.1
+10
+100
+1,000
+QPS
+SIFT10M
+10
+5
+1
+0.5
+0.1
+SpaceV10M
+10
+5
+1
+0.5
+0.1
+GloVe2.2M
+10
+5
+1
+0.5
+0.1
+GIST1M
+10
+5
+1
+0.5
+0.1
+WIT1M
+Global selectivity (%)
+iPreGraph
+iRangeGraph-Z
+Post-filter
+CGIF
+HNSW
+IVFPQ
+ACORN-25
+Curator (B-tree)
+NaviX
+Figure 6: Two-attribute numeric filtering. Selectivity decreases from left to right.
+0.5%, or 0.1%. Thus 0.1% corresponds to about 1,000 qualifying
+objects per million.
+Table 1: Datasets and filtering attributes.
+Dataset
+Objects
+Dim.
+Attributes
+SIFT10M
+10M
+128
+Synthetic
+SpaceV10M
+10M
+100
+Synthetic
+GloVe2.2M
+2.20M
+300
+Synthetic
+GIST1M
+1M
+960
+Synthetic
+WIT1M
+1M
+2,048
+Image height and width
+On the first four datasets, numeric predicates constrain two
+integer attributes drawn from [0,𝑛−1], where 𝑛is the dataset size.
+We also evaluate four numeric attributes on GIST1M. Categorical
+queries specify a set of allowed labels drawn from a domain of 1,000.
+Hybrid queries use a separate ten-label domain and combine label
+membership with two closed numeric intervals. On WIT1M, the
+rectangles constrain the images’ recorded heights and widths. The
+categorical and hybrid studies therefore use the first four datasets.
+Index configurations and baselines. iPreGraph uses a maximum
+base-graph degree of 𝑀= 40 and a construction search breadth
+of 1,000. Its intra-range and cross-range candidate budgets are 𝑀
+and ⌈𝑀/2⌉, respectively, with a two-hop limit for cross-range ex-
+ploration. To examine the effect of edge selection, we compare
+iPreGraph, Post-filter, and iRangeGraph-Z on the same Z-ordered
+numeric index. Post-filter searches the smallest interval covering
+all qualifying positions, 𝐼min, and checks the predicate before re-
+turning a candidate. Nonqualifying objects within this interval can
+still guide navigation. iRangeGraph-Z applies iRangeGraph’s prob-
+abilistic multi-attribute search rule to the shared base graphs [44].
+External indexes include Faiss HNSW and IVFPQ [10], ACORN-
+25 (25-64) [34], NaviX [35], Curator [19], and CGIF [28]. Faiss and
+ACORN follow FANNBench [24]. For two-attribute filtering at 0.1%
+on the two 10M datasets, ACORN uses its native result selector.
+NaviX uses adaptive-local search. NaviX and CGIF use 𝑀= 40
+and construction breadth 1,000. CGIF combines its graph with a
+4,096-list inverted file. We use a moving window of three and a
+replacement ratio of 0.1. We exclude workload-trained indexes such
+as SIEVE [25].
+We evaluate Curator only at selectivities of 1%, 0.5%, and 0.1%.
+For numeric and hybrid queries, Curator (B-tree) obtains candidate
+IDs through an auxiliary B-tree, checks the remaining predicate
+conditions, and passes the sorted qualifying IDs to its search inter-
+face. For categorical queries, we also evaluate Curator’s native label
+index. Single-label queries directly use the label index, while label
+disjunctions merge posting lists online before invoking temporary-
+tree search.
+Experimental environment and metrics. Experiments run
+on Ubuntu 22.04 with Intel Xeon Platinum 8352Y processors and
+256 GB of RAM. Queries execute serially on one pinned CPU core,
+with the same search parameters applied to every query in a batch.
+We evaluate query efficiency using measured throughput (QPS)
+at Recall@10 ≥0.90. Throughput figures display measured points
+that satisfy this recall requirement and achieve at least 10 QPS.
+For iPreGraph and baselines accepting per-object predicate flags,
+index loading and flag preparation precede search timing. Traver-
+sal, edge selection, and query-dependent pruning are included in
+the measured search time. NaviX also includes the cost of finding
+qualifying entry objects from the flags. Curator’s query time in-
+cludes online filtering, generation and sorting of qualifying IDs,
+temporary-tree construction where required, vector search, and
+result materialization.
+5.2
+Multi-dimensional Numeric Filtering
+iPreGraph achieves the highest throughput among all evaluated
+external baselines across the 25 dataset–selectivity combinations
+(Figure 6), with a geometric mean speedup of 2.66×. CGIF is the
+strongest external baseline in 17 of these combinations. The geomet-
+ric mean speedups of iPreGraph over the fastest external baseline
+are 1.44×, 1.71×, 2.91×, 4.71×, and 3.98× at selectivities of 10%, 5%,
+1%, 0.5%, and 0.1%, respectively. These results demonstrate the effec-
+tiveness of predicate-dedicated navigation across different dataset
+scales and filtering conditions.
+The shared-index comparison demonstrates the value of select-
+ing edges for the predicate. At 0.1% selectivity, iPreGraph delivers
+1.57–4.24× the throughput of iRangeGraph-Z and 3.57–11.69× that
+of Post-filter on identical base graphs. Cross-range selection con-
+nects qualifying groups, while intra-range selection supplies neigh-
+bors within them. This combination gives the search access to edges
+suited to the qualifying set. At both 0.5% and 0.1%, iPreGraph leads
+all evaluated strategies on every dataset. The benefit varies with the
+workload, as illustrated by SIFT10M at 1%, where iRangeGraph-Z
+achieves 1,494 QPS compared with 1,137 for iPreGraph.
+9
+
+
+10
+5
+1
+0.5
+0.1
+10
+100
+1,000
+QPS
+SIFT10M
+10
+5
+1
+0.5
+0.1
+SpaceV10M
+10
+5
+1
+0.5
+0.1
+GloVe2.2M
+10
+5
+1
+0.5
+0.1
+GIST1M
+Global selectivity (%)
+iPreGraph
+iPreGraph-local
+Post-filter
+CGIF
+HNSW
+IVFPQ
+ACORN-25
+Curator (B-tree)
+NaviX
+Curator (tags)
+Figure 7: Categorical filtering. iPreGraph-local uses span-restricted label sets, while the other series use unrestricted sets.
+Curator (tags) processes disjunctions online.
+The advantage of iPreGraph becomes particularly pronounced
+under restrictive numeric predicates. On GIST1M, its speedup over
+CGIF increases from 1.52× at 10% selectivity to 17.90× at 0.1%. The
+results also extend to real filtering attributes. On WIT1M, iPreGraph
+achieves 2,663 QPS at 0.1% selectivity, compared with 2,397 QPS for
+Curator (B-tree), while CGIF reaches a maximum recall of 62.34%
+within the tested search parameters. On the two 10M datasets,
+ACORN-25’s highest measured recalls at 0.1% selectivity are 21.96%
+and 12.48%, respectively, illustrating the difficulty of maintaining
+recall under restrictive numeric predicates.
+10
+5
+1
+0.5
+0.1
+Global selectivity (%)
+100
+500
+1,000
+5,000
+Queries per second
+iPreGraph
+iRangeGraph-Z
+Post-filter
+2 attributes
+4 attributes
+Figure 8: Two- and four-attribute numeric filtering on
+GIST1M. Marker shape identifies the search strategy and
+line style identifies the number of attributes.
+Two versus four attributes. iPreGraph retains its advantage as
+filtering involves more attributes. On the four-attribute GIST1M
+workload, it outperforms both shared-index alternatives at all five
+selectivities, reaching 1.20–5.65× the throughput of iRangeGraph-
+Z (Figure 8). At 0.1%, the respective throughputs are 1,386 QPS
+for iPreGraph, 245 for iRangeGraph-Z, and 59 for Post-filter. CGIF
+achieves 219 QPS on the same workload. At 5% and 10% selectiv-
+ity, however, the throughput difference between iPreGraph and
+CGIF falls below 0.4%, indicating that their performance becomes
+comparable under less restrictive four-attribute predicates.
+The attribute ordering helps explain this advantage. At 0.1%,
+qualifying objects occupy an average of 55.38 disjoint runs in the
+two-attribute workload and 333.82 in the four-attribute workload,
+while their density within 𝐼min falls from 15.87% to 1.95%. A single
+covering interval consequently includes a larger fraction of nonqual-
+ifying objects. iPreGraph uses attribute summaries to guide graph
+selection across these fragmented groups without enumerating
+every run. Although all three strategies slow down on the four-
+attribute workload, iPreGraph maintains the highest throughput.
+The comparison reflects the combined effect of attribute dimension-
+ality, ordering, and query ranges.
+The dimensionality comparison also reveals a growing advan-
+tage over the shared-index baselines. At 0.1% selectivity, iPreGraph
+achieves 3.54× the throughput of iRangeGraph-Z with two at-
+tributes and 5.65× with four. Its speedup over Post-filter likewise
+increases from 11.69× to 23.41×. This pattern is consistent with the
+greater fragmentation of qualifying positions in the four-attribute
+workload. The reduced density means that a covering interval
+contains more nonqualifying positions relative to qualifying ones.
+Access to graph sources at different scales allows iPreGraph to
+select connections for the relevant groups even when their covering
+interval is sparse.
+5.3
+Categorical Label Filtering
+iPreGraph can exploit label locality within a shared index (Figure 7).
+Restricting the query-label span to 200 increases throughput at
+10% selectivity by factors of 4.55, 6.62, 3.54, and 3.71 on SIFT10M,
+SpaceV10M, GloVe2.2M, and GIST1M, respectively. Concentrat-
+ing the selected labels creates nearby qualifying groups that range
+merging can connect. These gains show how attribute ordering and
+graph composition respond to locality, with both query distribu-
+tions using the same index.
+The comparison with CGIF further illustrates the importance
+of label locality. With unrestricted label sets, CGIF outperforms
+iPreGraph in 12 of the 19 workloads where both methods reach
+the target recall. On GIST1M at 10% selectivity, CGIF achieves 607
+QPS, compared with 265 QPS for iPreGraph. Restricting the label
+span increases the throughput of iPreGraph to 983 QPS, while that
+of CGIF remains approximately 607 QPS. Across the four datasets,
+iPreGraph outperforms CGIF in 17 of the 19 comparable work-
+loads with restricted label spans. These results indicate that the
+distribution of qualifying objects in the attribute ordering plays an
+important role in the effectiveness of graph composition.
+10
+
+
+10
+5
+1
+0.5
+0.1
+10
+100
+1,000
+QPS
+SIFT10M
+10
+5
+1
+0.5
+0.1
+SpaceV10M
+10
+5
+1
+0.5
+0.1
+GloVe2.2M
+10
+5
+1
+0.5
+0.1
+GIST1M
+Global selectivity (%)
+iPreGraph-L1
+iPreGraph-L3
+iPreGraph-Z3
+iPreGraph-Z7
+CGIF
+HNSW
+IVFPQ
+ACORN-25
+Curator (B-tree)
+NaviX
+Figure 9: Hybrid filtering on one label field and two numeric attributes. L and Z denote label-first and numeric-first orderings,
+and the suffix gives the label count. External methods use the Z3 workload.
+With unrestricted label sets, iPreGraph benefits most at low se-
+lectivity. At 0.1%, it leads on SIFT10M, SpaceV10M, and GloVe2.2M,
+achieving 2,097, 1,181, and 1,466 QPS, respectively. On GIST1M, Cu-
+rator’s native label index achieves 3,404 QPS compared with 3,060
+for iPreGraph. At 10%, Post-filter leads on the first three datasets
+and NaviX leads on GIST1M. Thus label selectivity and locality
+jointly determine the benefit of graph composition.
+The label experiment also illustrates the flexibility of composing
+predicates at query time. On SIFT10M at 0.1%, iPreGraph serves the
+single-label and two-label queries at 2,097 QPS. Curator achieves
+1,867 QPS with online disjunction processing. Pre-indexing the
+489 distinct label pairs raises Curator’s throughput to 3,024 QPS at
+90.02% recall, while adding 9,737,055 object–label assignments and
+2.24 seconds of construction time. This comparison exposes a trade-
+off between pre-indexing specific label combinations and resolving
+them during search. Figure 7 uses Curator’s online configuration.
+5.4
+Hybrid Label and Numeric Filtering
+Combining categorical and numeric conditions produces the largest
+throughput gains for iPreGraph (Figure 9). On the Z3 workload,
+iPreGraph outperforms the fastest eligible external baseline across
+all 20 dataset–selectivity combinations, achieving a geometric mean
+speedup of 4.96× and a maximum speedup of 41.71×. CGIF is the
+strongest external baseline in 16 of these combinations. As selec-
+tivity decreases from 10% to 0.1%, the geometric mean speedup
+of iPreGraph increases from 1.80× to 23.46×, demonstrating the
+benefit of predicate-dedicated navigation under restrictive hybrid
+predicates.
+Mixed predicates restrict both label membership and numeric
+ranges. iPreGraph selects edges with respect to their combined
+qualifying set, drawing on base graphs at different scales to support
+navigation within and across relevant attribute groups. At 0.1%
+selectivity, this design delivers 14.63×, 23.96×, 41.71×, and 20.73×
+the throughput of the fastest eligible external baseline on SIFT10M,
+SpaceV10M, GloVe2.2M, and GIST1M, respectively.
+Query-time composition is particularly useful when label com-
+binations and numeric bounds vary between requests. The same
+base graphs serve the tested mixed predicates, while edge selec-
+tion adapts navigation to the complete condition. The QPS mea-
+surements include this selection work, so the observed speedups
+capture the benefit after paying for graph composition. Adjacency
+is composed as search visits objects, concentrating this work on
+the explored portion of the index. Reuse across predicates and on-
+demand selection within each query thus work together to make
+predicate-specific navigation practical across the evaluated work-
+loads.
+The layout comparison further shows how attribute organization
+influences composition. Z3 exceeds L3 on all four datasets at 1%,
+0.5%, and 0.1%, with Z3/L3 throughput ratios of 2.46–4.06 at 0.1%.
+These ratios reflect both ordering and attribute assignment, as
+specified in Section 5.1. Wider numeric intervals can favor label-
+first ordering, as on SIFT10M at 5%, where L3 achieves 1,436 QPS
+compared with 1,200 for Z3. L1 exceeds L3 in 19 of 20 dataset–
+selectivity combinations, while Z7 exceeds Z3 in 14. Label-set size
+and numeric bounds therefore shape the query workload even when
+global selectivity is fixed.
+5.5
+Effect of Index Structure
+The hierarchy experiment supports the use of multiple graph scales
+for edge selection (Figure 10). On the same Z-ordered GIST1M
+workload, the binary tree outperforms fanouts 4 and 10 at all five
+selectivities, by factors of 1.25–1.36 and 1.70–2.50, respectively. Its
+finer hierarchy provides more intermediate ranges from which the
+query can select edges, supporting the choice of binary partitioning
+in iPreGraph.
+A four-way Quadtree directly partitions the attribute space and
+uses rectangle-based pruning with top-down edge selection. The
+binary Z-order hierarchy leads at 10%, 5%, 1%, and 0.5% selectivity.
+At 0.1%, Quadtree achieves 4,141 QPS compared with 3,774 for the
+binary tree, showing that direct spatial partitioning can be effective
+for particularly restrictive rectangles. Overall, the binary hierarchy
+provides the strongest performance across the tested selectivities
+among the Z-ordered structures.
+5.6
+Index Construction and Resource Costs
+Table 2 compares index size, construction time, and peak memory
+usage. Disk size includes the index and required vector representa-
+tions. CGIF stores vectors in both its graph and inverted file. Peak
+RSS covers index loading and query execution.
+iPreGraph occupies 4.70–27.23 GiB on disk and requires 9.82–
+59.88 hours to construct. Its additional storage and construction
+costs arise from maintaining hierarchical base graphs at multiple
+11
+
+
+10
+5
+1
+0.5
+0.1
+Global selectivity (%)
+0
+1,000
+2,000
+3,000
+4,000
+Queries per second
+Fanout 2
+Fanout 4
+Fanout 10
+Quadtree
+Figure 10: Effect of hierarchy and partitioning on GIST1M
+with two numeric attributes. All four configurations use the
+same predicate batch at each selectivity.
+Table 2: Index size, construction time, and peak memory
+usage. Curator’s two configurations share the same on-disk
+index.
+Method
+SIFT10M
+D
+T
+R
+SpaceV10M
+D
+T
+R
+GloVe2.2M
+D
+T
+R
+GIST1M
+D
+T
+R
+WIT1M
+D
+T
+R
+iPreGraph
+24.39 49.26 47.79 27.23 59.88 46.75
+4.70 16.78 11.24
+5.02
+9.83
+7.28
+8.89
+9.82 19.00
+CGIF
+12.78
+0.71 15.47 10.69
+0.84 13.38
+5.63
+0.21
+6.24
+7.49
+0.22
+7.82 15.61
+0.29 15.98
+HNSW
+7.90
+1.51
+8.33
+6.86
+1.77
+7.28
+3.14
+0.19
+3.26
+3.89
+0.40
+3.94
+7.94
+0.22
+7.97
+IVFPQ
+1.27
+2.22
+3.24
+1.01
+4.14
+2.64
+0.64
+1.10
+2.45
+0.47
+4.20
+2.36
+1.95
+1.04
+2.50
+ACORN-25
+10.45
+3.34 16.47
+9.41
+2.87 15.43
+3.71
+0.59
+5.04
+4.14
+1.06
+4.76
+8.23
+2.15
+8.23
+NaviX
+7.90
+0.75
+8.00
+6.86
+0.84
+6.96
+3.14
+0.22
+3.17
+3.89
+0.28
+3.91
+7.94
+0.29
+7.97
+Curator (scan)
+5.06
+0.04
+7.07
+4.04
+0.03
+6.21
+2.59
+0.02
+3.13
+3.71
+0.02
+3.95
+7.87
+0.04
+8.11
+  + B-tree
+–
+–
+6.83
+–
+–
+6.21
+–
+–
+3.13
+–
+–
+3.95
+–
+–
+8.09
+D  Disk (GiB)     T  Construction (h)     R  Peak RSS (GiB)
+scales and the limited construction parallelism of individual RNGs.
+Peak RSS ranges from 7.28 to 47.79 GiB, partly due to temporary data
+duplication and attribute summary reconstruction during loading.
+These resource costs enable the reuse of prebuilt neighborhood
+information across diverse query predicates.
+6
+Related Work
+Hybrid search. Pre-filtering evaluates predicates before vector
+search, whereas post-filtering removes non-qualifying objects from
+vector-search results. Faiss [10] also supports ID-based filtering
+during search, while Milvus [40] supports attribute-first and
+vector-first execution with cost-based plan selection. NHQ [41]
+and HQANN [43] combine attribute and vector distances to guide
+graph construction and traversal. ACORN [34] combines predicate-
+agnostic graph construction with predicate subgraph traversal and
+neighbor expansion. NaviX [35] adapts HNSW exploration strate-
+gies according to the fraction of qualifying neighbors. CGIF [28]
+combines HNSW navigation with inverted lists for predicate-aware
+local exploration. Curator [19] targets low-selectivity filters with
+a shared clustering tree that contains a subtree for each indexed
+label. For a predicate without a prebuilt index, Curator takes the
+sorted IDs of qualifying vectors as input and builds a temporary
+subtree that it searches in the same way as a label-specific subtree.
+SIEVE [25] uses historical query workloads to construct HNSW
+sub-indexes under a memory budget. Its analytical model relates
+index size, search time, and target recall to guide index construction
+and query-time strategy selection.
+Range-filtering ANNS. Range-filtering methods specialize index-
+ing and search for numeric range constraints. SeRF [46] compactly
+represents range-specific HNSW indexes using segment graphs.
+iRangeGraph [44] selects edges on demand from hierarchical ele-
+mental graphs to form a range-dedicated graph. Its multi-attribute
+extension constructs the index on one numeric attribute and han-
+dles the remaining constraints through in-filtering, post-filtering, or
+probabilistic exploration of neighbors that violate those constraints.
+UNIFY [26] supports pre-filtering, post-filtering, and hybrid filter-
+ing within a unified segmented graph index. For dynamic range-
+filtering ANNS, DIGRA [18] combines a multi-way attribute tree
+with NSW graphs, while RangePQ [45] integrates attribute-range
+indexing with product quantization. Both support object insertion
+and deletion.
+Label-filtered ANNS. Filtered-DiskANN [14] proposes FilteredVa-
+mana, which incorporates label constraints into neighbor selection
+and pruning, and StitchedVamana, which merges per-label graphs
+and prunes the combined edges. UNG [7] encodes label-set contain-
+ment relationships in a Label Navigating Graph and combines them
+with vector proximity to support label-set equality, containment,
+and overlap predicates.
+7
+Conclusion
+We presented iPreGraph, a composable graph indexing frame-
+work for hybrid vector search with general Boolean predicates over
+multiple attributes. By composing predicate-dedicated graphs on
+demand from hierarchical base graphs, iPreGraph enables efficient
+navigation within and across qualifying ranges while sharing index
+structures across queries. Experiments on five real-world datasets
+demonstrate its effectiveness across numeric, categorical, and mixed
+predicates, particularly under low selectivity.
+References
+[1] Fabien André, Anne-Marie Kermarrec, and Nicolas Le Scouarnec. 2015. Cache
+locality is not enough: high-performance nearest neighbor search with product
+quantization fast scan. Proc. VLDB Endow. 9, 4 (Dec. 2015), 288–299.
+https:
+//doi.org/10.14778/2856318.2856324
+[2] Sunil Arya and David M. Mount. 1993. Approximate nearest neighbor queries in
+fixed dimensions. In Proceedings of the Fourth Annual ACM-SIAM Symposium on
+Discrete Algorithms (Austin, Texas, USA) (SODA ’93). Society for Industrial and
+Applied Mathematics, USA, 271–280.
+[3] Ilias Azizi, Karima Echihabi, and Themis Palpanas. 2025. Graph-Based Vector
+Search: An Experimental Evaluation of the State-of-the-Art. Proc. ACM Manag.
+Data 3, 1, Article 43 (Feb. 2025), 31 pages. https://doi.org/10.1145/3709693
+[4] Yury Malkov A B, Alexander Ponomarenko B C, Andrey Logvinov B, and Vladimir
+Krylov B D. 2014. Approximate nearest neighbor algorithm based on navigable
+small world graphs. Information Systems 45, 2 (2014), 61–68.
+[5] Jon Louis Bentley. 1975. Multidimensional binary search trees used for associative
+searching. Commun. ACM 18, 9 (Sept. 1975), 509–517. https://doi.org/10.1145/
+361002.361007
+[6] Sebastian Borgeaud, Arthur Mensch, Jordan Hoffmann, Trevor Cai, Eliza Ruther-
+ford, Katie Millican, George Bm Van Den Driessche, Jean-Baptiste Lespiau, Bog-
+dan Damoc, Aidan Clark, Diego De Las Casas, Aurelia Guy, Jacob Menick, Roman
+Ring, Tom Hennigan, Saffron Huang, Loren Maggiore, Chris Jones, Albin Cas-
+sirer, Andy Brock, Michela Paganini, Geoffrey Irving, Oriol Vinyals, Simon
+Osindero, Karen Simonyan, Jack Rae, Erich Elsen, and Laurent Sifre. 2022. Im-
+proving Language Models by Retrieving from Trillions of Tokens. In Proceed-
+ings of the 39th International Conference on Machine Learning (Proceedings of
+Machine Learning Research), Kamalika Chaudhuri, Stefanie Jegelka, Le Song,
+Csaba Szepesvari, Gang Niu, and Sivan Sabato (Eds.), Vol. 162. PMLR, 2206–2240.
+https://proceedings.mlr.press/v162/borgeaud22a.html
+12
+
+
+[7] Yuzheng Cai, Jiayang Shi, Yizhuo Chen, and Weiguo Zheng. 2024. Navigat-
+ing Labels and Vectors: A Unified Approach to Filtered Approximate Nearest
+Neighbor Search. Proc. ACM Manag. Data 2, 6, Article 246 (Dec. 2024), 27 pages.
+https://doi.org/10.1145/3698822
+[8] Mark de Berg, Otfried Cheong, Marc van Kreveld, and Mark Overmars. 2008.
+Computational Geometry: Algorithms and Applications (3 ed.). Springer, Berlin,
+Heidelberg. https://doi.org/10.1007/978-3-540-77974-2
+[9] Maria Angels de Luis Balaguer, Vinamra Benara, Renato Luiz de Freitas Cunha,
+Roberto de M. Estevao Filho, Todd Hendry, Daniel Holstein, Jennifer Marsman,
+Nick Mecklenburg, Sara Malvar, Leonardo Nunes, Rafael Padilha, Morris Sharp,
+Bruno Leonardo Barros Silva, Swati Sharma, Vijay Aski, and Ranveer Chandra.
+2024. RAG vs Fine-tuning: Pipelines, Tradeoffs, and a Case Study on Agricul-
+ture. ArXiv abs/2401.08406 (2024). https://api.semanticscholar.org/CorpusID:
+267027552
+[10] Matthijs Douze, Alexandr Guzhva, Chengqi Deng, Jeff Johnson, Gergely Szilvasy,
+Pierre-Emmanuel Mazaré, Maria Lomeli, Lucas Hosseini, and Hervé Jégou. 2025.
+The Faiss library. arXiv:2401.08281 [cs.LG] https://arxiv.org/abs/2401.08281
+[11] Raphael Finkel and Jon Louis Bentley. 1974. Quad Trees: A Data Structure for
+Retrieval on Composite Keys. Acta Informatica (1974).
+[12] Cong Fu, Chao Xiang, Changxu Wang, and Deng Cai. 2019. Fast approximate
+nearest neighbor search with the navigating spreading-out graph. Proc. VLDB
+Endow. 12, 5 (Jan. 2019), 461–474. https://doi.org/10.14778/3303753.3303754
+[13] Tiezheng Ge, Kaiming He, Qifa Ke, and Jian Sun. 2013. Optimized Product
+Quantization for Approximate Nearest Neighbor Search. In 2013 IEEE Conference
+on Computer Vision and Pattern Recognition. 2946–2953. https://doi.org/10.1109/
+CVPR.2013.379
+[14] Siddharth Gollapudi, Neel Karia, Varun Sivashankar, Ravishankar Krishnaswamy,
+Nikit Begwani, Swapnil Raz, Yiyong Lin, Yin Zhang, Neelam Mahapatro, Premku-
+mar Srinivasan, Amit Singh, and Harsha Vardhan Simhadri. 2023. Filtered-
+DiskANN: Graph Algorithms for Approximate Nearest Neighbor Search with
+Filters. In Proceedings of the ACM Web Conference 2023 (Austin, TX, USA) (WWW
+’23). Association for Computing Machinery, New York, NY, USA, 3406–3416.
+https://doi.org/10.1145/3543507.3583552
+[15] Antonin Guttman. 1984. R-trees: a dynamic index structure for spatial searching.
+In Proceedings of the 1984 ACM SIGMOD International Conference on Manage-
+ment of Data (Boston, Massachusetts) (SIGMOD ’84). Association for Computing
+Machinery, New York, NY, USA, 47–57. https://doi.org/10.1145/602259.602266
+[16] Ben Harwood and Tom Drummond. 2016. FANNG: Fast Approximate Nearest
+Neighbour Graphs. In 2016 IEEE Conference on Computer Vision and Pattern
+Recognition (CVPR). 5713–5722. https://doi.org/10.1109/CVPR.2016.616
+[17] J.W. Jaromczyk and G.T. Toussaint. 1992. Relative neighborhood graphs and their
+relatives. Proc. IEEE 80, 9 (1992), 1502–1517. https://doi.org/10.1109/5.163414
+[18] Mengxu Jiang, Zhi Yang, Fangyuan Zhang, Guanhao Hou, Jieming Shi, Wenchao
+Zhou, Feifei Li, and Sibo Wang. 2025. DIGRA: A Dynamic Graph Indexing for
+Approximate Nearest Neighbor Search with Range Filter. Proc. ACM Manag.
+Data 3, 3, Article 148 (June 2025), 26 pages. https://doi.org/10.1145/3725399
+[19] Yicheng Jin, Yongji Wu, Wenjun Hu, Bruce Maggs, Jun Yang, Xiao Zhang, and
+Danyang Zhuo. 2026. Curator: Efficient Vector Search with Low-Selectivity
+Filters. Proc. ACM Manag. Data 4, 1, Article 21 (April 2026), 27 pages. https:
+//doi.org/10.1145/3786635
+[20] Herve Jégou, Matthijs Douze, and Cordelia Schmid. 2011. Product Quantization
+for Nearest Neighbor Search. IEEE Transactions on Pattern Analysis and Machine
+Intelligence 33, 1 (2011), 117–128. https://doi.org/10.1109/TPAMI.2010.57
+[21] Yannis Kalantidis and Yannis Avrithis. 2014. Locally Optimized Product Quan-
+tization for Approximate Nearest Neighbor Search. In 2014 IEEE Conference on
+Computer Vision and Pattern Recognition. 2329–2336. https://doi.org/10.1109/
+CVPR.2014.298
+[22] Vladimir Karpukhin, Barlas Oguz, Sewon Min, Patrick Lewis, Ledell Wu, Sergey
+Edunov, Danqi Chen, and Wen-tau Yih. 2020. Dense Passage Retrieval for Open-
+Domain Question Answering. In Proceedings of the 2020 Conference on Empirical
+Methods in Natural Language Processing (EMNLP), Bonnie Webber, Trevor Cohn,
+Yulan He, and Yang Liu (Eds.). Association for Computational Linguistics, Online,
+6769–6781. https://doi.org/10.18653/v1/2020.emnlp-main.550
+[23] Jon M Kleinberg. 2000. Navigation in a small world. Nature 406, 6798 (2000),
+845.
+[24] Mocheng Li, Xiao Yan, Baotong Lu, Yue Zhang, James Cheng, and Chenhao
+Ma. 2025. Attribute Filtering in Approximate Nearest Neighbor Search: An
+In-depth Experimental Study. Proc. ACM Manag. Data 3, 6, Article 298 (Dec.
+2025), 26 pages. https://doi.org/10.1145/3769763
+[25] Zhaoheng Li, Silu Huang, Wei Ding, Yongjoo Park, and Jianjun Chen. 2025.
+SIEVE: Effective Filtered Vector Search with Collection of Indexes. Proc. VLDB
+Endow. 18, 11 (July 2025), 4723–4736. https://doi.org/10.14778/3749646.3749725
+[26] Anqi Liang, Pengcheng Zhang, Bin Yao, Zhongpu Chen, Yitong Song, and
+Guangxu Cheng. 2024. UNIFY: Unified Index for Range Filtered Approximate
+Nearest Neighbors Search. Proc. VLDB Endow. 18, 4 (Dec. 2024), 1118–1130.
+https://doi.org/10.14778/3717755.3717770
+[27] Haoran Luo, Haihong E, Zichen Tang, Shiyao Peng, Yikai Guo, Wentai Zhang,
+Chenghao Ma, Guanting Dong, Meina Song, Wei Lin, Yifan Zhu, and Anh Tuan
+Luu. 2024. ChatKBQA: A Generate-then-Retrieve Framework for Knowledge
+Base Question Answering with Fine-tuned Large Language Models. In Findings
+of the Association for Computational Linguistics: ACL 2024, Lun-Wei Ku, Andre
+Martins, and Vivek Srikumar (Eds.). Association for Computational Linguistics,
+Bangkok, Thailand, 2039–2056. https://doi.org/10.18653/v1/2024.findings-acl.122
+[28] Jiarui Luo, Chaoji Zuo, and Dong Deng. 2026. CGIF: Combining Proximity
+Graphs and Inverted Files for Efficient Filtered Vector Search over Arbitrary
+Predicates. Proc. VLDB Endow. 19, 11 (Sept. 2026), 3663–3675. https://doi.org/10.
+14778/3836663.3836716
+[29] Q Lv. 2007. Multi-Probe LSH: Efficient Indexing for High-Dimensional Similarity
+Search . Proc.intl.conf.on Vaey Large Data Bases Sept (2007), 950–961.
+[30] Yu A. Malkov and D. A. Yashunin. 2020. Efficient and Robust Approximate
+Nearest Neighbor Search Using Hierarchical Navigable Small World Graphs.
+IEEE Transactions on Pattern Analysis and Machine Intelligence 42, 4 (2020), 824–
+836. https://doi.org/10.1109/TPAMI.2018.2889473
+[31] Yusuke Matsui, Toshihiko Yamasaki, and Kiyoharu Aizawa. 2015. PQTable: Fast
+Exact Asymmetric Distance Neighbor Search for Product Quantization Using
+Hash Tables. In 2015 IEEE International Conference on Computer Vision (ICCV).
+1940–1948. https://doi.org/10.1109/ICCV.2015.225
+[32] Guy M. Morton. 1966. A computer oriented geodetic data base and a new
+technique in file sequencing. physics of plasmas (1966).
+[33] James Jie Pan, Jianguo Wang, and Guoliang Li. 2024. Survey of vector database
+management systems. The VLDB Journal 33, 5 (July 2024), 1591–1615. https:
+//doi.org/10.1007/s00778-024-00864-x
+[34] Liana Patel, Peter Kraft, Carlos Guestrin, and Matei Zaharia. 2024. ACORN:
+Performant and Predicate-Agnostic Search Over Vector Embeddings and Struc-
+tured Data. Proc. ACM Manag. Data 2, 3, Article 120 (May 2024), 27 pages.
+https://doi.org/10.1145/3654923
+[35] Gaurav Sehgal and Semih Salihoğlu. 2025. NaviX: A Native Vector Index Design
+for Graph DBMSs With Robust Predicate-Agnostic Search Performance. Proc.
+VLDB Endow. 18, 11 (July 2025), 4438–4450. https://doi.org/10.14778/3749646.
+3749704
+[36] Haochen Shi, Weiqi Wang, Tianqing Fang, Baixuan Xu, Wenxuan Ding, Xin Liu,
+and Yangqiu Song. 2023. QADYNAMICS: Training Dynamics-Driven Synthetic
+QA Diagnostic for Zero-Shot Commonsense Question Answering. In Findings
+of the Association for Computational Linguistics: EMNLP 2023, Houda Bouamor,
+Juan Pino, and Kalika Bali (Eds.). Association for Computational Linguistics,
+Singapore, 15329–15341. https://doi.org/10.18653/v1/2023.findings-emnlp.1023
+[37] Anshumali Shrivastava and Ping Li. 2014. Asymmetric LSH (ALSH) for sublinear
+time Maximum Inner Product Search (MIPS). In Proceedings of the 28th Interna-
+tional Conference on Neural Information Processing Systems - Volume 2 (Montreal,
+Canada) (NIPS’14). MIT Press, Cambridge, MA, USA, 2321–2329.
+[38] Godfried T. Toussaint. 1980. The relative neighbourhood graph of a finite planar
+set. Pattern Recognition 12, 4 (1980), 261–268.
+https://doi.org/10.1016/0031-
+3203(80)90066-7
+[39] Hongru Wang, Wenyu Huang, Yang Deng, Rui Wang, Zezhong Wang, Yufei Wang,
+Fei Mi, Jeff Z. Pan, and Kam-Fai Wong. 2024. UniMS-RAG: A Unified Multi-source
+Retrieval-Augmented Generation for Personalized Dialogue Systems. ArXiv
+abs/2401.13256 (2024). https://api.semanticscholar.org/CorpusID:267200117
+[40] Jianguo Wang, Xiaomeng Yi, Rentong Guo, Hai Jin, Peng Xu, Shengjun Li,
+Xiangyu Wang, Xiangzhou Guo, Chengming Li, Xiaohai Xu, Kun Yu, Yuxing
+Yuan, Yinghao Zou, Jiquan Long, Yudong Cai, Zhenxiang Li, Zhifeng Zhang,
+Yihua Mo, Jun Gu, Ruiyi Jiang, Yi Wei, and Charles Xie. 2021.
+Milvus: A
+Purpose-Built Vector Data Management System. In Proceedings of the 2021 In-
+ternational Conference on Management of Data (Virtual Event, China) (SIGMOD
+’21). Association for Computing Machinery, New York, NY, USA, 2614–2627.
+https://doi.org/10.1145/3448016.3457550
+[41] Mengzhao Wang, Lingwei Lv, Xiaoliang Xu, Yuxiang Wang, Qiang Yue, and
+Jiongkang Ni. 2023. An efficient and robust framework for approximate nearest
+neighbor search with attribute constraint. In Proceedings of the 37th International
+Conference on Neural Information Processing Systems (New Orleans, LA, USA)
+(NIPS ’23). Curran Associates Inc., Red Hook, NY, USA, Article 692, 14 pages.
+[42] Runhui Wang and Dong Deng. 2020. DeltaPQ: lossless product quantization
+code compression for high dimensional similarity search. Proc. VLDB Endow. 13,
+13 (Sept. 2020), 3603–3616. https://doi.org/10.14778/3424573.3424580
+[43] Wei Wu, Junlin He, Yu Qiao, Guoheng Fu, Li Liu, and Jin Yu. 2022. HQANN:
+Efficient and Robust Similarity Search for Hybrid Queries with Structured and
+Unstructured Constraints. In Proceedings of the 31st ACM International Con-
+ference on Information & Knowledge Management (Atlanta, GA, USA) (CIKM
+’22). Association for Computing Machinery, New York, NY, USA, 4580–4584.
+https://doi.org/10.1145/3511808.3557610
+[44] Yuexuan Xu, Jianyang Gao, Yutong Gou, Cheng Long, and Christian S. Jensen.
+2024. iRangeGraph: Improvising Range-dedicated Graphs for Range-filtering
+Nearest Neighbor Search. Proc. ACM Manag. Data 2, 6, Article 239 (Dec. 2024),
+26 pages. https://doi.org/10.1145/3698814
+[45] Fangyuan Zhang, Mengxu Jiang, Guanhao Hou, Jieming Shi, Hua Fan, Wenchao
+Zhou, Feifei Li, and Sibo Wang. 2025. Efficient Dynamic Indexing for Range
+Filtered Approximate Nearest Neighbor Search. Proc. ACM Manag. Data 3, 3,
+13
+
+
+Article 152 (June 2025), 26 pages. https://doi.org/10.1145/3725401
+[46] Chaoji Zuo, Miao Qiao, Wenchao Zhou, Feifei Li, and Dong Deng. 2024. SeRF:
+Segment Graph for Range-Filtering Approximate Nearest Neighbor Search. Proc.
+ACM Manag. Data 2, 1, Article 69 (March 2024), 26 pages. https://doi.org/10.
+1145/3639324
+14

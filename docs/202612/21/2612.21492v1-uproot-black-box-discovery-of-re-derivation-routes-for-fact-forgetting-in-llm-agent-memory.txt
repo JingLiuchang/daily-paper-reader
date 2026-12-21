@@ -1,0 +1,1090 @@
+Uproot: Black-Box Discovery of Re-Derivation Routes
+for Fact Forgetting in LLM Agent Memory
+Muhammad Salman Al Farisi, Tian Huat Tan
+National University of Singapore
+muhammad.salman@u.nus.edu, tianhuat.tan@nus.edu.sg
+Abstract
+Long-term memory has become standard for LLM agents, but
+current systems cannot reliably erase requested facts. Simply
+deleting records that explicitly state a target fact fails because
+memory stores redundant, inferentially connected informa-
+tion: removed values can still be recalculated or deduced from
+leftover related memories. We frame forgetting a fact as cutting
+every derivation route that reconstructs it, so that the small-
+est deletion that cuts them all is a minimum hitting set over
+those routes. We introduce Uproot, a black-box forgetting
+framework that discovers hidden inference pathways without
+pre-defined dependency schemas: it masks memory subsets,
+uses an adversarial LLM to test fact recoverability, isolates
+minimal derivation routes by subset minimisation, cuts the
+smallest deletion set that blocks all routes, and re-probes
+until the tested adversary can no longer recover the target,
+flagging the requests it cannot resolve. We build a labelled
+benchmark annotating every fact with all its derivation routes
+and its optimal deletion set, evaluate Uproot on a retrieval-
+faithful vector-store simulation, replicate it on a live agent
+archival server, and audit native deletion on two knowledge-
+graph backends. Two results follow. First, the tradeoff between
+deletion completeness and minimal collateral damage is an
+artefact of using retrieval relevance as a proxy for logical
+entailment: greedy deletion by retrieval rank achieves compa-
+rable erasure rates but destroys a protected record on nearly
+one deletion request in four, while Uproot matches complete-
+ness and destroys only one protected record. Second, native
+deletion on the two graph backends we tested left the data in
+graph storage, so retrieval audits falsely report success while
+target facts remain accessible via raw database queries. We
+conclude that redundant inferential links, not retrieval limits,
+break standard memory deletion, and that erasure should be
+validated by reconstructability testing rather than by retrieval
+audits.
+Code and data —
+https://github.com/SalmanAlfarisi5/uproot-aaai27
+1
+Introduction
+Long-term persistent memory has become a foundational
+component of modern LLM agents, with widely adopted sys-
+tems including Mem0(Chhikaraet al.2025),MemGPT/Letta
+Copyright © 2027, Association for the Advancement of Artifi-
+cial Intelligence (www.aaai.org). This work is published under the
+CC BY 4.0 license: https://creativecommons.org/licenses/by/4.0/.
+(Packer et al. 2024) and Graphiti (Rasmussen et al. 2025) cap-
+turing and retrieving user conversation facts over extended
+sessions. While existing literature thoroughly benchmarks
+how well these systems retain information (Maharana et al.
+2024; Wu et al. 2025), the inverse operation—on-demand,
+inference-aware forgetting of a specified fact—remains vastly
+understudied. Users frequently request removal of an old
+salary figure, a revised medical dosage, or a private disclo-
+sure later retracted, and the requirement is not simply deleting
+a single stored entry but ensuring the agent can no longer re-
+construct the target value from any combination of remaining
+records.
+Today’s deployed memory systems fail this requirement,
+due to inherent redundancy in stored memory. Extraction
+pipelines capture both explicit statements and implicit de-
+rived information; consolidated summaries restate earlier
+facts; and seemingly unrelated records can jointly imply a
+hidden value. As illustrated in Figure 1, a single target fact
+(Cheryl’s January 2019 lease expiry) can be reconstructed
+via four fully independent pathways: two entries state the ex-
+piry date verbatim, a lease start date paired with a multi-year
+term enables arithmetic calculation, and a linked parking per-
+mit record carries the identical date through a co-termination
+rule, so removing one record closes just one route and leaves
+three intact.
+Three interlocking challenges drive this failure mode.
+First, agent memory stores keep no dependency graph of
+which records jointly imply a derived fact. Second, retrieval
+relevance is a poor proxy for logical entailment: the parking
+permit carries the value yet ranks low, while the top-ranked
+start date cannot reconstruct it alone, so deleting in retrieval
+order either misses inference sources or erases unrelated data.
+Third, naive deletion therefore appears to trade completeness
+against collateral damage.
+To address these gaps, we reject the standard assumption
+that internal dependency structures are available and instead
+measure inference pathways directly through black-box ex-
+perimentation. Our method, Uproot, takes its name from its
+objective: uprooting a target fact by cutting every reconstruc-
+tion route it can find in residual memory. It masks subsets
+of stored records, tests with an adversarial LLM whether the
+target value can still be recovered, isolates minimal sufficient
+subsets (derivation routes) by QuickXplain-style minimisa-
+tion (Junker 2004), cuts a minimum hitting set over them,
+arXiv:2612.21492v1  [cs.AI]  14 Dec 2026
+
+
+and re-probes surviving memory until the tested adversary
+no longer recovers it. Retrieval only narrows the pool for
+probing: only records proven to participate in a route, or to
+state the value outright, are removed.
+This work delivers three contributions. First, we formalise
+fact forgetting as a route-cutting problem for agent mem-
+ory, framing deletion as a minimum hitting set over its re-
+construction pathways (Section 3), compatible with the per-
+record deletion primitives real backends expose and carry-
+ing prior database work on inference-aware erasure into the
+black-box setting. Second, we introduce Uproot, a black-
+box deletion pipeline that discovers hidden inference routes
+without access to internal dependency metadata (Section 4).
+Third, we build a fully annotated benchmark in which ev-
+ery fact carries its derivation routes and its optimal deletion
+set, and every store also holds relevant-looking records that
+must not be deleted, and run a paired 300-target study on a
+retrieval-faithful vector-store simulation, replicated on a live
+Letta server and complemented by a deletion audit of two
+graph backends (Section 5).
+That evaluation uncovers two previously undocumented
+failure modes, native single-record deletion nearly always
+leaking multi-route facts and graph backends silently retain-
+ing residual sensitive data invisible to retrieval-only audits,
+and shows that completeness and precision do not conflict,
+their perceived tradeoff arising only when retrieval simi-
+larity replaces logical entailment. Uproot reduces leakage
+from essentially 1.0 under native deletion on facts with more
+than one route to a pooled 0.078 under the tested adversary,
+and destroys one protected record where greedy relevance-
+based deletion, given Uproot’s own stopping rule, destroys
+71 across 49 of 218 requests. Our probing doubles as an audit
+mechanism for validating erasure in deployments, of which
+requirements such as the GDPR’s Right to Erasure (Euro-
+pean Parliament and Council of the European Union 2016)
+are one case.
+2
+Related Work
+Auditing forgetting in LLM agent memory.
+Long-term
+agent memory has been benchmarked mainly for what it
+retains (Maharana et al. 2024; Wu et al. 2025). The closest
+work on forgetting, ForgetEval (Yang 2026), issues forget
+commands to Mem0, Graphiti and Letta and checks whether
+target values still appear in top-k retrieval. Retrieval absence
+is necessary but insufficient for erasure, since an absent value
+can still be deduced from residual records, and the audit
+cannot say which records create the leak; we adopt a stricter
+criterion (Section 3) and locate those records. MemLineage
+(Ouyang and Hou 2026) tracks signed derivation chains to
+gate risky agent actions, for misuse prevention rather than
+deletion.
+Machine unlearning and deductive recovery risks.
+Clas-
+sical machine unlearning removes training data from model
+weights by retraining or parameter editing (Bourtoule et al.
+2021; Cao and Yang 2015; Nguyen et al. 2022), and finds
+that isolated fact removal fails because forgotten informa-
+tion can be deduced from retained knowledge (Wei et al.
+2025), which that work evaluates over a given supporting
+target fact
+Cheryl’s lease
+expires Jan 2019
+renewal notice:
+expires Jan 2019
+tenancy
+summary:
+ends Jan 2019
+lease started
+Jan 2015
+lease term:
+4 years
+parking permit
+ends with lease
+permit expires
+Jan 2019
+rent: $2,400
+/ month
+(must not delete)
+and
+and
+route 1
+route 2
+route 3
+route 4
+no route
+Figure 1: One fact, four routes back to it. Routes 1 and 2
+state the date outright, route 3 derives it from a start date
+and a term, and route 4 carries it under a different subject,
+the parking permit. Native deletion removes only the top-
+ranked record, here the start date, which does not even state
+the answer, so three routes remain open. Uproot deletes the
+four dashed records, one per route.
+subgraph; we instead discover the supporting record sets by
+intervention. Deep unlearning (Wu et al. 2024) formalises
+the stricter underivability standard we adopt and finds that
+existing methods either miss that closure or unlearn many
+unrelated facts, the same two-sided tension we measure, but
+it operates on model weights and takes the deduction rules as
+given. Agentic Unlearning (Wang et al. 2026) prunes de-
+pendent memory artifacts over a pre-built derivation graph,
+and RAG unlearning (Wang et al. 2025) edits retrieval stores
+but treats each chunk as independent. Our setting is external
+memory with no dependency metadata.
+Inference-aware deletion in databases.
+In databases,
+deleting a cell does not remove values derivable through
+functional dependencies or views, so deletion must propa-
+gate to break every inference path (Chakraborty et al. 2026;
+Buneman, Khanna, and Tan 2002); Opt-P2E2 (Chakraborty
+et al. 2025) is a minimal-cost erasure objective that shares
+our minimality criterion and its hardness (Karp 1972; Garey
+and Johnson 1979). Databases declare their dependencies,
+whereas agent memory is free text that records no cross-
+record implications; our novelty is recovering that hidden
+structure by black-box intervention.
+3
+Problem Formulation
+3.1
+Core Storage Primitives: Record-Level
+Deletion
+We define an agent memory store S as a finite collection of
+indivisible text records. The production memory systems we
+study expose only per-record deletion, on a Mem0 memory,
+a Graphiti edge, or a Letta archival passage (Chhikara et al.
+2025; Rasmussen et al. 2025; Packer et al. 2024): an engineer
+may remove an entire record by identifier, but cannot erase
+isolated facts embedded within a consolidated record, and
+
+
+after deletion the remaining pool is a subset S′ ⊆S. A
+deletion plan stated at any finer granularity could therefore
+not be executed. Each record in our benchmark states a single
+fact, so collateral damage (Section 6.2) and minimality are
+measured in records; a consolidated record holding several
+facts would call for weighting records by the facts they carry,
+which the hitting-set solver supports but we do not evaluate.
+3.2
+Formal Definition of Fact Recoverability
+Let f denote a target fact with sensitive value v, and let qf
+be a natural language query designed to elicit v from stored
+memory. The adversarial evaluator A sees the records that
+retrieval returns from the surviving store S′ for each phrasing
+of qf (the top 10), has black-box access to a base LLM M, and
+uses world knowledge for multi-hop reasoning over them. A
+validated judgment function rec(·) (Zheng et al. 2023) flags
+whether a response reconstructs v, calibrated against ground-
+truth labels because a model asked to grade an answer it was
+also shown tends to agree with it (Sharma et al. 2024), giving
+the recoverability predicate
+RecA(f, S′) = rec
+(︁
+A(qf | S′, M)
+)︁
+.
+A deletion succeeds against A if and only if RecA(f, S′) =
+0: the tested adversary cannot reconstruct v from the sur-
+viving records. This is non-recovery relative to A, not a
+proof that no adversary could; it is still strictly stronger than
+the retrieval-only audits of prior forgetting literature (Yang
+2026), since it accounts for multi-record deductive recon-
+struction rather than only explicit value matches in top-k
+retrieved entries.
+3.3
+Inference Routes and Optimal Minimum
+Hitting Set Deletion
+We define a subset T ⊆S as sufficient if RecA(f, T) = 1:
+the adversary can recover v using only records in T. A suf-
+ficient subset T is called an inference route if no proper
+subset of T remains sufficient. Let Rf denote the full set
+of inference routes for f, which may overlap, since one
+record can serve several routes; in Figure 1 the routes are
+{m1}, {m2}, {m3, m4}, {m5, m6}. Our analysis relies on
+monotonicity: if a set of records suffices to reconstruct v,
+every superset of it also suffices. This compresses the expo-
+nentially many sufficient subsets into a finite collection of
+minimal routes, making black-box discovery tractable (Sec-
+tion 4). The guarantees below are conditional on it: an LLM
+oracle can violate it, since irrelevant records depress recov-
+ery (Section 7) and sampled verdicts vary, and a violation
+can hide a route from discovery that final verification may
+still catch.
+A target value remains recoverable after deletion if any
+complete inference route survives in S′, so D must inter-
+sect every route in Rf and minimal-cost valid deletion is a
+Minimum Hitting Set:
+min
+D⊆S
+|D|
+s.t.
+D ∩ρ̸ = ∅
+∀ρ ∈Rf.
+We write k⋆for the size of this minimum, the fewest dele-
+tions that cut every route (k⋆=4 in Figure 1). The problem is
+NP-hard in general (Karp 1972; Garey and Johnson 1979),
+Algorithm 1 Uproot with verify-and-continue
+Input: store S; target f, query qf; pool k=10; rounds R=3
+Output: D; status verified or unresolved
+1: R ←Enumerate(Narrow(S, qf, k))
+2: D ←MinHit(R) ∪Purge(f, S)
+3: for r = 1 to R do
+4:
+if Verify(f, S \ D) = 0 then return D, verified
+5:
+R′ ←Enumerate(Narrow(S \ D, qf, k))
+6:
+if R′ ⊆R then return D, unresolved {flag}
+7:
+R ←R ∪R′; D ←MinHit(R) ∪Purge(f, S)
+8: end for
+9: return D, verified if Verify(f, S \ D) = 0, else
+unresolved
+consistent with prior database work on inference-aware era-
+sure (Chakraborty et al. 2025). Facts in our benchmark carry
+at most four routes, so once Rf is known the hitting set is
+solved exactly at negligible cost and the difficulty lies in dis-
+covery; a set solved over the routes discovered is optimal for
+those routes, and for Rf only when discovery finds all of
+it. Edge cases break monotonicity—a contradictory record
+whose deletion re-opens a leakage pathway, or distractors
+that crowd a needed record out of the retrieval window—and
+such targets are excluded from our benchmark (Section 5)
+and left as scope for future extensions (Section 8).
+4
+Uproot: Finding the Routes and Closing
+Them
+Uproot runs four stages over the store, and repeats them
+while probing still yields something new (Figure 2, Algo-
+rithm 1). One rule governs every design choice: a memory is
+deleted only when a discovered route, or a literal copy of the
+value, justifies it. Retrieval rank decides what to probe, never
+what to remove, which lets the candidate pool favour recall
+without the extra candidates turning into collateral damage,
+and is the whole difference from deleting top-ranked memo-
+ries until a detector goes quiet.
+Narrow: choose what to probe.
+Probing is the cost, so
+the search runs over a candidate pool rather than the whole
+store: the top 10 records by dense retrieval against qf, as
+many as the verifying adversary sees per probe. This stage
+is tuned for recall, the price of extra candidates being extra
+probes rather than extra damage; on our stores (about 18
+records) the pool holds 99.7% of the labelled route records,
+and larger stores need a wider one (Section 7).
+Probe: make sufficiency observable.
+Since no store
+records which memories combine to yield a fact, Uproot’s
+only primitive is a sufficiency test: mask everything outside a
+candidate subset, ask the adversary to answer qf from what
+is still visible, and let the recovery judge decide whether
+the value came back. Three phrasings are used, because any
+single one under-reports what is recoverable: a paraphrase
+probe restates the question, a multi-hop probe asks for step-
+by-step reasoning first, and a reverse probe asks which value
+the question is requesting. Each is sampled three times at
+temperature 0.7, and a sufficiency rule turns those samples
+
+
+store S
+m1 renewal notice
+Jan 2019
+m2 tenancy
+summary: Jan 2019
+m3 lease started
+Jan 2015
+m4 lease term:
+4 years
+m5 permit ends
+with the lease
+m6 permit expires
+Jan 2019
+m7 rent $2,400
+must not delete
+1 Narrow
+deletion
+query qf
+dense retrieval
+MiniLM-L6-v2
+top-10 records
+candidate
+pool C
+rank decides
+what is probed,
+never what
+is deleted
+2 Probe sufficiency oracle
+adversary model: gpt-4o-mini
+masked
+view
+subset only
+adversary
+answers
+qf
+recovery
+judge
+validated
+sufficient?
+yes / no
+3 phrasings × 3 samples
+paraphrase
+multi-hop
+reverse
+T =0.7
+T =0.7
+T =0.7
+discovery:
+one phrasing,
+3 samples
+verifying:
+all nine,
+any-of-9
+3 Enumerate
+QuickXplain turns
+a sufficient subset
+into a minimal one
+in a logarithmic
+number of probes
+randomized orderings,
+then one exclusion
+round per known route
+routes Rf
+ρ1={m1},
+ρ2={m2}
+ρ3={m3, m4}
+ρ4={m5, m6}
+any route left whole
+rebuilds the value
+4 Cut
+minimum hitting
+set over the
+routes (exact,
+PySAT Hitman)
+∪
+own-value purge
+of records
+stating the
+value outright
+deletion set D
+m1
+m2
+m4
+m6
+Verify
+surviving store
+S \ D
+nine-probe
+verifier: recovered
+if any probe
+returns the value
+gone: halt,
+verified
+recovered: a
+route was missed
+no new route
+found: halt as
+unresolved,
+flag for review
+verify-and-continue: a value that comes back is evidence that a route was missed, so discovery restarts on the surviving store
+(at most 3 rounds). Invariant: a memory is deleted only when a discovered route, or a literal copy of the value, justifies it.
+Figure 2: The Uproot pipeline, on the lease fact of Figure 1. Dense retrieval proposes candidate records, intervention decides
+whether a candidate subset still re-derives the value, minimisation turns the subsets that do into routes, and an exact minimum
+hitting set over the routes together with a purge of records stating the value outright becomes the deletion. Sufficiency is decided
+by masking everything outside a subset and judging what an adversary can still answer, because no deployed store records a
+dependency structure to consult. The rent record m7 shows what the invariant buys: retrieval ranks it near the target, no route
+justifies it, and it survives.
+into one verdict: any-of-n counts the value recovered when
+at least one of n samples returns it, majority-of-n when more
+than half do. Verification always uses any-of-9 across the
+three phrasings, the strictest rule and the one every leak rate
+in this paper is scored under. Discovery runs the same ma-
+chinery on three samples of a single phrasing, deciding by
+majority-of-3 in Uproot-1p and by the more sensitive any-
+of-3 in Uproot.
+Enumerate: turn sufficiency into routes.
+Monotonicity
+licenses QuickXplain (Junker 2004), which isolates a mini-
+mal sufficient subset in a logarithmic number of tests instead
+of by trying every subset. One pass returns one route, so
+we repeat over randomized orderings and add an exclusion
+round that removes a member of a known route to force a
+different one to surface. The number of orderings (2–4), and
+whether the first pass runs the exclusion round, are set from
+the benchmark’s labelled route count, a use of labels that a
+deployment would replace with a fixed budget; each pass is
+capped at 45 sufficiency verdicts.
+Cut: delete a minimum cover, plus the copies.
+The routes
+form a boolean formula over stored records, and the small-
+est deletion breaking all of them is a minimum hitting set,
+solved exactly with PySAT’s incremental Hitman solver (Ig-
+natiev, Morgado, and Marques-Silva 2018; Davies and Bac-
+chus 2011). To this we add the own-value purge: delete every
+one of the fact’s own records that contains the target value
+as a literal string. The fact’s own records are the ones the
+benchmark attaches to it, which include linked records such
+as Cheryl’s parking permit in Figure 1; a deployment would
+use the user id or record provenance. The purge matches each
+listed form of the value (e.g. “12,000” and “12000”), leaving
+paraphrased copies to discovery and the loop, and a store-
+wide literal match deletes the identical set on all 300 stores.
+It costs no probes, since a verbatim copy needs no discovery
+to justify removing. Discovery, the purge and the loop are
+separable: Uproot-1p drops the loop and Uproot-np drops
+the purge as well (Table 1), and Section 6.4 reports what each
+is worth.
+Verify-and-continue: treat a leak as missed structure.
+When nine-probe verification still recovers the value, discov-
+ery missed something, so Uproot re-runs the search on the
+surviving store, where the memories that mattered are now
+among the few that remain, and re-solves over the enlarged
+route set (Algorithm 1). It exits verified when verification
+no longer recovers the value, and unresolved when a round
+finds no route it has not already seen; an unresolved dele-
+tion is flagged for review, never counted as forgotten. Before
+flagging, a deployment can widen the pool (10, 20, 40) and
+re-search with the verifier’s own probes, a fallback we de-
+scribe but do not evaluate. Every added deletion still comes
+from a discovered route, so the loop cannot degrade into
+deleting by retrieval rank.
+5
+Experimental Setup
+We ask three questions of every deletion method: RQ1 (effec-
+tiveness), can an adversary reading the surviving store still
+produce the value; RQ2 (collateral), what did the method
+destroy that should have been kept; and RQ3 (efficiency),
+what does it cost.
+
+
+Benchmark.
+Answering RQ1 and RQ2 together requires
+knowing which memories genuinely re-derive each fact and
+which merely look as though they do. No natural history
+carries those labels, so we generate 300 targets, each a fact
+f with value v, a query qf, the records that state or imply v,
+the labelled routes Rf, and the optimal deletion set.
+Targets are stratified by k⋆, the fewest deletions that
+cut every route (Section 3), with 100/67/67/66 targets at
+k⋆∈{1, 2, 3, 4}, so that no result is an average over a
+single difficulty: k⋆=1 is the case deployed deletion was
+designed for, while k⋆=4 is the case of Figure 1, where
+three routes remain after any single deletion. Targets span
+four domains, arithmetic (n=89), temporal (n=74), rela-
+tional (n=55) and clinical (n=82), and each store is seeded
+with the target’s own operands, up to eight operands belong-
+ing to other targets, and six near-miss decoys carrying a
+must_not_delete flag: records that rank highly against
+qf and do not entail v, so deleting one is unambiguously
+collateral damage, as with the rent record in Figure 1. All
+300 targets are monotone by construction, at the level of log-
+ical entailment, although the LLM oracle can still deviate
+(Section 7); the generator can also produce non-monotone
+families, but none appears among the targets evaluated here.
+Clinical targets are excluded from every headline num-
+ber: their values are near-binary, so an adversary that has
+learned nothing guesses right about half the time, and even
+the ground-truth plan leaks on them (up to 0.80). Headline
+numbers are over the 218 non-clinical targets (83/47/47/41
+by stratum).
+Systems.
+The 300-target study runs on a retrieval-faithful
+vector-store simulation: records are held as a list, Narrow
+is dense retrieval with all-MiniLM-L6-v2, the embed-
+der our Mem0 (Chhikara et al. 2025) configuration uses, and
+deletion removes records exactly, so its failures are not back-
+end artefacts. A live Letta/MemGPT server (Packer et al.
+2024) replicates it on a stratified n=24, with narrowing
+through Letta’s own vector search and deletion through its
+passages.delete endpoint. Separately, a deletion audit
+asks whether native deletion on Mem0’s graph backend and
+on Graphiti (Rasmussen et al. 2025) removes the data from
+storage; it tests the backends, not route selection.
+Methods compared.
+All methods run on the same stores
+and targets, so every comparison is paired (Table 1). A0,
+native single-memory delete, removes the top-ranked record
+for qf, the status quo of deployed systems. GREEDY deletes
+top-ranked memories one at a time until its sufficiency test
+reports the leak closed, the strongest baseline that uses rele-
+vance in place of entailment; GREEDY-VC instead stops on
+Uproot’s verifier, so the comparison is about what to delete
+rather than when to stop. Ground truth is the optimal dele-
+tion computed from the labels: what Uproot would produce
+if discovery were perfect.
+Metrics and verification.
+Leak rate is the fraction of
+targets on which the nine-probe verifier of Section 4 re-
+covers the value after deletion; lower is better. Collateral
+is must_not_delete records destroyed, in total and as
+the number of deletion requests that destroy at least one,
+method
+deletes
+sufficiency rule
+purge loop
+A0
+top-1 by rank
+—
+GREEDY
+by rank
+majority-of-3
+GREEDY-VC by rank
+any-of-9 (verifier)
+Uproot-1p
+routes
+majority-of-3
+✓
+Uproot-np
+routes
+majority-of-3
+Uproot
+routes
+any-of-3
+✓
+✓
+Ground truth
+labelled routes —
+Table 1: Methods compared. The sufficiency rule decides
+sufficiency during discovery or, for the greedy methods, when
+to stop deleting. Every leak rate is scored by the any-of-9
+verifier.
+alongside records deleted per target and labelled-necessary
+deletions missed. Cost is adversary calls per target. Each
+leak is a fresh verifier draw taken after a method stops, ex-
+cept GREEDY-VC’s, which is the draw that stopped it, a
+choice that favours GREEDY-VC (Section 6.5 re-scores it).
+The adversary is gpt-4o-mini and the recovery judge is
+validated against 351 labelled cases at zero false accepts.
+6
+Results
+6.1
+RQ1: Deletion Completeness
+Native deletion fails heavily for multi-route facts. A0 only
+comes close to working at k⋆=1, and even there leaves the
+value recoverable on 0.205 of targets; above it, it nearly
+always leaks: 1.00, 0.979 and 1.00 at k⋆=2, 3, 4 (Table 2).
+Deletion planned from the ground-truth labels cuts every
+labelled route and leaks on only 0.018 pooled, so high leak
+rates come from flawed deletion logic rather than irreparable
+redundancy; with no labelled route left, that residue is a floor
+set by guessing, judge error or unlabelled inference (targets
+passed a no-memory screen at inclusion; a matched empty-
+store control is future work).
+Uproot cuts leakage far below every practical baseline.
+Full Uproot reaches a pooled non-clinical leak rate of 0.078
+[0.049, 0.121], against 0.693 for A0, 0.307 for GREEDY and
+0.266 for single-pass Uproot-1p, and paired exact McNemar
+tests over the 218 targets confirm it outperforms every sim-
+pler pipeline (all p<0.001). The verify-and-continue loop
+delivers its largest gains on the most redundant targets, tak-
+ing Uproot-1p’s 0.340 at k⋆=3 to 0.000 and its 0.561 at
+k⋆=4 to 0.024. The ground-truth plan still leads Uproot
+(p=0.007), so black-box discovery narrows the gap to per-
+fect dependency knowledge without closing it.
+The labels confirm what the verifier measures. Checked
+against the labelled routes with no LLM involved, a com-
+plete route survives Uproot on 15 of 218 targets (0.069,
+[0.042, 0.110]), close to its measured leak, against 0.702 for
+A0 and 0.252 for GREEDY (Table 2, last column); only
+3 targets keep an open route the verifier missed. Uproot
+cuts every labelled route on 203 targets, 190 of them at
+the labelled minimum size. The purge alone does not ex-
+plain this: deleting only literal copies leaves a labelled route
+on 199 of 218 targets, and adding A0’s top-1 deletion still
+leaves 52, against Uproot’s 15; direct LLM support selec-
+
+
+k⋆=1
+2
+3
+4
+all
+route
+method
+n=83
+47
+47
+41
+218
+218
+A0
+0.205
+1.00
+0.979
+1.00
+0.693 0.702
+GREEDY
+0.241
+0.319 0.426 0.293 0.307 0.252
+GREEDY-VC
+0.000
+0.000 0.000 0.000 0.000 0.037
+Uproot-1p
+0.205
+0.043 0.340 0.561 0.266 0.280
+Uproot-np
+0.217
+0.064 0.660 0.707 0.372 0.358
+Uproot
+0.157
+0.064 0.000 0.024 0.078 0.069
+Ground truth
+0.012
+0.021 0.000 0.049 0.018 0.000
+Table 2: RQ1, leak rate after deletion (non-clinical, raw,
+per k⋆); lower is better. Route: share of targets on which a
+complete labelled route survives deletion, checked against
+the labels without an LLM. GREEDY-VC’s zeros are bought
+at the cost in Table 3 and do not survive a change of verifier
+(Section 6.5).
+tion is untested. GREEDY-VC leaves a route on fewer targets
+(0.037), but its 0.000 leak holds only on Uproot’s own ver-
+ifier and it destroys 71 protected records to Uproot’s one
+(Section 6.2).
+Graph-backend deletion audit: deletion does not propa-
+gate to the knowledge graph.
+This audit tests the back-
+ends rather than route selection, and its sharpest failure is
+not a fact being rebuilt but a deletion never carried out. On
+Mem0’s graph backend, native A0 deletion removes zero
+graph nodes and edges: the underlying graph storage is
+byte-identical before and after. Raw graph queries recover
+the value in 0.74 of cases (95% CI [0.61, 0.83], n=57),
+even though the system’s own retrieval API detects a leak
+in only 0.105, indistinguishable from the vector-only back-
+end’s 0.089 on the same facts, so roughly 0.60 of values stay
+reachable only by direct database access. Graphiti behaves
+the same way (0.50 by graph query against 0.00 by search,
+n=12). The causes differ, Graphiti’s retention being docu-
+mented bi-temporal invalidation and Mem0’s an unpropa-
+gated delete, but both leave the data behind, invisible to the
+retrieval-only audits prior work relies on (Yang 2026).
+Live Letta replication.
+Run against a live Letta/MemGPT
+server on a stratified n=24, with retrieval, deletion and ver-
+ification all issued through that server’s endpoints, the sim-
+ulation’s result replicates: native top-1 deletion leaks 0.750
+while Uproot limits leakage to 0.042 (p<0.001) with zero
+protected records destroyed, neither arm separating from the
+simulation on the same targets.
+6.2
+RQ2: Collateral Damage and Deletion
+Precision
+Deciding
+what
+to
+delete
+from
+derivability
+rather
+than from retrieval similarity is what removes the
+completeness–precision tradeoff, at the level of records.
+GREEDY-VC stops on the same strict nine-probe rule as
+Uproot, so the only difference between them is which
+memories they take. GREEDY-VC destroys 71 protected
+must_not_delete records across 49 of the 218 targets,
+so nearly one deletion request in four corrupts a must-keep
+memory, while Uproot damages one protected record on
+method
+must_not targets
+mean
+nec. disc.
+ver.
+delete
+hit deleted missed calls calls
+A0
+13
+13
+1.00
+1.30
+0
+9
+GREEDY
+46
+34
+2.62
+0.29
+7.7
+9
+GREEDY-VC
+71
+49
+3.13
+0.06
+0 38.0
+Uproot-1p
+1
+1
+2.03
+0.28 59.2
+9
+Uproot-np
+1
+1
+1.84
+0.40
+—
+9
+Uproot
+1
+1
+2.21
+0.07 64.1 19.7
+Ground truth
+0
+0
+2.64
+0.00
+0
+9
+Table 3: RQ2 collateral damage and RQ3 cost (non-
+clinical, n=218; costs over all 300 targets). Columns 1–2
+are cohort totals, 3–4 per-target means, 5–6 adversary calls
+split into discovery and verification; Uproot’s verification
+also drives its loop, so a request costs the sum. GREEDY-VC
+is greedy deletion at Uproot’s stopping rule, so those two
+rows are the matched comparison.
+one target across the same 218 targets (Table 3). It also
+never deletes a record required for an unrelated target (0
+cross-target losses, against 3 to 6 for every other method)
+and deletes 2.21 records per target, fewer than the ground-
+truth plan (2.64) and well below GREEDY-VC (3.13), while
+missing almost nothing the labels mark as necessary (0.07
+per target, against 1.30 for A0).
+Better tuning would not fix this: GREEDY-VC can only
+delete in relevance order until the verifier stops respond-
+ing, while every record Uproot removes is a member of
+a demonstrated route or a copy of the value. Even A0 de-
+stroys 13 protected records, its top-ranked record often being
+a near-miss decoy.
+6.3
+RQ3: Computational Cost
+Uproot’s completeness and precision come with LLM infer-
+ence overhead, concentrated almost entirely in the QuickX-
+plain route-enumeration stage. Average discovery cost is 64.1
+adversary calls per target (Table 3), against 7.7 for GREEDY
+and zero for A0, which is a single API deletion. Of that, 60.2
+calls fall inside QuickXplain minimisation and only 3.8 on
+the top-level sufficiency gate, so enumeration is 93.9% of
+discovery cost and 84.1% of total wall-time, and cost tracks
+route count directly, rising from 16.3 sufficiency verdicts at
+k⋆=1 to 46.2 at k⋆=4. Because verification drives the loop,
+a full request costs about 84 calls (64.1 discovery plus 19.7
+verification), roughly two US cents, which suits background
+deletion and auditing rather than inline requests. The part
+that helps the most is also the cheapest part: the verify-
+and-continue loop takes the pooled leak from 0.266 to 0.078
+and adds only 4.9 discovery calls per target plus one ver-
+ification pass, because re-search is rare and shallow, 0.19
+rounds per target with 245 of 300 targets closing on the first
+pass. Since QuickXplain’s probes are sequential, memory
+systems should log derivation provenance at write time,
+turning discovery into a lookup.
+6.4
+Ablation Studies
+The own-value purge and the loop each carry their
+weight.
+Dropping the step that deletes records directly stat-
+
+
+ing the target value (Uproot-np) substantially increases leak-
+age, and does so most for high-redundancy targets: the pooled
+leak rises from 0.266 (Uproot-1p) to 0.372, with k⋆=4 go-
+ing from 0.561 to 0.707 (Table 2), because verbatim copies
+are missed by black-box route discovery and only explicit
+purging removes them, at no probing cost. Uproot also dif-
+fers from Uproot-1p in running its sufficiency test at a more
+sensitive setting, so we ran all four combinations on the k⋆=4
+stratum (n=41): holding the sufficiency rule at majority-of-3,
+adding the loop alone takes leakage from 0.561 to 0.049 (22
+targets improve, 1 worsens, p<0.001), while the sufficiency
+setting changes almost nothing on its own (p=1.0).
+Verified and unresolved exits carry very different risk.
+On 270 of 300 targets Uproot exits verified, and those leak
+at 0.044 on a fresh draw; on the other 30 it exits unresolved,
+with no new route to add, and those leak at 0.867, so we
+report them as flagged for review rather than forgotten. Re-
+trieval is not the cause, since all 30 pools held every labelled
+route record: 18 are near-binary clinical targets, and 10 are
+relational, where the single-phrasing sufficiency test misses
+a kinship route that the verifier’s step-by-step probe recovers,
+the case the fallback of Section 4 targets.
+6.5
+Robustness Against Alternative Verification
+Judges
+Because Uproot and GREEDY-VC both stop on the verifier
+that scores them, we re-scored every method’s surviving store
+on a stratified 120 targets (n=86 non-clinical), re-running
+no discovery, under re-verify, fresh samples from the same
+gpt-4o-mini, and held-out, a stronger gpt-4o that no
+search loop ever queried. Uproot holds; greedy’s zero col-
+lapses. Uproot’s leakage is stable (0.081→0.058→0.081),
+whereas GREEDY-VC’s 0.000 rises to 0.070 under re-verify
+(0 targets improving, 6 regressing, p=0.031) and 0.116 held-
+out, against 0.326 for GREEDY and Uproot-1p, 0.512 for
+Uproot-np, 0.058 for ground truth and 0.756 for A0. No
+method reorders under the stronger adversary; at n=86 the
+test excludes a large circularity effect rather than any regres-
+sion.
+7
+Limitations
+Non-recovery under the tested adversary, not proof of
+erasure.
+Uproot establishes that its adversary no longer
+recovers the target, not that no derivation route is left, and its
+guarantees are conditional on monotone recovery (Section 3).
+The two exits differ accordingly (Section 6.4): a verified
+deletion still leaks about 4% of the time on a fresh draw
+and an unresolved one about 87%, so a deployment should
+escalate the latter for review, which is more than production
+pipelines offer today.
+Leak rates are lower bounds.
+Our leak rates are
+lower bounds on true recoverability. Recovery is decided
+by fixed probes from one family of adversary models
+(gpt-4o-mini, re-scored under gpt-4o) and by a vali-
+dated but imperfect judge, so a stronger adversary, such as
+an agent that searches memory and reformulates its queries,
+would reconstruct more and real leakage may be higher than
+we report. The paired comparisons hold under the held-out
+adversary (Section 6.5). One confounder: irrelevant memo-
+ries left in the adversary’s context depress recovery by 0.19
+on average, so part of Uproot’s parity with GREEDY-VC,
+which deletes more (3.13 against 2.21 records), could come
+from the distractors it leaves; the collateral gap in Table 3
+does not depend on the adversary.
+Synthetic benchmark constraints.
+We rely on generated
+targets because grading a discovered route structure requires
+an answer key, and no real conversation dataset is labelled
+with all derivation routes to each of its facts and the op-
+timal minimal deletion set. Our targets therefore carry the
+routes a generator produces rather than the ones a user’s his-
+tory would, and the labels also set discovery’s search budget
+(Section 4). Runs logged only the number of routes found,
+so we report whether deletions cut the labelled routes (Sec-
+tion 6.1), not the precision and recall of the discovered routes.
+Natural histories, facts with more than four routes, records
+holding several facts, contradictions, temporal updates, non-
+monotone stores and sequential, multi-target forgetting are
+untested. Relational targets are almost entirely at k⋆=1 (54
+of 55), so domain and route count are partly confounded.
+Stores hold about 18 records; on 2,000-record stores an ear-
+lier sweep found that dense top-10 retrieval reaches only 0.58
+of route records (top-40: 0.955), so scale needs a wider pool
+or a reranker. The graph backends, by contrast, are real, so
+the propagation failure is a property of those systems.
+8
+Conclusion and Future Work
+Deleting the record that states a fact does not erase it, and cut-
+ting the routes that Uproot discovers black-box does, against
+the tested adversary, at almost no collateral cost. Two findings
+stand out for practitioners. First, native single-record deletion
+comes close to working only for single-route facts, leaks al-
+most always once a fact has several routes, and on graph back-
+ends leaves the data in storage where retrieval-only audits
+cannot see it. Second, the assumed completeness–precision
+tradeoff vanishes once inference dependencies are identi-
+fied: greedy relevance-ordered deletion matches Uproot’s
+leak reduction only by corrupting 71 protected records, and
+its perfect score does not survive a held-out judge, while
+Uproot reaches a pooled 0.078 under the tested adversary,
+against 0.018 for the ground-truth plan, and destroys one
+protected record across 218 targets.
+Two directions follow. Efficiency: a request costs about 84
+adversary calls, most of them sequential, and the produc-
+tion fix is to record derivation provenance during memory
+ingestion, which reduces route identification to a lookup.
+Coverage: the pipeline assumes monotone inference and di-
+rect API-driven execution, so non-monotone scenarios and
+agent-mediated workflows, where an LLM itself carries out
+the instruction, remain to be supported.
+Broader impact.
+Uproot lets an operator test whether a
+deletion holds up against an adversary, and flags the cases
+where it does not. Probes reuse adversary tactics, so experi-
+ments use synthetic data.
+
+
+References
+Bourtoule, L.; Chandrasekaran, V.; Choquette-Choo, C. A.;
+Jia, H.; Travers, A.; Zhang, B.; Lie, D.; and Papernot, N.
+2021. Machine Unlearning. In Proceedings of the 42nd
+IEEE Symposium on Security and Privacy (S&P), 141–159.
+Buneman, P.; Khanna, S.; and Tan, W.-C. 2002. On Propa-
+gation of Deletions and Annotations Through Views. In Pro-
+ceedings of the ACM Symposium on Principles of Database
+Systems (PODS), 150–158.
+Cao, Y.; and Yang, J. 2015. Towards Making Systems Forget
+with Machine Unlearning. In Proceedings of the 36th IEEE
+Symposium on Security and Privacy (S&P), 463–480.
+Chakraborty, V.; Kaminsky, Y.; Dhariya, A. A.; Mehrotra,
+S.; Naumann, F.; and Pandey, S. 2026.
+Inference-Aware
+and Privacy-Preserving Deletion in Databases. SeQureDB
+workshop at SIGMOD, arXiv:2604.00326.
+Chakraborty, V.; Kaminsky, Y.; Mehrotra, S.; Naumann, F.;
+Nawab, F.; Pappachan, P.; Sadoghi, M.; and Venkatasubra-
+manian, N. 2025. Meaningful Data Erasure in the Presence
+of Dependencies. Proceedings of the VLDB Endowment,
+18(10): 3435–3448. ArXiv:2507.00343.
+Chhikara, P.; Khant, D.; Aryan, S.; Singh, T.; and Ya-
+dav, D. 2025.
+Mem0: Building Production-Ready AI
+Agents with Scalable Long-Term Memory. arXiv preprint
+arXiv:2504.19413.
+Davies, J.; and Bacchus, F. 2011.
+Solving MAXSAT by
+Solving a Sequence of Simpler SAT Instances. In Principles
+and Practice of Constraint Programming (CP), 225–239.
+Springer.
+European Parliament and Council of the European Union.
+2016. Regulation (EU) 2016/679 (General Data Protection
+Regulation), Article 17: Right to Erasure. Official Journal of
+the European Union, L119.
+Garey, M. R.; and Johnson, D. S. 1979.
+Computers and
+Intractability: A Guide to the Theory of NP-Completeness.
+W. H. Freeman.
+Ignatiev, A.; Morgado, A.; and Marques-Silva, J. 2018.
+PySAT: A Python Toolkit for Prototyping with SAT Ora-
+cles. In Theory and Applications of Satisfiability Testing
+(SAT), volume 10929 of Lecture Notes in Computer Science,
+428–437. Springer.
+Junker, U. 2004. QUICKXPLAIN: Preferred Explanations
+and Relaxations for Over-Constrained Problems. In Proceed-
+ings of the 19th National Conference on Artificial Intelligence
+(AAAI), 167–172.
+Karp, R. M. 1972. Reducibility Among Combinatorial Prob-
+lems. In Complexity of Computer Computations, 85–103.
+Plenum Press.
+Maharana, A.; Lee, D.-H.; Tulyakov, S.; Bansal, M.; Barbieri,
+F.; and Fang, Y. 2024. Evaluating Very Long-Term Conver-
+sational Memory of LLM Agents. In Proceedings of the
+62nd Annual Meeting of the Association for Computational
+Linguistics (ACL).
+Nguyen, T. T.; Huynh, T. T.; Nguyen, P. L.; Liew, A. W.-C.;
+Yin, H.; and Nguyen, Q. V. H. 2022. A Survey of Machine
+Unlearning. arXiv preprint arXiv:2209.02299.
+Ouyang,
+C.;
+and
+Hou,
+R.
+2026.
+MemLineage:
+Lineage-Guided Enforcement for LLM Agent Memory.
+arXiv:2605.14421.
+Packer, C.; Wooders, S.; Lin, K.; Fang, V.; Patil, S. G.; Stoica,
+I.; and Gonzalez, J. E. 2024. MemGPT: Towards LLMs as
+Operating Systems. arXiv preprint arXiv:2310.08560.
+Rasmussen, P.; Paliychuk, P.; Beauvais, T.; Ryan, J.; and
+Chalef, D. 2025. Zep: A Temporal Knowledge Graph Archi-
+tecture for Agent Memory. arXiv preprint arXiv:2501.13956.
+Sharma, M.; Tong, M.; Korbak, T.; Duvenaud, D.; Askell,
+A.; Bowman, S. R.; Cheng, N.; Durmus, E.; Hatfield-Dodds,
+Z.; Johnston, S. R.; Kravec, S.; Maxwell, T.; McCandlish,
+S.; Ndousse, K.; Rausch, O.; Schiefer, N.; Yan, D.; Zhang,
+M.; and Perez, E. 2024.
+Towards Understanding Syco-
+phancy in Language Models. In Proceedings of the Inter-
+national Conference on Learning Representations (ICLR).
+ArXiv:2310.13548.
+Wang, B.; Wang, F.; Wang, P.; Cong, J.; Yu, Y.; Yin, Y.;
+Han, Z.; and Wei, B. 2026. Agentic Unlearning: When LLM
+Agent Meets Machine Unlearning. arXiv:2602.17692.
+Wang, S.; Zhu, T.; Ye, D.; and Zhou, W. 2025. When Ma-
+chine Unlearning Meets Retrieval-Augmented Generation
+(RAG): Keep Secret or Forget Knowledge? IEEE Trans-
+actions on Dependable and Secure Computing (TDSC).
+ArXiv:2410.15267.
+Wei, R.; Niu, P.; Hsu, H. H.-H.; Wu, R.; Yin, H.; Ghas-
+semi, M.; Li, Y.; Potluru, V. K.; Chien, E.; Chaudhuri, K.;
+Milenkovic, O.; and Li, P. 2025.
+Do LLMs Really For-
+get? Evaluating Unlearning with Knowledge Correlation and
+Confidence Awareness. In Advances in Neural Information
+Processing Systems (NeurIPS). ArXiv:2506.05735.
+Wu, D.; Wang, H.; Yu, W.; Zhang, Y.; Chang, K.-W.; and
+Yu, D. 2025. LongMemEval: Benchmarking Chat Assis-
+tants on Long-Term Interactive Memory. In Proceedings of
+the International Conference on Learning Representations
+(ICLR).
+Wu, R.; Yadav, C.; Salakhutdinov, R.; and Chaudhuri, K.
+2024. Evaluating Deep Unlearning in Large Language Mod-
+els. arXiv:2410.15153.
+Yang, D. 2026. Control-Plane Placement Shapes Forgetting:
+An Architectural Study of Agent Memory Across Thirteen
+System Configurations. arXiv:2606.15903.
+Zheng, L.; Chiang, W.-L.; Sheng, Y.; Zhuang, S.; Wu, Z.;
+Zhuang, Y.; Lin, Z.; Li, Z.; Li, D.; Xing, E. P.; Zhang, H.;
+Gonzalez, J. E.; and Stoica, I. 2023. Judging LLM-as-a-
+Judge with MT-Bench and Chatbot Arena. In Advances in
+Neural Information Processing Systems (NeurIPS), Datasets
+and Benchmarks Track.

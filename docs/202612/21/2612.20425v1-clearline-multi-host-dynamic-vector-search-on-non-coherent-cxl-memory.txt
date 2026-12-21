@@ -1,0 +1,2013 @@
+Clearline: Multi-Host Dynamic Vector Search on Non-Coherent CXL Memory
+Qi Lin
+Arizona State University
+qlin36@asu.edu
+Zhenyu Zhang
+Arizona State University
+zzhan641@asu.edu
+Yong Chen
+Samsung
+yongchen.1@samsung.com
+Zhichao Cao
+Arizona State University
+Zhichao.Cao@asu.edu
+Abstract
+Graph-based approximate nearest neighbor search (ANNS)
+is widely used in recommendation systems and retrieval-
+augmented generation. CXL shared memory is a promising
+substrate for serving dynamic ANNS graph indexes across
+hosts. By enabling load/store access to a single graph copy, it
+avoids the storage and update costs of replication, as well as
+the cross-shard search overhead of sharding. However, shared
+CXL memory typically lacks cross-host cache coherence and
+atomics. On the update path, coordinating graph edits through
+software locks or synchronous messages incurs costly round
+trips. On the search path, explicit cache-line invalidations
+slow queries, while skipping them degrades recall.
+Our key insight is that ANNS can tolerate temporary in-
+consistency in traversal state, requiring exact validation only
+on returned results and timely visibility rather than serialized
+edits. Therefore, we build Clearline, a dynamic ANNS system
+for non-coherent shared CXL memory. First, to avoid index-
+wide consistency, state separation isolates single-owner exact
+metadata and vectors from mutable neighbor hints on separate
+cache lines, validating only the final k results. Yet stale search
+state degrades recall, and synchronous repair stalls updates.
+Visibility coordination resolves both by refreshing modified
+lists strictly on access via local changed bits while decoupling
+fast local updates from background sweeping via substitute-
+neighbor forwarding. Finally, as host count grows, selective
+change processing curbs cross-host notification overhead by
+passing compact metadata over single-writer log rings and
+keeping route-preserving sweeps silent.
+We evaluate Clearline on SIFT, DEEP, and SPACEV at
+100M scale using a real CXL 2.0 memory device. At matched
+recall with eight emulated hosts sharing one index, Clearline
+achieves 8.6×–18.6× higher update throughput and 4.1×–
+8.0× higher search throughput than prior Vamana-based CXL
+ports and sharded baselines. It also retains 91% of local
+DRAM search throughput, keeps P99 search latency within
+1.14×, and achieves sub-60 ms P99 remote update visibil-
+ity across all three datasets. These emulated-host device re-
+sults and private-cache checks demonstrate that non-coherent
+shared CXL memory can support scalable concurrent graph
+search and updates without cross-host coherence or atomics.
+1
+Introduction
+Graph-based approximate nearest neighbor search (ANNS)
+powers recommendation systems and retrieval-augmented
+generation over hundreds of millions to billions of evolv-
+ing vectors [35,58]. Production services sustain high query
+throughput alongside continuous updates, with streaming
+100M-scale recommendation indexes requiring up to 25K–
+30K updates/s [25, 66]. At the same time, graph indexes
+such as Vamana [27] and HNSW [45] incur large memory
+footprints that reach hundreds of gigabytes at scale [25,73].
+Although disk-based indexes such as DiskANN [27], Star-
+ling [59], PipeANN [16], and OdinANN [17] offload indexes
+to SSDs to reduce memory cost [7,66], latency-critical and
+high-throughput services still keep the full index in memory
+to avoid SSD I/O bottlenecks [25,58].
+To meet these throughput and memory capacity demands
+across multiple hosts, existing in-memory vector search
+systems typically rely on either replication or sharding.
+Replication-based deployments, such as read replicas in Mil-
+vus [58], Manu [18], and Vearch [37], maintain a full graph
+copy per host so queries run locally, but they multiply memory
+capacity and duplicate update work across hosts. Sharding-
+based systems, such as AnalyticDB-V [61], Pyramid [10],
+and Harmony [65], partition vectors into disjoint segments
+indexed across hosts [18,58], forcing queries to fan out across
+shards, perform redundant distance computations, and merge
+partial results.
+Compute Express Link (CXL) shared memory, enabled by
+PCIe-attached devices [14, 36], offers a promising alterna-
+tive by exposing a single graph copy to multiple hosts via
+ordinary load/store instructions. Sharing one copy avoids the
+storage and update amplification of replication, as well as
+the cross-shard search overhead of sharding. However, prior
+CXL-based vector search systems focus on static indexes [26].
+Supporting concurrent multi-host updates on non-coherent
+shared CXL memory exposes a research gap, as the hard-
+ware shares memory without cross-host cache coherence or
+atomics [23,55].
+This lack of cross-host coherence and atomics directly col-
+lides with dynamic graph operations. A search iteratively
+reads neighbor lists using local DRAM state, such as Product
+1
+arXiv:2612.20425v1  [cs.DB]  13 Dec 2026
+
+
+Quantization (PQ) codes [28] and a node cache [16,27]. An
+insertion constructs the new node’s neighbor list and appends
+back edges into nearby neighbors’ lists [17, 45, 53], while
+a deletion removes a vector and repairs incoming edges so
+queries do not stall on dead nodes [17,53,68,72]. On a shared
+CXL graph, updates thus mutate scattered neighbor lists that
+other hosts concurrently read or cache while leaving local
+DRAM state stale. Existing dynamic graph indexes, such
+as hnswlib [44], FreshDiskANN [53], and OdinANN [17],
+assume coherent single-host memory or local SSDs where
+locks and coherent reads are inexpensive. Porting them to non-
+coherent shared CXL memory, however, bottlenecks both the
+update and search paths due to costly cross-host synchroniza-
+tion and cache invalidations.
+1) Update path, the absence of cross-host atomics turns
+every lock acquisition or synchronous coordination step into
+a cross-host round trip. On a real CXL 2.0 device, hnswlib’s
+updates run 3.2× slower than on coherent memory, while
+OdinANN’s inserts slow down by 1.8–2.1×, with lock calls
+accounting for 55–75% of added time (§3.2). Even without
+locks, update paths built for DRAM or SSDs spend substantial
+CPU time repairing neighbor lists during deletions, keeping
+update throughput far below streaming demands (§3.2).
+2) Search path, the lack of cross-host cache coherence
+causes each host’s cached graph lines and private state, such
+as PQ codes and node caches, to diverge from remote updates.
+Readers therefore face a sharp dilemma. Explicitly invali-
+dating cached lines on every read degrades search through-
+put by 26% in hnswlib and by up to 23× when scanning
+shared insert buffers as in FreshDiskANN (§3.2), whereas
+skipping invalidations leaves local state stale, causing sub-
+stantial recall loss and risking deleted or half-written results.
+Consequently, directly adapting existing dynamic graph in-
+dexes to non-coherent shared CXL memory cannot sustain
+high search and update throughput while preserving recall
+and valid results, calling for a redesign built for non-coherent
+shared memory.
+Our key insight is that ANNS can tolerate temporary incon-
+sistency in search state. Only returned records require exact
+validation, while recall depends more on observing updates
+than on preserving every concurrent graph edit. Translat-
+ing this insight into a scalable index on non-coherent shared
+CXL memory raises three research challenges. First, exploit-
+ing relaxed consistency across non-coherent hosts poses the
+problem of how to isolate the minimal exact state for result
+validation while allowing the remaining search state to stay
+temporarily stale. Second, unbounded staleness in this search
+state degrades recall, raising the question of how to provide
+timely visibility of remote updates while sustaining high con-
+current search and update throughput. Third, maintaining
+such visibility as more hosts share one index incurs overhead
+that grows with host count, leaving the challenge of how to
+keep this overhead from bottlenecking scale-out performance.
+Therefore, we build Clearline, a dynamic graph-based
+1K
+2K
+5K
+10K
+20K
+Update throughput (updates/s)
+5K
+10K
+20K
+50K
+100K
+Search throughput (QPS)
+Clearline
+Clearline-DRAM
+Shards-CXL
+Replicas-CXL (H=4)
+FreshDiskANN-CXL
+OdinANN-CXL
+IP-DiskANN-CXL
+CXL-ANNS+upd
+FreshDiskANN-DRAM
+hnswlib-CXL
+hnswlib-DRAM
+IP-DiskANN-DRAM
+better
+Figure 1: Update throughput against search throughput at
+recall 0.95, SIFT100M, eight hosts sharing one index (replicas
+at four). Filled: every prior index ported to the same CXL 2.0
+device. Hollow: the same systems in local DRAM.
+ANNS system for non-coherent shared CXL memory that
+addresses these challenges through three mechanisms.
+State separation (§4.2). Clearline separates each node into
+minimal exact state that governs answer validity (its metadata
+and raw vector) and mutable search hints that only guide
+traversal (its neighbor list and local DRAM state). Each
+record’s exact state resides on dedicated cache lines writ-
+ten solely by one owner host in a strict write-and-flush order,
+preventing cross-host overwrites without cross-host atomics,
+while neighbor lists sit on separate lines where concurrent
+edits can race harmlessly. As a result, queries traverse cached
+hints without locks or per-hop invalidations and validate only
+the final k candidates against their exact state to guarantee
+valid results.
+Visibility coordination (§4.3). Rather than locking concur-
+rent graph edits, Clearline coordinates update visibility in
+software across both the search and update paths. On the
+search path, asynchronous remote notifications set lightweight
+changed bits in each host’s local DRAM so queries invalidate
+and refresh a neighbor list from CXL only when they actually
+visit a modified node. On the update path, inserts proceed
+without locks and recycle deleted slots, while deletes leave
+live substitute neighbors inside the deleted slot so queries
+route past it immediately and a background sweeper cleans
+stale pointers lazily.
+Selective change processing (§4.4). Clearline curbs cross-
+host notification overhead at scale by reducing both what each
+notification carries and how often notifications are sent. Each
+host announces changes through its own single-writer log ring
+in CXL carrying only compact metadata (without vector, PQ,
+or neighbor-list payloads), which peers drain asynchronously
+to mark local changed bits. Moreover, background sweeps
+that replace a deleted entry with a neighbor already reachable
+through substitute forwarding stay silent without logging,
+cutting cross-host traffic while keeping traversal routes intact.
+We implement Clearline in C++ and evaluate it on SIFT,
+DEEP, and SPACEV at 100M scale using a real CXL 2.0 mem-
+ory device (§6). At matched recall with eight emulated hosts
+sharing one index, Clearline achieves 8.6×–18.6× higher
+update throughput and 4.1×–8.0× higher search through-
+2
+
+
+put than prior Vamana-based CXL ports (FreshDiskANN,
+OdinANN, IP-DiskANN, and CXL-ANNS+upd) and Shards,
+while also outperforming CXL-ported hnswlib (Figure 1). At
+the same time, Clearline retains 88% of the update and 91%
+of the search throughput of the same engine in local DRAM,
+keeps P99 search latency within 1.14×, and achieves sub-
+60 ms P99 remote update visibility across all three datasets.
+Since our server sockets remain hardware-coherent, every
+timed device run explicitly executes the cache write-backs,
+fences, and invalidations needed across non-coherent hosts.
+We further verify Clearline under an adversarial private-cache
+model without coherence or atomics, passing every check
+with zero invalid results (§6.5).
+2
+Background
+2.1
+Graph-Based Dynamic ANNS
+Graph-based ANNS indexes, such as Vamana [27] and
+HNSW [45], connect each vector to up to R neighbors.
+Queries run best-first beam search [16, 27] over a candi-
+date pool of size L, iteratively expanding the closest unvis-
+ited node’s adjacency list to return the top-k vectors, eval-
+uated by recall@k (the fraction of true k nearest neigh-
+bors returned). To curb scattered random accesses, engines
+like DiskANN [27] keep compact product quantization (PQ)
+codes [28] and a hot node cache in local DRAM, which in
+multi-host setups forms each host’s per-host private state.
+Dynamic graph indexes support continuous insertions and
+deletions alongside queries. An insert finds nearby neighbors,
+prunes its list to at most R entries, and appends back edges,
+while a delete removes a vector from results and clears in-
+coming edges pointing to it. Existing designs differ in when
+they repair incoming edges. Patch-repair updates referring
+lists immediately by re-searching or substituting live neigh-
+bors [64,68], merge-based systems like FreshDiskANN [53]
+and OdinANN [17] amortize cleanup across periodic merges,
+and lazy deletion defers edge removal until rebuild while
+traversing deleted nodes [44]. Across these designs, insertions
+and deletions mutate scattered neighbor lists across the index,
+turning concurrent updates on a shared graph into cross-host
+modifications of lists that other hosts access or cache.
+2.2
+Non-Coherent Shared Memory
+Clearline targets non-coherent shared memory in which inde-
+pendent hosts concurrently map the same physical memory re-
+gion (e.g., via Linux Device-DAX) and access it with ordinary
+loads and stores, without cross-host cache coherence or cross-
+host atomic operations. While standard CXL 2.0 pooling
+assigns each Type-3 memory slice to one host at a time [36],
+concurrent multi-host sharing with software-managed coher-
+ence is supported by shared-memory CXL prototypes [14,69]
+and CXL 3.x shared memory (such as G-FAM [9]).
+Although each host stays coherent with the device, the
+shared region provides neither cross-host cache coherence
+nor cross-host atomics [23,55]. Cached lines can thus grow
+stale across hosts, evictions write back entire 64 B lines rather
+than individual modified bytes, and hardware instructions
+such as compare-and-swap cannot serve as cross-host locks.
+Cross-host visibility therefore relies on software-managed
+coherence, where a writer flushes modified lines and issues a
+memory fence while a reader invalidates its cached copy be-
+fore reloading [22,23,69]. While recent systems rely on small
+CXL 3.0 hardware-coherent regions [22,23], early hardware
+offers limited coherent capacity for large vector indexes. In
+this work, we assume no hardware-coherent region and use
+only ordinary loads, stores, cache-line write-backs, invalida-
+tions, and fences.
+3
+Motivation
+3.1
+Single-Copy Static Search on CXL
+One straightforward way to avoid cross-host coherence on
+a CXL 2.0 pool is to give each host its own private replica
+or shard, yet both options incur substantial overhead as host
+count grows. For example, a single SIFT100M graph index in
+our layout occupies 62.6 GB, and billion-scale graph indexes
+reach hundreds of gigabytes [25,73]. Full replication multi-
+plies both this memory footprint and every insert’s neighbor
+search and pruning work by the number of hosts. Sharding
+avoids duplicated storage, yet hash-based sharding forces each
+query to probe all shards and merge partial results, incurring
+1.21×, 1.60×, and 2.28× the distance computations of a sin-
+gle graph across two, four, and eight shards at recall@10 of
+0.95 (§6.2). Semantic partitioning can probe fewer shards, yet
+high-recall queries still span multiple shards while dynamic
+updates introduce partition skew and costly cross-shard rebal-
+ancing [49,66]. Sharing a single graph copy in CXL elimi-
+nates these memory, update, and cross-shard penalties.
+In a static workload, multiple hosts can already share
+one graph over CXL 2.0 at near-DRAM speed. By keep-
+ing per-host private state (PQ codes and a node cache) in
+local DRAM and reading only the 64 B cache lines of ex-
+panded nodes from CXL, our static search engine runs within
+3.5% of the same engine in local DRAM on one host, and
+two hosts sharing the same CXL copy each retain 96% of
+single-host search throughput (§6.2). Supporting concurrent
+updates across hosts, however, breaks this static picture, as
+writers modify shared neighbor lists without cross-host atom-
+ics while readers observe stale cached lines and private state.
+3.2
+Porting Dynamic Indexes to CXL 2.0 Fails
+A natural first step toward supporting concurrent updates
+on a shared CXL graph is to adapt existing dynamic graph
+indexes. To cover the main design families, we port both
+lock-based indexes (hnswlib [44], FreshVamana, and Odi-
+3
+
+
+nANN [17]) and a merge-based index with shared insert
+buffers (FreshDiskANN [53]) onto one CXL 2.0 device
+shared by two emulated hosts on SIFT100M (Figure 2, setup
+in §6.1). For these CXL adaptations, cross-host locks use a
+software lock service, and shared reads requiring freshness
+use explicit cache-line invalidations. To separate coordination
+overhead from algorithmic update cost and staleness, we also
+measure FreshVamana without locks and OdinANN without
+read invalidations.
+Update path. Without cross-host atomics, every fine-grained
+lock acquisition becomes a cross-host round trip. On our CXL
+2.0 device, hnswlib’s updates run 3.2× slower than on co-
+herent memory, with lock calls accounting for 86–94% of
+update time, while OdinANN’s inserts slow down by 1.8–
+2.1×, with lock calls accounting for 55–75% of the added
+time. Using a faster lock service would shorten queueing
+rather than eliminate cross-host round trips. FreshDiskANN
+avoids concurrent write locks by merging updates from a sin-
+gle writer, yet a full merge timed on one device slice sustains
+only about 510 updates/s. Removing locks alone does not
+solve update throughput either. Even on coherent memory,
+FreshVamana reaches only 7.7% of the 30K updates/s target,
+and an idealized lock-free run of its update path on CXL 2.0
+still completes only 5.9% (Figure 2a). This bottleneck stems
+from update algorithms built for local DRAM. Each insert
+reads about 16K device lines to compute exact neighbor dis-
+tances (over 23× the 690 lines read per query). Likewise,
+each delete repairs roughly 72 incoming neighbor lists on
+average, consuming 379–501 µs of CPU time per delete.
+Search path. Without cross-host cache coherence, a host’s
+cached graph lines and local private state diverge from remote
+updates. Explicitly invalidating cached lines before every read
+preserves freshness yet severely degrades search throughput
+(Figure 2b). hnswlib’s exact port invalidates 18.7K lines per
+query and runs 26% slower than on coherent memory, while
+OdinANN’s locked record reads slow searches by 1.33×.
+FreshDiskANN’s searches, which scan every host’s shared
+insert buffer, invalidate 50.8K lines per query and run 23×
+slower with eight writer hosts. Conversely, skipping invali-
+dations leaves local state stale. Running OdinANN without
+cross-host invalidation drops recall@10 by 19.8–25.3 percent-
+age points after 10% index turnover and reduces retrieval of
+remote inserts by 65–92 percentage points. Moreover, read-
+ing uninvalidated lines exposes queries to deleted or partially
+written vectors, producing 400–921 invalid results per 1.9M
+queries when no result validation is applied (Figure 3a).
+3.3
+What ANNS Tolerates on CXL
+The ported systems fail on non-coherent CXL 2.0 as they rely
+on hardware coherence or fine-grained edit locking to keep
+shared state consistent. Unlike exact data structures, however,
+ANNS can tolerate temporary inconsistency in its search state.
+To quantify how far consistency can be relaxed without sacri-
+0
+25
+50
+75
+100
+Update rate (% of 30K/s)
+hnswlib
+(list lock)
+FreshVamana
+(node lock)
+FreshVamana
+no locks (ideal)
+59.0%
+4.8% / 7.7%
+30K/s
+target
+18.7%
+5.9%
+(a) Update keep-up
+1×
+3×
+10×
+30×
+Search slowdown (log scale)
+hnswlib
+(list lock)
+OdinANN
+(record lock)
+shared insert
+buffers
+1.26×
+1.33×
+23×
+(b) Search cost
+exact port on CXL
+same code, coherent
+Figure 2: Prior update methods on one CXL 2.0 device
+(SIFT100M, two hosts, recall@10 ≈0.95). (a) Share of 30K/s
+target and (b) search slowdown vs. coherent/unshared runs.
+off
+on
+Check
+0
+0.5K
+1K
+Invalid answers
+0.02–0.05%
+0
+(a) Validity
+2
+10
+20
+Day
+0
+1
+2
+Recall@10 gap (pp)
+1.92 pp
+within 0.07 pp
+(b) Recall
+2
+10
+20
+Day
+0
+5
+10
+15
+Read (% of changed)
+H=2,4,8
+day 1
+10%
+(c) Access share
+refreshed, unsync. edits
+refreshed, serialized edits
+unrefreshed, unsync. edits
+host 0, host 1
+Figure 3: Consistency tolerance on CXL 2.0 (SIFT100M, two
+hosts, 20 days, 20% turnover). (a) Invalid answers with final-k
+check off/on (3 runs), (b) recall@10 gap to one host, and (c)
+share of changed lines read (plus H = 2,4,8 on day 1).
+ficing validity, recall, or efficiency, we run a controlled char-
+acterization on SIFT100M across two emulated hosts sharing
+one CXL 2.0 device (Figure 3). Following SPFresh [66], each
+simulated day replaces 1% of the index (1% inserts and 1%
+deletes), and we track result validity, recall@10, and cache-
+line accesses over 20 simulated days (20% total turnover, with
+full setup in §6.1). This characterization yields three core find-
+ings supporting our central observation that ANNS tolerates
+temporary inconsistency in traversal state, requiring exact val-
+idation only on returned results and timely visibility rather
+than serialized edits.
+Finding 1. Only returned results require exact state (Fig-
+ure 3a). We first examine what minimal state requires exact-
+ness to prevent invalid answers. A returned result is invalid
+only if its record was deleted, its slot was reused, or its vector
+was read half-written. Traversal state, including neighbor lists,
+PQ codes, and node caches, only guides candidate exploration,
+so temporary staleness or torn reads there affect search quality
+rather than result validity as long as the final k candidates are
+validated against exact liveness and identity metadata. Even
+when local state is never refreshed and neighbor-list edits race
+concurrently, validating only the final k results eliminates all
+invalid answers, reducing invalid results from 400–921 per
+1.9M queries to zero.
+Finding 2. Recall loss comes from outdated local state,
+not unsynchronized graph edits (Figure 3b). Validating
+the final k results guarantees result validity, yet it does not
+protect search quality, raising the question of what actually de-
+grades recall under concurrent multi-host updates. To separate
+the effect of unsynchronized edits from that of outdated local
+state, we compare three configurations over 20 simulated days,
+4
+
+
+Query
+Top-k
+Insert / Delete
+Ack
+— Query path (read)
+— Update path (write / async drain)
+Host 1 (symmetric host, showing query path)
+Sweeper
+(background)
+Search Threads
+beam & final-k
+Update Threads
+async log drain
+Local DRAM (Hints)
+PQ Codes
+Node Cache
+Changed Bits
+mark
+Host 2 (symmetric host, showing update path)
+Sweeper
+silent (no log)
+Search Threads
+(local queries)
+Update Threads
+owner insert/del
+Local DRAM (Hints)
+PQ Codes
+Node Cache
+Changed Bits
+Non-Coherent Shared CXL Memory
+no hardware coherence, no CXL atomics
+Neighbor Lists (§4.3)
+mutable hints
+Shared Neighbor Lists
+separate 64 B lines, lock-free back-edges
+Exact State (§4.2)
+owner-only
+Meta Array
+tag, ident, pq
+Vector Slots
+raw vectors
+Log Rings (§4.4)
+1 writer/ring
+Ring 1
+Ring 2
+···
+Ring H
+❶beam
+search
+❷refresh
+(list + PQ)
+❸final-k
+validate
+❹write & publish
+❺compact
+log
+❻async drain
+Figure 4: System overview. All hosts are symmetric and share one dynamic graph index on non-coherent shared CXL memory.
+Host 1 illustrates the query path (❶–❸, blue), and Host 2 illustrates an owner update (❹–❻, red).
+namely refreshed local state with unsynchronized neighbor-
+list edits, refreshed local state with serialized edits, and unre-
+freshed local state with unsynchronized edits. Throughout the
+20-day run, unsynchronized edits with refreshed local state
+track serialized edits within 0.07 percentage points, show-
+ing that concurrent list edits without synchronization have
+negligible impact on recall. In contrast, unrefreshed local
+state loses 1.92 percentage points after 20% turnover (over
+27× the gap from unsynchronized edits), consistent with the
+19.8–25.3 pp drop seen when running OdinANN without in-
+validation (§3.2). A shared dynamic graph can therefore avoid
+edit locks as long as remote updates become visible in time.
+Finding 3. Search accesses are concentrated while updates
+are spread (Figure 3c). Making remote updates visible in
+time preserves recall, yet eagerly refreshing every remote
+change would reintroduce heavy overhead, raising the ques-
+tion of how many remote modifications a host’s queries ac-
+tually read. We observe that queries repeatedly visit a small
+hot set of nodes while concurrent updates modify cache lines
+scattered across the entire index. Over the 20-day SIFT100M
+run, a host’s queries read under 10% (7.1–9.8%) of the cache
+lines modified by the other host. Maintaining visibility there-
+fore does not require invalidating every remote modification
+eagerly, as lazy on-access invalidation and refresh suffice.
+4
+Design
+4.1
+System Overview
+Clearline serves one dynamic graph index in non-coherent
+shared CXL memory accessed by H hosts (Figure 4). Clients
+send queries to any host, while each insert or delete routes to
+an owner host by hashing the vector’s tag modulo H, avoiding
+request forwarding. Each host runs search threads, update
+threads that apply owned updates and asynchronously drain
+peer log rings, and one background sweeper cleaning stale
+entries in owned lists, keeping remote updates visible within
+a configurable freshness target (1 s by default).
+Memory and state layout. Through state separation (§4.2),
+non-coherent shared CXL memory holds three structures,
+namely a fixed-size slot array (vector and neighbor list per
+slot), a metadata array with one owner-written entry per slot
+(tag, liveness, identity, PQ code), and one single-writer cir-
+cular log ring per host. In local DRAM, each host keeps
+lightweight private state consisting of PQ codes, a node cache,
+and per-slot changed bits flagging remotely modified lists.
+Both CXL neighbor lists and local DRAM state act as muta-
+ble search hints traversed without locks or coherence.
+Query execution. A search thread traverses hints via lock-
+free beam search (❶). When visiting a slot with its changed
+bit set, it invalidates and reloads that slot’s CXL neighbor
+list and copies any missing or stale PQ code from its meta
+entry (❷). After traversal, it validates candidates against meta
+entries, dropping deleted or overwritten records and advancing
+through the pool until collecting k valid results (❸).
+Update execution. For an insert, the owner finds neighbors
+using local PQ codes, writes the vector and neighbor list into
+an unused owned slot, publishes it with one meta write, and
+appends lock-free back edges (❹). For a delete, it marks the
+meta entry deleted and writes live substitute neighbors into
+the slot so queries route past it without immediate incoming-
+edge repair. Through visibility coordination (§4.3), stale ref-
+erences are cleaned up asynchronously without locks, either
+when a later nearby insert reuses the deleted slot or when
+the owner’s sweeper replaces dead entries with their live
+substitutes. Rather than sending payloads, selective change
+processing (§4.4) logs only compact change metadata (type
+and modified list IDs) to the owner’s ring (❺) and keeps
+route-preserving sweeps silent, while peers drain rings asyn-
+chronously to set local changed bits (❻).
+4.2
+State Separation
+Sharing one dynamic graph index on non-coherent shared
+CXL memory exposes two correctness hazards. Concurrent
+writes from different hosts can silently overwrite each other
+in CXL memory, and concurrent searches can return deleted
+or partially overwritten vectors. State separation eliminates
+both hazards while letting graph traversal run without locks
+or per-hop cache-line invalidations.
+Why naive layouts and per-hop checks fail. Without cross-
+host coherence, each host caches 64 B lines privately, so when
+5
+
+
+(a) slot s in CXL (64 B-aligned, 9 lines for SIFT)
+vector
+neighbor list, 7 lines: count + up to R=96 IDs (lock-free hint)
+2 lines: owner only, rewritten only while deleted
+line 2: sub-neighbors when del=1 (§4.3)
+ident
+tag
+pq
+ident
+tag
+pq
+slot s: 8 + 4 + 20 B
+slot s′, same owner
+one 64 B meta line (same owner, disjoint ranges), ident = (deleted bit, publish ID)
+(b) publication order
+Live
+(0, p)
+Deleted
+(1, p)
+Reused
+(0, p+1)
+insert
+vec →meta
+delete
+meta →sub-nbrs
+reuse
+vec →meta
+(c) final-k validation (3 fenced rounds)
+R1: meta
+R2: vector
+R3: meta
+✓keep
+✗drop & refill
+live
+match
+del1=1
+mismatch
+Figure 5: State separation. (a) SIFT slot and meta cache-line
+layout (single-owner exact state in rose), (b) flush-ordered
+publication for ident = (del,pub), and (c) three-round fenced
+final-k validation (40 lines for k = 10).
+two hosts modify different bytes in the same line, the later
+eviction writes back the entire line and overwrites the earlier
+update. In a two-host private-cache simulation where each
+host performs 4,000 increments on its own 8 B counter, shar-
+ing one 64 B line loses 433 increments, whereas separate lines
+lose zero. Meanwhile, reading uninvalidated vectors leaks 400
+to 921 invalid results per 1.9M queries (§3.3), yet locking or
+invalidating every visited node slows search by 26% to 23×
+(§3.2). Both hazards stem from keeping all fields of a graph
+node under one uniform layout and synchronization policy,
+motivating a separation between data that governs answer
+validity and data that only guides traversal.
+Cache-line-isolated state layout. Following this split, Clear-
+line partitions each node’s CXL state into single-owner exact
+state and multi-writer routing hints on separate 64 B cache
+lines (Figure 5a). Exact metadata resides in a dedicated meta
+array, where each 32 B entry (for 20 B PQ, larger on DEEP)
+packs an 8 B ident field (deleted bit plus monotonic publish
+ID), a 4 B tag, and a 20 B PQ code. At 100M vectors, this
+meta array occupies 3.2 GB. Each host allocates slots from
+its own disjoint range, ensuring that the two 32 B entries shar-
+ing a 64 B cache line always belong to the same owner host.
+Vectors and neighbor lists reside in a separate 64 B-aligned
+slot array.
+For SIFT, each slot places its 128 B raw vector across two
+owner-only cache lines, repurposing the second line while
+the slot is deleted to store substitute neighbor IDs that help
+searches route past the deleted slot. The slot’s neighbor list
+occupies seven separate cache lines (448 B), holding a neigh-
+bor count and up to R = 96 neighbor slot IDs that any host
+can update without locks. Isolating single-owner exact state
+onto dedicated 64 B lines eliminates cross-host write-back
+clobbering on tags, identities, PQ codes, and vectors. Since
+neighbor lists are purely advisory hints, concurrent back-edge
+races or stale reads affect only traversal paths, not validity.
+Publication ordering. Cache-line isolation prevents cross-
+host clobbering, yet independent hosts still require a strict
+store, flush, and invalidation order so remote readers never
+pair a live identity with unwritten or overwritten bytes. Denote
+a slot’s 8 B naturally aligned ident field as (del,pub), where
+del is the deleted bit and pub is its monotonic publish ID
+(Figure 5b). Every state transition commits through a single
+8 B aligned store to ident rather than a 32 B atomic write. To
+insert a vector into an unused slot at publish ID p, the owner
+writes the vector coordinates, initial neighbor list, tag, and
+PQ code, then flushes those lines to CXL memory (clwb and
+sfence). Only after that fence completes does the owner pub-
+lish ident = (0, p) with a single 8 B aligned store and flush
+meta (clwb and sfence). Any remote reader that invalidates
+and fences before loading ident is therefore guaranteed that
+the matching tag, PQ code, and vector bytes already reside in
+CXL memory. The owner then appends lock-free back-edges
+into its neighbors’ hint lines.
+To delete a live slot at (0, p), the owner first flips ident
+to (1, p) with a single 8 B store and flushes meta so read-
+ers immediately treat the slot as deleted, then writes and
+flushes substitute neighbor IDs into the slot’s second vector
+line. When reusing that deleted slot, the owner keeps ident
+at (1, p) while writing and flushing the new vector, neigh-
+bor list, tag, and PQ code to CXL memory, then publishes
+ident = (0, p+1) with a single 8 B aligned store and flushes
+meta. Any concurrent reader starting with (0, p) thus observes
+either (1, p) or (0, p+1) if the slot is deleted or reused.
+Final-k validation and cost. State separation lets beam
+search traverse cached neighbor lists without locks or per-hop
+invalidations, running exactness checks only after traversal fin-
+ishes. At the end of each query, the search thread validates can-
+didates in batches of up to k in beam order across three fenced
+rounds over CXL memory (Figure 5c). In round 1, the reader
+invalidates each candidate’s meta line, executes a fence, and
+loads (tag1,ident1) where ident1 = (del1,pub1), dropping
+any slot with del1 = 1. In round 2, for surviving candidates
+only, it invalidates both raw vector lines, executes a fence, and
+reads the vector bytes to compute exact distances. In round 3,
+after completing the vector reads, it invalidates the survivors’
+meta lines, executes a fence, and re-reads (tag2,ident2),
+rejecting any candidate whose tag changed, whose identity
+changed, or whose deleted bit became set. If drops leave fewer
+than k validated slots, the loop fetches the next batch from the
+beam list without re-searching, then sorts survivors by exact
+distance to return the top k.
+Under the publication order above, observing ident1 =
+ident2 = (0, p) guarantees that the vector bytes read in round
+2 belong to that live tag, eliminating the 400 to 921 invalid
+results per 1.9M queries seen without validation (§3.3). For
+k = 10 on SIFT, this three-round check touches only 40 device
+cache lines (10 meta reads, 20 vector reads, and 10 meta
+re-reads), compared with 18.7K to 50.8K invalidated lines
+per query for per-hop checks (§3.2). Its cost scales with k
+rather than the update rate, adding a 1.97% worst-cell median
+overhead on two CXL hosts and only 0.67% QPS (0.7% P99
+6
+
+
+latency) on the full 8-host engine, with zero invalid answers
+across 63.56M returned results.
+4.3
+Visibility Coordination
+State separation ensures that every returned answer is valid
+(§4.2), yet searches still lose recall if remote updates remain
+invisible in stale cached neighbor lists (§3.3). Without hard-
+ware cache coherence on CXL, Clearline coordinates visibil-
+ity in software via on-demand refreshes on the search path and
+lightweight asynchronous maintenance on the update path.
+Search-path visibility via changed bits and on-demand
+refresh. Leaving cached neighbor lists stale degrades recall
+as remote updates accumulate, whereas per-hop invalidations
+stall search (§3.2) and eager cross-host invalidations waste
+work since queries visit under 10% of remotely modified
+lines (§3.3). Clearline therefore decouples change notification
+from cache-line invalidation (Figure 6a). Each host keeps a
+compact changed-bit bitmap in local DRAM with one bit per
+slot. When a host receives asynchronous change notifications
+from remote hosts (§4.4), it only sets the local changed bits
+for modified neighbor lists, issuing zero CXL invalidations or
+list reads. During beam search, before expanding a node u, the
+search thread checks u’s local changed bit. If the bit is clear,
+search reads u’s cached neighbor list directly. If the bit is set,
+search clears the bit, invalidates and reloads u’s neighbor list
+from CXL, and copies any missing PQ codes for u’s neighbors
+from their meta entries into local DRAM so PQ distance
+scoring stays accurate for newly inserted vectors. Refreshing
+lists strictly on access limits CXL invalidations to the small
+fraction of modified nodes actually visited, preserving search
+recall without per-hop invalidations.
+Update-path visibility via forwarding, recycling, and
+sweeping. Making inserts and deletes visible quickly on
+CXL is equally challenging. Synchronous in-place delete
+repair (FreshVamana) rewrites an average of 72 incoming
+lists per delete and caps even lock-free throughput at 5.9%
+of 30K updates/s (§3.2). Asynchronous batched merges
+(FreshDiskANN) avoid per-delete repair, yet full-index merge
+throughput reaches only ∼510 updates/s and shared insert
+buffers slow search by 23× (§3.2). Clearline avoids both bot-
+tlenecks by keeping deletes and inserts local to a few slots
+while repairing stale neighbor pointers lazily in the back-
+ground (Figure 6b). On a delete, the owner marks the slot
+deleted in meta and writes substitute live neighbor IDs, cho-
+sen from the deleted node’s own neighbors, into the slot’s
+second vector line. The delete then returns immediately with-
+out scanning incoming lists, while any search landing on the
+deleted slot follows those substitute neighbors to keep routing
+toward live nodes. On an insert, the owner reuses a deleted
+slot from its range, flushes the new vector and initial neigh-
+bor list to CXL memory, publishes the fresh meta entry, and
+appends lock-free back-edges to its neighbors’ lists without
+global pruning or full-index merges. In the background, a
+sweeper asynchronously scans neighbor lists, removes or re-
+(a) search path (on-demand refresh)
+Local Host (DRAM)
+Shared CXL Memory
+beam search
+visits u
+changed[u]
+check bit
+local cache
+0 CXL reads
+= 0
+clear bit
+refresh u
+= 1
+log ring (§4.4)
+drain
+slot u: neighbor list
+meta: missing PQ
+(b) update path (slot-level mechanisms for deleted slot d)
+1. Delete d (Forward)
+slot d in CXL:
+meta: del=1 (flush)
+vec line 2: sub-nbrs b1,b2
+0 referrer writes (O(1))
+search routes via line 2
+2. Insert n (Recycle)
+reuse slot d for n:
+meta: (0, p+1)
+vec n
+list n
++ lock-free back-edges
+no full-index merge
+3. Background (Sweep)
+referrer’s list:
+x
+d
+y
+x
+b
+y
+swap
+clean stale d lazily
+trim list if > R
+Figure 6: Visibility coordination. (a) Search path refreshes
+marked slots (changed bit = 1) from CXL, keeping unmodi-
+fied visits in DRAM (= 0). (b) Update path decouples O(1)
+delete forwarding, slot recycling, and background sweeping.
+places stale pointers to deleted slots, and trims overfull lists
+to keep graph degree bounded.
+Memory footprint and edge-case handling. Both visibility
+mechanisms add minimal memory overhead and remain safe
+under concurrent updates. At 100M vectors, each host’s local
+changed-bit bitmap occupies only 12.5 MB (one bit per slot),
+and storing up to eight substitute neighbor IDs inside a deleted
+slot’s second vector line requires zero extra CXL space. If
+a substitute neighbor stored in a deleted slot is itself deleted
+later, a search stepping onto it follows that slot’s substitute line
+or continues from other candidates in its beam queue while the
+background sweeper gradually shortens such chains. When
+a new insert recycles a deleted slot, stale incoming edges
+naturally point to a live slot again, while the incremented
+publish ID and final-k validation (§4.2) prevent any concurrent
+search from confusing the new vector with the deleted record.
+4.4
+Selective Change Processing
+Under visibility coordination (§4.3), each modified neighbor
+list triggers asynchronous notifications to the other H −1
+hosts, causing cross-host notification work to grow with clus-
+ter size. Specifically, carrying full update payloads (PQ codes
+or neighbor lists) forces every host to copy data from all H −1
+peers even though queries visit under 10% of modified lines
+(§3.3), while logging every background sweep (§4.3) turns
+each delete cleanup into dozens of remote notifications. Drain-
+ing these streams competes with local updates for CPU and
+CXL bandwidth, dropping per-host update throughput across
+eight hosts on SIFT100M to 56% of standalone throughput.
+Selective change processing curbs this overhead by shrinking
+each notification’s payload and suppressing notifications for
+background edits that preserve search reachability.
+Per-owner log rings and compact change metadata. To
+deliver change notifications across hosts without cross-host
+RPCs or locks, Clearline passes them through shared CXL
+memory using circular log rings (Figure 7a). Rather than
+sharing one global ring across all hosts, which would require
+7
+
+
+(a) per-owner single-writer log ring and compact metadata
+owner h
+logged edit
+(list u)
+1 writer (lock-free)
+flush tail
+Shared CXL Memory (ring h)
+ins u
+trim
+swp
+tail
+compact metadata only
+no vector / PQ / list
+host j (×H−1)
+cursor j (drain)
+changed[u]= 1
+append
+read
+(b) route-preserving (silent) vs. non-route-preserving (logged)
+owner h
+sweep d →b
+(b in sub-nbrs)
+✗silent (no log)
+non-route-pres.
+(recycle/trim/ins)
+Shared CXL Memory
+list u:
+p
+b
+q
+slot d line 2: sub-nbr b
+gets b
+ring h
+host j (stale)
+p
+d
+q
+beam search
+hits d
+drain &
+refresh u
+write
+reads
+b
+✓log
+Figure 7: Selective change processing. (a) Single-writer log
+rings propagate compact metadata into remote changed bits.
+(b) Route-preserving sweeps stay silent via forwarding from
+d’s line 2, while non-route-preserving edits log to ring h.
+locks or risk write-back clobbering without CXL atomics,
+Clearline allocates one dedicated single-writer circular log
+ring per host. Only the owner host appends entries to its ring
+and flushes its tail index to CXL memory (clwb and sfence),
+eliminating cross-host write contention. Each remote host
+tracks its own read cursor in local DRAM, asynchronously
+invalidating and reading new entries from each of the H −1
+peer rings up to their flushed tails.
+To keep both CXL traffic and drain work minimal, each
+log entry stores only compact change metadata, consisting of
+the update type and the IDs of modified neighbor lists, with
+zero vector, PQ, or neighbor-list payloads. Draining a remote
+ring therefore reads only compact log entries to update local
+changed bits (§4.3), avoiding CXL payload reads until queries
+actually visit those nodes.
+Silent route-preserving sweeps. Compact log entries shrink
+each notification, yet background sweeping (§4.3) touches
+dozens of neighbor lists per deleted slot and would still satu-
+rate remote draining if every cleaned list were logged. Clear-
+line therefore splits graph edits into two cases based on
+whether stale remote caches can still reach the updated neigh-
+bors through forwarding (Figure 7b).
+In the route-preserving case, the sweeper replaces a deleted
+slot d in neighbor list u with a live neighbor b that is already
+reachable through d’s substitute-neighbor line (or a chain of
+substitute lines). A remote host holding the stale cached list
+pointing to d still reaches b by forwarding through d’s second
+vector line (§4.3). Since search reachability stays intact while
+the forwarding path holds, the sweeper writes the cleaned list
+u to CXL silently and appends no log entry. If a later insert
+recycles d before u is refreshed, a host with a stale copy of
+u may follow the edge to the newly inserted vector and miss
+b. Selecting a deleted slot encountered during the insert’s
+search is a heuristic for keeping the stale edge useful, while
+final-k validation still protects result validity (§6.4 evaluates
+this recall trade-off under hot churn).
+In the non-route-preserving case, a stale remote cache can-
+not reach the updated neighbors through forwarding. This
+happens during sweeping when the sweeper inserts a replace-
+ment neighbor outside d’s substitute chain (for instance, after
+d has been recycled) or trims edges from an overfull list. It
+also happens on every insert, which adds new back-edges to
+a newly inserted vector. In all such cases, the host writes the
+updated list u to CXL and appends a compact metadata entry
+for u to its owner log ring so remote hosts mark u’s changed
+bit and refresh u on access.
+4.5
+Correctness
+Under non-coherent shared CXL memory without cross-host
+atomics, Clearline enforces two core correctness invariants
+while confining all remaining mechanisms to search quality.
+Invariant 1 (Exact-state integrity). No tag, identity, PQ
+code in meta, or live vector byte is ever silently clobbered
+by another host’s cache-line write-back. Cache-line isolation
+(§4.2) enforces this property by assigning disjoint slot ranges
+per owner, ensuring every 64 B meta line and raw vector line
+has strictly one writer.
+Invariant 2 (Returned-result validity). Every returned re-
+sult was live during the query’s final-k check, and its exact
+distance matches vector bytes belonging to that tag. Flush-
+ordered publication via single 8 B aligned ident stores and
+three-round fenced validation (§4.2) jointly enforce this prop-
+erty, since observing identical (0, p) before and after reading
+the invalidated vector guarantees that tag and vector bytes
+were flushed while del = 1 and remained unchanged mid-read,
+even when unflushed stores stay private or uninvalidated reads
+return stale lines.
+Quality-only mechanisms. Neighbor-list edits, stale local
+caches, substitute-neighbor forwarding, background sweep-
+ing, and log-ring draining (§4.3, §4.4) affect only traversal
+speed and recall. Searches range-check read slot IDs and still
+validate every returned candidate under Invariant 2, so stale
+hints or missed notifications never produce invalid answers.
+5
+Implementation
+Codebase, memory mapping, and search kernels. Clear-
+line is a standalone C++ engine (∼17.5K non-blank lines for
+the index and runtime, plus 1.1K for the private-cache model,
+§6.5) over DiskANN-built Vamana graphs (R = 96, L = 128)
+and PQ codes without depending on DiskANN’s codebase.
+We used coding agents to assist with implementation and eval-
+uation scripts and generative AI tools for language editing,
+with all outputs reviewed and verified by the authors. Each
+host process maps CXL 2.0 via Linux Device-DAX, keeps
+private hints in local DRAM, and pins threads to one socket.
+Each slot uses a packed 32 B DRAM hint on 2 MiB pages
+for 20 B PQ (larger on DEEP, holding PQ code, changed bits,
+node-cache index, and publish-ID hint), paired with 32-ahead
+8
+
+
+prefetching, per-hop candidate merging, and SIMD four-way
+batched PQ scoring.
+Cache control and concurrency safeguards. Every timed
+run uses clflushopt (for both clwb write-backs and invali-
+dations) and fences for cache maintenance while leaving hint
+reads as plain loads. Three safeguards handle cache races.
+First, writers invalidate and fence target list lines before par-
+tial stores so stale evictions cannot overwrite peers’ entries.
+Second, local per-slot delete and in-flight invalidation coun-
+ters prevent reads during invalidation or delayed live marks
+overwriting deletes. Third, each reader publishes its ring cur-
+sor on a single-writer line, and if stalled for T = 2 s, the writer
+skips it and the returning reader refreshes hints from meta
+before advancing.
+Log batching, polling, and sweeper pacing. Each flushed
+batch appends one deduplicated change set to the owner’s log
+ring before updating its tail (12 B/change, 4 B/list ID). Update
+threads drain peer rings between operations with bounded idle
+polling and a timer fallback, while each beam-search step in-
+validates all marked frontier lines under one fence. The back-
+ground sweeper scans owned lists in windows prioritizing
+heavily deleted lists, re-reads each swap’s base, and applies a
+5 ms local grace window against concurrent recycling.
+6
+Evaluation
+Our evaluation examines Clearline’s update and search
+throughput against CXL baselines and local DRAM (§6.2),
+multi-day churn stability (§6.3), mechanism ablation, CPU
+cost, and visibility latency (§6.4), and scaling, resource effi-
+ciency, and correctness without hardware coherence (§6.5).
+6.1
+Experimental Setup
+Hardware and emulated hosts. We evaluate on a Giga
+Computing G493-ZB0 server with two 16-core AMD EPYC
+9115 CPUs (386 GB DDR5/socket) and a SMART Modu-
+lar CXL 2.0 Type-3 expander (256 GiB DRAM) attached
+directly to socket 0 over PCIe Gen5 x8 via Linux Device-
+DAX (∼250 ns read latency, 23–26 GB/s bandwidth). Emu-
+lated hosts run as separate processes pinned to two socket-
+0 cores each (one search thread and one update, drain, and
+sweep thread, with socket 1 idle), keeping private DRAM
+state and executing all non-coherent cache write-backs, fences,
+and invalidations (§5). In short, this single-server expander
+testbed measures performance (with §6.5 normalizing host
+scaling against an unshared host to isolate software overhead),
+while our private-cache model separately tests correctness
+with cross-host coherence disabled.
+Datasets, workload, and metrics. We use SIFT100M,
+DEEP100M, and SPACEV100M (the first 108 vectors and
+standard query sets, with 32 B PQ codes for DEEP and 20 B
+for the others). Following SPFresh [66], each simulated day
+deletes 1% of live vectors and inserts an equal number from
+a disjoint pool while all hosts search concurrently, using a
+SIFT
+DEEPSPACEV
+1
+10
+Updates/s (K)
+(a) Update capacity
+SIFT
+DEEPSPACEV
+0
+25
+QPS (K)
+(b) Search capacity
+SIFT
+DEEPSPACEV
+0.0
+2.5
+Updates/s (K)
+offered
+(c) Rate at 4K offered
+SIFT
+DEEPSPACEV
+0.1
+1
+P99 (ms)
+(d) P99 at 4K offered
+Clearline
+Clearline-DRAM
+Shards
+Replicas (H=4)
+FreshDiskANN
+OdinANN
+IP-DiskANN
+CXL-ANNS+upd
+Figure 8: Eight-host performance across three 100M datasets
+at 0.95 recall, with (c, d) at 4K updates/s offered. Replicas
+run at H = 4 on SIFT only, and CXL-ANNS+upd exceeds
+device capacity on DEEP.
+1:10 update-to-search ratio by default alongside 1:5 and 1:1
+sweeps. Recall@10 is measured against exact ground truth
+over each day’s live set, with every system using the smallest
+beam width L reaching 0.95 recall on day 0 (L = 90 for Clear-
+line on SIFT100M). Unless noted otherwise, all throughputs
+are aggregates across all emulated hosts. We report update
+capacity (unpaced aggregate update rate alongside closed-
+loop searches), search capacity (QPS at that point), keep-up
+rate (the highest offered update rate sustained at recall@10
+≥0.95 and P99 ≤5 ms), P50/P99 latency, and needed 64 B
+CXL lines per operation.
+Baselines. All baselines share our Vamana graph (R = 96,
+L = 128), PQ codes, per-host cores (one search, one up-
+date), and 24 GB node-cache budget, replacing only missing
+CXL 2.0 atomics with a single-host lock service (with hnswlib
+additionally evaluated on SIFT100M in Figure 1 and §3.2).
+On CXL, we evaluate Shards (Milvus-style all-shard prob-
+ing, one writer/shard), Replicas (Node-Replication DRAM
+copies over a CXL log, capped at H = 4 by host DRAM),
+FreshDiskANN and OdinANN (shared graph with FreshVa-
+mana or per-record locks, lazy deletion, and consolidation),
+IP-DiskANN (in-place delete repair), and CXL-ANNS+upd
+(FreshVamana updates on CXL-ANNS’s layout), along-
+side local-DRAM references FreshDiskANN-DRAM and
+Clearline-DRAM.
+6.2
+Overall Performance Comparison
+Update throughput and keep-up across workload ratios.
+Figure 8 summarizes eight-host performance across all three
+100M datasets. On SIFT100M, Clearline sustains paced keep-
+up rates of 3,052 updates/s at a 1:10 update-to-search ra-
+tio, 5,960 at 1:5, and 18,190 at 1:1 (recall@10 > 0.95, P99
+< 5 ms), whereas every prior CXL baseline falls below 1,000
+updates/s at 1:10. Shards becomes query-bound from prob-
+ing all eight shards, while shared-graph ports stall on cross-
+host lock round trips and synchronous delete repair. Com-
+9
+
+
+0
+20
+40
+60
+QPS (K)
+(a) SIFT100M
+0
+15
+30
+45
+(b) DEEP100M
+0
+20
+40
+60
+(c) SPACEV100M
+0.90
+0.95
+1.00
+Recall@10
+0.1
+1
+10
+P99 (ms)
+(d) SIFT100M
+0.90
+0.95
+1.00
+Recall@10
+0.1
+1
+10
+(e) DEEP100M
+0.90
+0.95
+1.00
+Recall@10
+0.1
+1
+10
+(f) SPACEV100M
+Clearline
+Clearline-DRAM
+Shards
+Replicas (H=4)
+FreshDiskANN
+OdinANN
+IP-DiskANN
+CXL-ANNS+upd
+Figure 9: Search QPS (top) and P99 latency (bottom, log
+scale) vs. recall@10 under 1:10 updates (H = 8, day 1). Repli-
+cas run at H = 4 on SIFT only, and CXL-ANNS+upd exceeds
+device capacity on DEEP.
+bining lock-free inserts, O(1) substitute-neighbor deletes,
+and compact single-writer log rings (§4.3, §4.4), Clearline
+reaches 22,661 updates/s unpaced on SIFT100M versus
+1,218 to 2,646 across CXL baselines. On DEEP100M and
+SPACEV100M, it sustains 3,052 and 3,815 updates/s at 1:10
+(13.5× and 11.1× Shards’s capacity), delivering 8.6× to
+18.6× higher update capacity than the CXL baselines overall.
+Comparison against local DRAM. Comparing against lo-
+cal DRAM confirms that the performance gap stems from
+the coordination method rather than the CXL medium.
+FreshDiskANN-DRAM reaches only 4,226 updates/s on
+SIFT100M and still falls below 1,000 updates/s at 1:10. In
+contrast, Clearline-DRAM sustains 3,815 updates/s at 1:10
+and 25,615 updates/s in unpaced capacity. With local DRAM
+hints absorbing most distance evaluations and on-access re-
+freshes limiting CXL invalidations, Clearline on CXL re-
+tains 88% of that DRAM update capacity (22,661 updates/s)
+and 91% of its search capacity. Under static single-host
+search (15 threads), Clearline on CXL stays within 3.5% of
+Clearline-DRAM across all recall targets.
+Search throughput and latency under concurrent updates.
+Figure 9 plots recall@10 against search QPS and P99 latency
+under 1:10 updates on day 1. Sharing a single graph copy
+eliminates eight-shard fan-out, while state separation (§4.2)
+removes per-hop invalidations and insert-buffer scans. At re-
+call@10 of 0.95 on SIFT100M, Clearline serves 46,878 QPS,
+outperforming Shards by 4.4× and FreshDiskANN by 9×,
+with P50 and P99 latencies of 231 µs and 336 µs (within 1.14×
+of Clearline-DRAM). On DEEP100M and SPACEV100M,
+Clearline sustains 44,309 QPS and 51,673 QPS at 0.95 recall
+under concurrent updates.
+6.3
+Long-Term Stability Under Churn
+Figure 10 tracks 20 days of 1% daily churn at eight hosts on
+SIFT100M under 4,000 updates/s offered alongside closed-
+loop searches (unlike the 1:10 paced sweep in §6.2). Clearline
+sustains all 4,000 updates/s every day with steady QPS, flat
+0.30–0.31 ms P99 latency, and recall@10 above 0.95 across
+1 5 10 15 20
+Day
+0
+2
+4
+Updates/s (K)
+offered
+(a) Rate achieved
+1 5 10 15 20
+Day
+0
+20
+40
+QPS (K)
+(b) QPS
+1 5 10 15 20
+Day
+0.1
+1
+P99 (ms)
+(c) P99
+Clearline
+Shards
+Replicas (H=4)
+FreshDiskANN
+IP-DiskANN
+CXL-ANNS+upd
+Figure 10: 20-day churn (SIFT100M, H = 8, 4K updates/s
+offered). Replicas run at H = 4.
+Fresh-
+DiskANN
++SS +VC +SCP
+0
+10
+20
+30
+Upd./s (K)
+(a) Update throughput
+Fresh-
+DiskANN
++SS +VC +SCP
+0
+20
+40
+QPS (K)
+(b) Search at recall 0.95
+Figure 11: Design ablation (SIFT100M, H = 8, one fresh-
+index day per bar) from FreshDiskANN to full Clearline.
+all 20 days. In contrast, Shards (2,218 updates/s on day 1)
+and FreshDiskANN (1,205 updates/s on day 1) fall behind
+immediately and never approach the 4,000 updates/s target
+over the 20-day run, while Replicas (H = 4) keeps up on
+day 1 before stalling all traffic for 47 minutes per consolida-
+tion (∼600 updates/s amortized). Over 20 days at two hosts,
+Clearline’s recall drift (1.07 pp) stays slightly below in-place
+delete repair (1.15 pp), confirming that gradual aging comes
+from dataset turnover rather than CXL coordination.
+6.4
+Performance Breakdown and Ablation
+Mechanism ablation. Figure 11 isolates each design pillar
+at eight hosts on SIFT100M across one unpaced day on a
+fresh day-0 index per bar (hence higher than the multi-day
+capacity in §6.2). Starting from FreshDiskANN on our layout
+(exact pool state, lock service, eager updates) yields 1,455
+updates/s and 4,426 QPS. Adding state separation (+SS, §4.2)
+lifts search 5.4× to 24,000 QPS by confining exact checks
+to the final k results, yet locks and eager updates cap writes
+near 4,500 updates/s. Adding visibility coordination (+VC,
+§4.3) triples updates to 13,679 updates/s and raises search to
+29,399 QPS via lock-free inserts, O(1) forwarding deletes, and
+changed-bit refreshes. Finally, selective change processing
+(+SCP, §4.4) doubles updates to 26,604 updates/s (34,955
+QPS), as metadata-only rings and silent sweeps slash H −1
+draining tax.
+Cost of exactness. Disabling final-k validation for one day
+at eight hosts under 4,000 updates/s confirms that exactness
+is nearly free. Confining invalidated reads to the final k candi-
+dates (40 device lines for k = 10) costs only 0.67% of search
+QPS and 0.7% of P99 latency, while eliminating all invalid
+answers (zero in 63.6M with validation on, versus five deleted
+answers in 20.7M with it off).
+Silent sweeps under hot churn. Figure 13 stresses the route-
+preserving case of selective change processing (§4.4) at eight
+10
+
+
+1K
+10K
+kcycles
+(a) CPU per update
+1K
+10K
+kcycles
+(b) CPU per query
+Clearline
+Clearline-DRAM
+Shards
+Replicas (H=4)
+FreshDiskANN
+OdinANN
+IP-DiskANN
+Figure 12: Working-core CPU kilocycles per update and per
+query (SIFT100M, H = 8, log scale).
+cp 1 cp 2
+0.940
+0.945
+0.950
+Recall@10
+(a) Recall
+0
+15
+30
+Updates/s (K)
+(b) Updates
+0
+1
+2
+Records / upd.
+(c) Log cost
+Silent sweeps
+Silent, repeat
+Logged sweeps
+Figure 13: Silent vs. logged sweeps under hot churn
+(SIFT100M, H = 8, 100K hot deletes, 11.8% of search traffic).
+Recall is measured before (cp 1) and after (cp 2) slot reuse.
+hosts on SIFT100M by deleting 100K hot nodes carrying
+11.8% of search expansions, reinserting same-owner vectors
+into freed slots while referring lists stay cached remotely
+(40.8% of references come from cached lists), and measur-
+ing recall@10 on 1,999 nearby queries. Against a build that
+logs every cleaned list, silent sweeps yield identical localized
+recall before slot reuse (94.51% in both) and differ by only
+0.04 pp after reuse, within the 0.12 pp variation between re-
+peated silent runs, even while reusing 5× more slots (15,943
+vs. 3,199 per million inserts) under stale cached referrers.
+Logging route-preserving sweeps therefore buys no recall
+while increasing ring writes to 1.6 records per update (vs. 1.0)
+and raising peak ring occupancy by 81%, with day-1 update
+capacity unchanged (0.99×).
+Why not delegate remote edits to owners. A strong lock-
+free alternative to direct remote back-edges is batched owner
+delegation, where each host queues (list,slot) pairs into per-
+owner inbox rings in CXL for local application. In paired alter-
+nating fresh-day runs at eight hosts on SIFT100M, delegation
+lowers saturated update capacity by 10% (25.2K vs. 27.9K
+updates/s, 0.2% noise) at matched search capacity (∼35.5K
+QPS), P99 query latency (∼340 µs), and recall@10 (0.958).
+Under a matched offered load and trace, time to first remote
+search hit is identical (7.3 ms P99 in both), as queries reach
+a new vector through any single applied edge, masking the
+8.7 ms P99 queue delay. Since both designs modify the same
+31.2 lists per insert, delegation adds inbox ring traffic and 35
+extra fences per insert (32 from polling over a 95-fence base-
+line), confirming that direct hint edits simplify the runtime
+and sustain higher update throughput.
+CPU per operation. In Figure 12 (eight hosts, SIFT100M),
+Clearline spends 955 kilocycles per update and 616 per query,
+within 1.2× of Clearline-DRAM (800 and 524). Avoiding
+shard fan-out and shard-wide rewrites saves 7.3× update and
+5.7× query cycles over Shards, while eliminating lock round
+1
+8
+15
+Threads
+0
+30
+60
+Ops/s (K)
+(a) Threads
+search
+update
+1
+2
+4
+8
+Hosts
+1
+10
+Updates/s (K)
+(b) Updates
+1
+2
+4
+8
+Hosts
+1
+10
+QPS (K)
+(c) Search
+Clearline
+Shards
+FreshDiskANN
+linear
+Figure 14: Thread scaling on one host (a) and multi-host
+scaling (b, c) on SIFT100M (dashed is linear from H = 1).
+trips and 72-list delete repair cuts update cycles by 12× to
+22× and query cycles by ∼11× over lock-based CXL ports.
+Across the 20-day churn (§6.3), forwarding and bounded
+sweeping keep per-update CPU flat at 225 to 228 µs versus
+336 to 436 µs for in-place repair.
+Visibility latency. Lock-free single-writer log rings and
+bounded-rate draining (§4.4, §5) expose remote updates in
+milliseconds without synchronous cross-host pushes. At eight
+hosts on SIFT100M, remote inserts and deletes become
+visible after a median of 2.3 ms and P99 of 7.1 ms, with
+99.97% applied within the 1 s freshness target (§4.1). Two and
+four hosts achieve 2.7 ms and 2.4 ms medians, DEEP100M
+achieves 2.3 ms median and 6.6 ms P99, and SPACEV100M
+achieves 2.3 ms median and 52.9 ms P99 (99.93% within 1 s).
+6.5
+Scalability and Correctness
+Thread and host scaling. On one host (Figure 14a,
+SIFT100M), search scales from 5,538 QPS at one thread
+to 54,303 QPS at fifteen threads (0.65 of linear), with the gap
+attributable to CPU boost dropping from 4.1 to 2.5 GHz while
+cycles per query stay flat (updates follow the same trend).
+Across hosts with two cores each (Figure 14b, c), Clearline
+scales updates from 4,229 to 22,661 updates/s (0.67 of lin-
+ear) and search from 6,538 to 35,459 QPS (0.68 of linear),
+while Shards (0.55) widens fan-out, FreshDiskANN (0.57)
+hits lock contention, and Replicas exhausts DRAM past four
+hosts. Normalizing against an unshared standalone host to re-
+move socket contention, Clearline retains 90% of standalone
+per-host update throughput at four hosts and 81% at eight
+hosts, keeping coordination overhead to 10% to 19%.
+Sensitivity to CXL switch latency. Since our CXL 2.0 de-
+vice attaches directly to socket 0 without a switch (§6.1), we
+evaluate switch-hop sensitivity by charging 200 ns per fenced
+device access round against count-only mode over one fresh
+day at eight hosts on SIFT100M. Adding this 200 ns hop low-
+ers Clearline’s update capacity by only 2.3% (27.2K to 26.6K
+updates/s) and search capacity by 1.7% (34.9K to 34.3K QPS
+at 0.958 recall), leaving P99 latency unchanged at 0.37 ms.
+Clearline degrades gracefully under higher CXL latency since
+local DRAM hints absorb most distance computations and
+changed-bit filtering limits CXL invalidations. These results
+characterize sensitivity to the injected delay model. In con-
+trast, lock-based FreshDiskANN pays the hop delay on every
+cross-host lock round trip and multi-list repair, losing 20%
+11
+
+
+Clearline
+Shards
+Replicas
+FreshDiskANN
+OdinANN
+IP-DiskANN
+DRAM per host (GB)
+24.3
+17.2
+75.4
+24.4
+24.5
+24.5
+Needed 64 B lines per update
+187
+4,410
+905
+886
+826
+4,077
+Records per query
+115
+371
+166
+167
+167
+163
+Table 1: Per-host memory and traffic (SIFT100M, H = 8,
+Replicas H = 4). Shards’ records/query sum 8 shards.
+Verification Check
+Result
+Private-cache model (1M, non-coherent, H = 2,4, 3 seeds, 10 days)
+Stale write-back corrupting exact state (Inv. 1)
+0
+Deleted slot resurrected / in-flight invalidation skip
+0 / 0
+Planted ordering defects caught (fault injection)
+6 of 6
+Non-coherent vs. coherent list-store loss / recall@10
+0.06–0.14% / ±0.0005
+Real CXL 2.0 expander and DRAM (100M, all timed windows)
+Invalid answers, final-k validation on (Inv. 2, H = 1–8)
+0 of 1.52B
+Invalid answers, validation off (control, H = 8)
+5 of 20.7M
+Exact-state index rows differing from fresh build
+0
+Benign hint-list word diffs (2 of 5 ablation arms)
+0 invalid answers
+Table 2: Correctness checks across our non-coherent private-
+cache model and 100M device runs.
+of its update throughput (1,373 to 1,093 updates/s) and 13%
+of its search throughput (3,887 to 3,380 QPS) while its P99
+latency grows by 1.16×.
+Memory efficiency and CXL traffic. Table 1 compares per-
+host memory and CXL traffic at eight hosts on SIFT100M.
+Sharing one 62.6 GB CXL graph, Clearline uses 24.3 GB
+DRAM/host (matching shared-graph ports at 24.4 to 24.5 GB
+while delivering 8.6× to 18.6× higher update capacity)
+and 257.0 GB total cluster memory versus an estimated
+603.2 GB for eight Replicas (2.3× less, as Replicas ex-
+hausts our server’s single-socket DRAM past four hosts). Al-
+though Shards uses less per-host DRAM (17.2 GB), its shard
+rewrites and eight-way fan-out incur 23.6× more CXL lines
+per update and 3.2× more records per query. Overall, Clear-
+line touches 4.4× to 23.6× fewer CXL lines per update (187
+vs. 826 to 4,410) and reads 115 records per query (71 from
+CXL and the rest from its local node cache, versus 163 to 167
+for shared-graph ports), explaining why it scales cleanly over
+one shared CXL link.
+Correctness without cache coherence. Table 2 verifies our
+invariants (§4.5) across two testbeds and a negative con-
+trol. First, in our private-cache model (where uninvalidated
+reads return stale lines and unflushed writes stay private), the
+full Clearline binary passes all exact-state and concurrency
+checks with zero violations while catching all six planted
+ordering defects. Comparing non-coherent against coherent
+caches on the same traces at matched beam width shows
+only 0.06% to 0.14% lost neighbor-list stores (whole-line
+overwrites drop from 2–3 × 105 without our ordering safe-
+guards to 3–6 with them), keeping recall@10 and self-hit
+within ±0.0005. Second, a post-window census across all
+100M device and DRAM runs finds zero invalid answers in
+1.52 billion results and zero exact-state index-row discrep-
+ancies. Third, disabling final-k validation immediately leaks
+five deleted vectors in 20.7M answers at eight hosts, confirm-
+ing that end-validation is essential, whereas benign one-word
+hint-list differences observed in two reduced ablation arms
+still yield zero invalid answers under Invariant 2 (§4.5).
+7
+Discussion and Limitations
+What only a real pool can show. Our single-server expander
+testbed and 1M-point private-cache model (§6.5) cannot mea-
+sure physical CXL switch contention or independent host
+caches. On our direct-attached device, CXL latency accounts
+for 3.2–3.5% of query cycles, and real switched multi-host
+performance remains unverified.
+Failures, membership, and aging. Crashed hosts never yield
+invalid answers since partial list edits are hints and unpub-
+lished inserts or deletes commit only at a single meta write.
+Reclaiming a crashed host’s slots via heartbeat leases [15]
+and a meta free-list scan remains future work, and static own-
+ership (hash(tag) mod H) requires offline repartitioning for
+membership changes. Since recall drifts under churn in every
+system (§6.3), Clearline periodically rebuilds aged indexes.
+Our 20-day churn experiments evaluate operation between
+rebuilds, excluding periodic rebuild cost.
+CXL 3.x coherence. CXL 3.x hardware coherence could
+replace explicit invalidations, though early platforms keep
+only small regions coherent [22,23]. Line-level currency also
+does not guarantee graph consistency, so exact-edit designs
+still pay lock round trips, whereas Clearline coordinates vis-
+ibility and still needs logs for host-DRAM hints. All three
+mechanisms are dataset-agnostic, depending only on vector
+size for final-k validation and PQ size for meta and hints.
+8
+Related Work
+Vector search beyond one machine’s DRAM. Out-of-core
+indexes store graphs [16,27,42,59] or posting lists [7,25] on
+SSDs, CXL-ANNS serves a static CXL graph with near-data
+caching [26], RDMA systems traverse disaggregated memory
+pools [13,19,39,62,67,74], GPU engines accelerate traver-
+sal [51, 57, 71, 73], and vector databases shard or replicate
+whole indexes [10, 18, 37, 54, 58, 61, 65, 70]. Unlike these
+static, single-writer, or replicated designs, Clearline lets every
+host concurrently update one shared copy.
+Dynamic graph indexes. Prior engines handle inserts via
+buffered merges [53], direct on-disk updates [17], or single-
+writer phases [46], and repair deletes in place [32, 40, 63,
+64, 68] or lazily [44, 72]. Partitioned [24, 49, 66] and GPU
+indexes [51,57] also update in place. All keep the index exact
+on one coherent host, whereas Clearline keeps only returned
+answers exact, using substitute-neighbor lines as forwarding
+tombstones [2,41] and rolling sweeps for repair.
+Shared memory without coherence. CXL characteriza-
+tions [14,55] ground our cost model. Prior CXL systems pool
+single-owner pages [1,36,75], rely on coherent regions [22,
+23], add crash-safe reference counting [69], share memory
+across frameworks [47], or build shared logs [6], while log-
+replayed replicas [3,5,31] and software DSM [30,38] prop-
+agate writes across nodes. Clearline refreshes partial hint
+12
+
+
+replicas from single-writer rings [12] without coherent re-
+gions or cross-host atomics, using selective processing akin
+to scalable commutativity [8] and delegation [21,52].
+Stale routes and optimistic validation. B-link right-
+links [33], Bw-tree delta chains [34], lazy replicas [29], and
+disaggregated-memory caches [43,56,60] handle stale point-
+ers via routing or retry, whereas Clearline routes through
+substitute lines without retrying. Final-k validation adapts
+optimistic versioned reads [4,12,48], read-gated reuse adapts
+epoch reclamation [11,20], and racy hint edits follow Hog-
+wild!’s collision tolerance [50].
+9
+Conclusion
+Through state separation, visibility coordination, and selective
+change processing, Clearline delivers verified exact results
+and near-DRAM dynamic ANNS across emulated hosts on
+a CXL 2.0 expander without coherence or atomics. Switch-
+attached hosts and dynamic membership remain future work.
+References
+[1] AL MARUF, H., WANG, H., DHANOTIA, A., WEINER, J., AGAR-
+WAL, N., BHATTACHARYA, P., PETERSEN, C., CHOWDHURY, M.,
+KANAUJIA, S., AND CHAUHAN, P. TPP: Transparent page placement
+for CXL-enabled tiered-memory. In Proceedings of the 28th ACM
+International Conference on Architectural Support for Programming
+Languages and Operating Systems, Volume 3 (ASPLOS ’23) (2023),
+ACM, pp. 742–755.
+[2] BAKER, H. G.
+List processing in real time on a serial computer.
+Communications of the ACM 21, 4 (1978), 280–294.
+[3] BHARDWAJ, A., KULKARNI, C., ACHERMANN, R., CALCIU, I.,
+KASHYAP, S., STUTSMAN, R., TAI, A., AND ZELLWEGER, G. NrOS:
+Effective replication and sharing in an operating system.
+In 15th
+USENIX Symposium on Operating Systems Design and Implementation
+(OSDI 21) (2021), USENIX Association, pp. 295–312.
+[4] BOEHM, H.-J. Can seqlocks get along with programming language
+memory models? In Proceedings of the 2012 ACM SIGPLAN Workshop
+on Memory Systems Performance and Correctness (MSPC ’12) (2012),
+ACM, pp. 12–20.
+[5] CALCIU, I., SEN, S., BALAKRISHNAN, M., AND AGUILERA, M. K.
+Black-box concurrent data structures for NUMA architectures. In
+Proceedings of the 22nd International Conference on Architectural
+Support for Programming Languages and Operating Systems (ASPLOS
+’17) (2017), ACM, pp. 207–221.
+[6] CHEN, H., XIANG, Y., JIA, Z., SUN, Y., KIM, N. S., AND WITCHEL,
+E.
+Borges: A low-latency distributed shared log on a CXL mem-
+ory/SSD hybrid. In Proceedings of the ACM SIGOPS 32nd Symposium
+on Operating Systems Principles (SOSP ’26) (2026), ACM, pp. 211–
+228.
+[7] CHEN, Q., ZHAO, B., WANG, H., LI, M., LIU, C., LI, Z., YANG, M.,
+AND WANG, J. SPANN: Highly-efficient billion-scale approximate
+nearest neighborhood search.
+In Advances in Neural Information
+Processing Systems 34 (NeurIPS 2021) (2021), Curran Associates, Inc.,
+pp. 5199–5212.
+[8] CLEMENTS, A. T., KAASHOEK, M. F., ZELDOVICH, N., MORRIS,
+R. T., AND KOHLER, E. The scalable commutativity rule: Designing
+scalable software for multicore processors. In Proceedings of the 24th
+ACM Symposium on Operating Systems Principles (SOSP ’13) (2013),
+ACM, pp. 1–17.
+[9] CXL CONSORTIUM. Compute express link (CXL) specification, revi-
+sion 3.0. https://computeexpresslink.org/, Aug. 2022.
+[10] DENG, S., YAN, X., NG, K. K. W., JIANG, C., AND CHENG, J. Pyra-
+mid: A general framework for distributed similarity search on large-
+scale datasets. In IEEE International Conference on Big Data (Big
+Data) (2019), pp. 1066–1071.
+[11] DESNOYERS, M., MCKENNEY, P. E., STERN, A. S., DAGENAIS,
+M. R., AND WALPOLE, J. User-level implementations of read-copy
+update. IEEE Transactions on Parallel and Distributed Systems 23, 2
+(2012), 375–382.
+[12] DRAGOJEVI ´C, A., NARAYANAN, D., HODSON, O., AND CASTRO,
+M. FaRM: Fast remote memory. In 11th USENIX Symposium on
+Networked Systems Design and Implementation (NSDI 14) (2014),
+USENIX Association, pp. 401–414.
+[13] FANG, F., LIU, Y., AND QIAN, C. d-HNSW: A high-performance
+vector search engine on disaggregated memory. Proceedings of the
+ACM on Measurement and Analysis of Computing Systems 10, 2 (2026),
+1–28.
+[14] GOUK, D., LEE, S., KWON, M., AND JUNG, M.
+Direct access,
+high-performance memory disaggregation with DirectCXL. In 2022
+USENIX Annual Technical Conference (USENIX ATC 22) (2022),
+USENIX Association, pp. 287–294.
+[15] GRAY, C. G., AND CHERITON, D. R.
+Leases: An efficient fault-
+tolerant mechanism for distributed file cache consistency. In Proceed-
+ings of the 12th ACM Symposium on Operating Systems Principles
+(SOSP ’89) (1989), ACM, pp. 202–210.
+[16] GUO, H., AND LU, Y. Achieving low-latency graph-based vector
+search via aligning best-first search algorithm with SSD.
+In 19th
+USENIX Symposium on Operating Systems Design and Implementation
+(OSDI 25) (2025), USENIX Association, pp. 171–186.
+[17] GUO, H., AND LU, Y. OdinANN: Direct insert for consistently sta-
+ble performance in billion-scale graph-based vector search. In 24th
+USENIX Conference on File and Storage Technologies (FAST 26)
+(2026), USENIX Association, pp. 133–147.
+[18] GUO, R., LUAN, X., XIANG, L., YAN, X., YI, X., LUO, J., CHENG,
+Q., XU, W., LUO, J., LIU, F., CAO, Z., QIAO, Y., WANG, T., TANG,
+B., AND XIE, C. Manu: A cloud native vector database management
+system. Proc. VLDB Endow. 15, 12 (2022), 3548–3561.
+[19] GUPTA, T., LI, Y., KUNTE, A., LIN, C., CHOCKCHOWWAT, S.,
+WADDINGTON, D., FRANKE, H., AND PARK, Y. HorizANN: Elasti-
+cally scaling vector search with ghost edges. arXiv:2611.19077, 2026.
+[20] HART, T. E., MCKENNEY, P. E., BROWN, A. D., AND WALPOLE,
+J. Performance of memory reclamation for lockless synchronization.
+Journal of Parallel and Distributed Computing 67, 12 (2007), 1270–
+1285.
+[21] HENDLER, D., INCZE, I., SHAVIT, N., AND TZAFRIR, M. Flat com-
+bining and the synchronization-parallelism tradeoff. In Proceedings of
+the 22nd Annual ACM Symposium on Parallelism in Algorithms and
+Architectures (SPAA ’10) (2010), ACM, pp. 355–364.
+[22] HU, J., CHO, S., JOHNSON, L., HOMBAL, K., BHAT, S. G., AGUIL-
+ERA, M. K., ALAGAPPAN, R., AND GANESAN, A. MEGALON: Effi-
+cient data sharing for partly coherent CXL memory. In 20th USENIX
+Symposium on Operating Systems Design and Implementation (OSDI
+26) (2026), USENIX Association, pp. 2281–2298.
+[23] HUANG, Y., CHEN, H., NI, N., SUN, Y., CHIDAMBARAM, V., TANG,
+D., AND WITCHEL, E.
+Tigon: A distributed database for a CXL
+pod. In 19th USENIX Symposium on Operating Systems Design and
+Implementation (OSDI 25) (2025), USENIX Association, pp. 109–128.
+[24] HUANG, Y., MA, B., SUN, Y., CHEN, X., MA, R., CHEN, Y.,
+ZHANG, J., ZHONG, X., WANG, Z., HU, Y., XU, E., AND WENG,
+C. PrairieFire: Igniting high-throughput updates in large-scale approx-
+imate nearest neighbor search. arXiv:2610.23232, 2026.
+[25] HUANG, Y., MA, B., SUN, Y., SHI, Y., CHEN, X., ZHONG, X., WANG,
+Z., HU, Y., XU, E., AND WENG, C. The clustering strikes back:
+13
+
+
+Building cost-effective and high-performance ANNS at scale with
+Helmsman. In 20th USENIX Symposium on Operating Systems Design
+and Implementation (OSDI 26) (2026), USENIX Association, pp. 1623–
+1639.
+[26] JANG, J., CHOI, H., BAE, H., LEE, S., KWON, M., AND JUNG, M.
+CXL-ANNS: Software-hardware collaborative memory disaggregation
+and computation for billion-scale approximate nearest neighbor search.
+In 2023 USENIX Annual Technical Conference (USENIX ATC 23)
+(2023), USENIX Association, pp. 585–600.
+[27] JAYARAM SUBRAMANYA, S., DEVVRIT, F., SIMHADRI, H. V., KR-
+ISHNASWAMY, R., AND KADEKODI, R. DiskANN: Fast accurate
+billion-point nearest neighbor search on a single node. In Advances
+in Neural Information Processing Systems 32 (NeurIPS 2019) (2019),
+Curran Associates, Inc.
+[28] JÉGOU, H., DOUZE, M., AND SCHMID, C. Product quantization for
+nearest neighbor search. IEEE Transactions on Pattern Analysis and
+Machine Intelligence 33, 1 (2011), 117–128.
+[29] JOHNSON, T., AND KRISHNA, P. Lazy updates for distributed search
+structure. In Proceedings of the 1993 ACM SIGMOD International
+Conference on Management of Data (1993), pp. 337–346.
+[30] KELEHER, P., COX, A. L., DWARKADAS, S., AND ZWAENEPOEL,
+W. TreadMarks: Distributed shared memory on standard workstations
+and operating systems. In Proceedings of the USENIX Winter 1994
+Technical Conference (1994), pp. 115–131.
+[31] KUMAR, P., AND HUANG, H. H. GraphOne: A data store for real-time
+analytics on evolving graphs. In 17th USENIX Conference on File
+and Storage Technologies (FAST 19) (2019), USENIX Association,
+pp. 249–263.
+[32] LEE, D., AND KIM, M.-S. CONDA: A connectivity-aware dynamic
+index for approximate nearest neighbor search over evolving data. Proc.
+VLDB Endow. 19, 11 (2026), 3357–3370.
+[33] LEHMAN, P. L., AND YAO, S. B. Efficient locking for concurrent
+operations on B-trees. ACM Transactions on Database Systems 6, 4
+(1981), 650–670.
+[34] LEVANDOSKI, J. J., LOMET, D. B., AND SENGUPTA, S. The Bw-
+Tree: A B-tree for new hardware platforms. In 29th IEEE International
+Conference on Data Engineering (ICDE) (2013), pp. 302–313.
+[35] LEWIS, P., PEREZ, E., PIKTUS, A., PETRONI, F., KARPUKHIN,
+V., GOYAL, N., KÜTTLER, H., LEWIS, M., TAU YIH, W., ROCK-
+TÄSCHEL, T., RIEDEL, S., AND KIELA, D.
+Retrieval-augmented
+generation for knowledge-intensive NLP tasks. In Advances in Neural
+Information Processing Systems 33 (NeurIPS 2020) (2020), Curran
+Associates, Inc., pp. 9459–9474.
+[36] LI, H., BERGER, D. S., HSU, L., ERNST, D., ZARDOSHTI, P., NO-
+VAKOVIC, S., SHAH, M., RAJADNYA, S., LEE, S., AGARWAL, I.,
+HILL, M. D., FONTOURA, M., AND BIANCHINI, R. Pond: CXL-
+based memory pooling systems for cloud platforms. In Proceedings of
+the 28th ACM International Conference on Architectural Support for
+Programming Languages and Operating Systems, Volume 2 (ASPLOS
+’23) (2023), ACM, pp. 574–587.
+[37] LI, J., LIU, H., GUI, C., CHEN, J., NI, Z., WANG, N., AND CHEN,
+Y. The design and implementation of a real time visual search system
+on JD e-commerce platform. In Proceedings of the 19th International
+Middleware Conference Industry (Middleware Industry) (2018), pp. 9–
+16.
+[38] LI, K., AND HUDAK, P. Memory coherence in shared virtual memory
+systems. ACM Transactions on Computer Systems 7, 4 (1989), 321–
+359.
+[39] LIN, Q., ZHANG, Z., KONG, J., AND CAO, Z. RiftANN: Efficient
+graph traversal for vector search with RDMA-based memory disaggre-
+gation. arXiv:2610.08990, 2026.
+[40] LIU, D., ZHENG, B., YUE, Z., RUAN, F., ZHOU, X., AND JENSEN,
+C. S. Wolverine: Highly efficient monotonic search path repair for
+graph-based ANN index updates. Proc. VLDB Endow. 18, 7 (2025),
+2268–2280.
+[41] LOMET, D. B. Scheme for invalidating references to freed storage.
+IBM Journal of Research and Development 19, 1 (1975), 26–35.
+[42] LOU, J., GONG, S., YU, Q., GUO, H., LU, Y., YU, S., ZHANG, Y.,
+NIE, T., AND YU, G. DGAI: Decoupled on-disk graph-based ANN
+index for efficient updates and queries. arXiv:2510.25401, 2025.
+[43] LUO, X., ZUO, P., SHEN, J., GU, J., WANG, X., LYU, M. R., AND
+ZHOU, Y. SMART: A high-performance adaptive radix tree for disag-
+gregated memory. In 17th USENIX Symposium on Operating Systems
+Design and Implementation (OSDI) (2023), pp. 553–571.
+[44] MALKOV, Y., ET AL. hnswlib: Header-only C++/python library for
+fast approximate nearest neighbors. https://github.com/nmslib/
+hnswlib, 2023. version 0.8.0.
+[45] MALKOV, Y. A., AND YASHUNIN, D. A. Efficient and robust ap-
+proximate nearest neighbor search using hierarchical navigable small
+world graphs. IEEE Transactions on Pattern Analysis and Machine
+Intelligence 42, 4 (2020), 824–836.
+[46] MANOHAR, M. D., SHEN, Z., BLELLOCH, G., DHULIPALA, L., GU,
+Y., SIMHADRI, H. V., AND SUN, Y. ParlayANN: Scalable and de-
+terministic parallel graph-based approximate nearest neighbor search
+algorithms. In Proceedings of the 29th ACM SIGPLAN Annual Sympo-
+sium on Principles and Practice of Parallel Programming (PPoPP ’24)
+(2024), ACM, pp. 270–285.
+[47] MEN, Q., WANG, T., KIM, J., YIE, H., AMARO, E., AGUILERA,
+M. K., AND PANDA, A. Duhu: Shared disaggregated memory for
+distributed data processing frameworks. In 20th USENIX Symposium
+on Operating Systems Design and Implementation (OSDI 26) (2026),
+USENIX Association, pp. 921–938.
+[48] MITCHELL, C., GENG, Y., AND LI, J. Using one-sided RDMA reads
+to build a fast, CPU-efficient key-value store. In 2013 USENIX Annual
+Technical Conference (USENIX ATC 13) (2013), USENIX Association,
+pp. 103–114.
+[49] MOHONEY, J., SARDA, D., TANG, M., CHOWDHURY, S. R., PACACI,
+A., ILYAS, I. F., REKATSINAS, T., AND VENKATARAMAN, S. Quake:
+Adaptive indexing for vector search. In 19th USENIX Symposium
+on Operating Systems Design and Implementation (OSDI 25) (2025),
+USENIX Association, pp. 153–169.
+[50] NIU, F., RECHT, B., RÉ, C., AND WRIGHT, S. J. Hogwild!: A lock-
+free approach to parallelizing stochastic gradient descent. In Advances
+in Neural Information Processing Systems 24 (NIPS 2011) (2011),
+Curran Associates, Inc.
+[51] PENG, Y., YANG, D., XIE, Z., SUN, J., SHOU, L., CHEN, K., AND
+CHEN, G. SVFusion: A CPU-GPU co-processing architecture for
+large-scale real-time vector search. arXiv:2601.08528 (to appear in
+PVLDB 19), 2026.
+[52] ROGHANCHI, S., ERIKSSON, J., AND BASU, N. ffwd: Delegation is
+(much) faster than you think. In Proceedings of the 26th Symposium on
+Operating Systems Principles (SOSP ’17) (2017), ACM, pp. 342–358.
+[53] SINGH, A., SUBRAMANYA, S.
+J., KRISHNASWAMY, R., AND
+SIMHADRI, H. V. FreshDiskANN: A fast and accurate graph-based
+ANN index for streaming similarity search. arXiv:2105.09613, 2021.
+[54] SUN, J., LI, G., PAN, J., WANG, J., XIE, Y., LIU, R., AND NIE, W.
+GaussDB-Vector: A large-scale persistent real-time vector database
+for LLM applications. Proceedings of the VLDB Endowment 18, 12
+(2025), 4951–4963.
+[55] SUN, Y., YUAN, Y., YU, Z., KUPER, R., SONG, C., HUANG, J., JI, H.,
+AGARWAL, S., LOU, J., JEONG, I., WANG, R., AHN, J. H., XU, T.,
+AND KIM, N. S. Demystifying CXL memory with genuine CXL-ready
+systems and devices. In Proceedings of the 56th Annual IEEE/ACM
+International Symposium on Microarchitecture (MICRO ’23) (2023),
+ACM, pp. 105–121.
+14
+
+
+[56] TSAI, S.-Y., SHAN, Y., AND ZHANG, Y. Disaggregating persistent
+memory and controlling them remotely: An exploration of passive
+disaggregated key-value stores. In 2020 USENIX Annual Technical
+Conference (USENIX ATC) (2020), pp. 33–48.
+[57] VENKATASUBBA, K., DESHPANDE, S., S, S., AND VEDURADA, J.
+GrAND: GPU-based dynamic graph indexes for approximate nearest
+neighbour search. arXiv:2608.21163, 2026.
+[58] WANG, J., YI, X., GUO, R., JIN, H., XU, P., LI, S., WANG, X., GUO,
+X., LI, C., XU, X., YU, K., YUAN, Y., ZOU, Y., LONG, J., CAI,
+Y., LI, Z., ZHANG, Z., MO, Y., GU, J., JIANG, R., WEI, Y., AND
+XIE, C. Milvus: A purpose-built vector data management system. In
+Proceedings of the 2021 International Conference on Management of
+Data (SIGMOD ’21) (2021), ACM, pp. 2614–2627.
+[59] WANG, M., XU, W., YI, X., WU, S., PENG, Z., KE, X., GAO, Y.,
+XU, X., GUO, R., AND XIE, C. Starling: An I/O-efficient disk-resident
+graph index framework for high-dimensional vector similarity search
+on data segment. Proceedings of the ACM on Management of Data
+(SIGMOD 2024) 2, 1 (2024), 1–27.
+[60] WANG, Q., LU, Y., AND SHU, J. Sherman: A write-optimized dis-
+tributed B+Tree index on disaggregated memory. In Proceedings of
+the 2022 International Conference on Management of Data (SIGMOD)
+(2022), pp. 1033–1048.
+[61] WEI, C., WU, B., WANG, S., LOU, R., ZHAN, C., LI, F., AND CAI,
+Y. AnalyticDB-V: A hybrid analytical engine towards query fusion for
+structured and unstructured data. Proc. VLDB Endow. 13, 12 (2020),
+3152–3165.
+[62] WIDMOSER, M., KOCHER, D., AND AUGSTEN, N. SHINE: A scalable
+HNSW index in disaggregated memory. arXiv:2507.17647, 2025.
+[63] WU, Z., JIN, J., CHENG, P., NI, W., LI, H., CHEN, L., YAO, J., SONG,
+J., AND SHEN, H. T. MERIT: Efficient in-place deletion for dynamic
+graph-based approximate nearest neighbor indexes. arXiv:2607.29173,
+2026.
+[64] XU, H., DOBSON MANOHAR, M., BERNSTEIN, P. A., CHAN-
+DRAMOULI, B., WEN, R., AND SIMHADRI, H. V. In-place updates
+of a graph index for streaming approximate nearest neighbor search.
+arXiv:2502.13826, 2025.
+[65] XU, Q., ZHANG, F., LI, C., CAO, L., CHEN, Z., ZHAI, J., AND DU, X.
+Harmony: A scalable distributed vector database for high-throughput
+approximate nearest neighbor search. arXiv:2506.14707, 2025.
+[66] XU, Y., LIANG, H., LI, J., XU, S., CHEN, Q., ZHANG, Q., LI, C.,
+YANG, Z., YANG, F., YANG, Y., CHENG, P., AND YANG, M. SPFresh:
+Incremental in-place update for billion-scale vector search. In Proceed-
+ings of the 29th Symposium on Operating Systems Principles (SOSP
+’23) (2023), ACM, pp. 545–561.
+[67] YIN, P., YAN, X., DENG, S., LI, H., ZHU, Y., ZHI, X., MAO, J., XU,
+R., ZHANG, W., AND CHENG, J. DistVS: Large-scale vector search
+with compute-memory disaggregation. In 23rd USENIX Symposium
+on Networked Systems Design and Implementation (NSDI 26) (2026),
+USENIX Association, pp. 449–467.
+[68] YU, S., LIN, S., GONG, S., XIE, Y., LIU, R., ZHOU, Y., SUN, J.,
+ZHANG, Y., LI, G., AND YU, G. A topology-aware localized up-
+date strategy for graph-based ANN index. Proceedings of the VLDB
+Endowment 19, 3 (2025), 495–508.
+[69] ZHANG, M., MA, T., HUA, J., LIU, Z., CHEN, K., DING, N., DU,
+F., JIANG, J., MA, T., AND WU, Y. Partial failure resilient memory
+management system for (CXL-based) distributed shared memory. In
+Proceedings of the 29th Symposium on Operating Systems Principles
+(SOSP ’23) (2023), ACM, pp. 658–674.
+[70] ZHANG, Q., XU, S., CHEN, Q., SUI, G., XIE, J., CAI, Z., CHEN, Y.,
+HE, Y., YANG, Y., YANG, F., YANG, M., AND ZHOU, L. VBASE:
+Unifying online vector similarity search and relational queries via re-
+laxed monotonicity. In 17th USENIX Symposium on Operating Systems
+Design and Implementation (OSDI 23) (2023), USENIX Association,
+pp. 377–395.
+[71] ZHANG, Z., LIN, Q., ZHANG, N., AND CAO, Z. SweepANN: A
+GPU-accelerated large-K approximate vector search for drug discovery.
+arXiv:2610.27306, 2026.
+[72] ZHANG, Z., WEI, Y., ENGELS, J., AND SHUN, J. CleanANN: Efficient
+and robust full dynamism in graph-based approximate nearest neighbor
+search. In Proceedings of the 38th ACM Symposium on Parallelism in
+Algorithms and Architectures (SPAA ’26) (2026), ACM, pp. 247–260.
+[73] ZHAO, H., HE, J., ZENG, J., DONG, M., AND DU, D. Disentangling
+graph dependencies for efficient billion-scale GPU vector search. In
+20th USENIX Symposium on Operating Systems Design and Implemen-
+tation (OSDI 26) (2026), USENIX Association, pp. 1563–1584.
+[74] ZHI, X., CHEN, M., YAN, X., LU, B., LI, H., ZHANG, Q., CHEN,
+Q., AND CHENG, J. CoTra: Towards efficient and scalable distributed
+vector search with RDMA. Proc. ACM Manag. Data 4, 1 (2026),
+20:1–20:27.
+[75] ZHONG, Y., BERGER, D. S., WALDSPURGER, C., WEE, R., AGAR-
+WAL, I., AGARWAL, R., HADY, F., KUMAR, K., HILL, M. D.,
+CHOWDHURY, M., AND CIDON, A. Managing memory tiers with
+CXL in virtualized environments. In 18th USENIX Symposium on
+Operating Systems Design and Implementation (OSDI 24) (2024),
+USENIX Association, pp. 37–56.
+15

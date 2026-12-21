@@ -1,0 +1,412 @@
+Endless-Harness:
+Parallel Context Management and On-Demand Skill Routing for Long-Horizon Agents
+Yan Wang1,2,∗, Guo Chen1, Yijun Lu1, Yichen Xiong1, Ziyue Wang1, Yifu Xu1, Linfeng Zhang1, Siheng Chen1
+1Endless Frontier 2Independent Researcher
+yanwang.branden@gmail.com
+An agent may realize that an observation matters only after it has disappeared from context. We introduce
+Endless-Context-Manager, a DeepSeek Harness (DSH) plugin that delegates memory management to a
+long-lived subagent. While the main agent works, the Context Manager records findings, tracks which claims
+the evidence supports, and can flag reasoning errors. It frees space by summarizing selected passages while
+keeping the originals accessible. We also release Skill Router, which lets the main agent load specialized
+procedures as the task evolves. Across four long-horizon benchmarks in mathematics, physics, and theoretical
+computer science, mean relative gains over standard DSH with DeepSeek-V4.1-Flash are 11.6% with the
+Context Manager, 8.9% with skills, and 11.8% with both.
+* Yan Wang completed this study as a Technical Advisor at Endless Frontier.
+Type: Technical report
+Date: December 2026
+Plugin repository: github.com/endless-frontic/endless-plugins
+Introduction
+Consider an agent modeling heat flow through a rod. Early in the task, it establishes that one end is insulated.
+Many steps later, it must check its analytical solution against a simulation. If it imposes a fixed temperature
+at that end, it will test a different problem. A useful check requires both the original boundary condition and
+a numerical method that respects it.
+As the conversation fills the context window, agents often rely on memory tools and automatic compaction [1, 2].
+Writing notes interrupts the main agent’s work and asks it to anticipate which details it will need later. A
+detail it overlooks may disappear when the harness summarizes the history. Keeping a long record verbatim
+in a generated summary is expensive. If the agent needs 32K tokens of exact evidence, copying those passages
+alone requires decoding at least 32K tokens.
+We delegate this work to the Context Manager, a subagent that runs alongside the main agent. It reads
+messages and tool results, records findings, tracks claims as evidence changes, and can offer advice when it
+spots an error. Drawing on Free() and the Pensieve Paradigm [3, 4], it selects redundant passages for pruning.
+The harness leaves the rest of the history in place and links each replacement to its original. This lets the
+agent keep an exact derivation without having to generate it again.
+We also introduce Skill Router for steps that call for a new method. In the heat flow example, the agent
+can wait until it has an analytical solution before loading a procedure for numerical verification. The router
+supplies a catalog drawn from a library of 41 skill cards. The main agent decides which cards to load at the
+outset and which to consult later.
+We evaluate on four benchmarks that exemplify long-horizon work in mathematics, physics, and theoretical
+computer science. The Context Manager improves on standard DSH on all four. The mean relative gains are
+11.6% with the Context Manager, 8.9% with skills, and 11.8% with both (Table 2).
+arXiv:2612.22220v1  [cs.AI]  14 Dec 2026
+
+
+1
+Context Manager
+Suppose the main agent is about to invert a matrix A, although the problem allows A = 0. A warning can
+change the very next step. The reason the step fails may also matter much later, when the agent returns to
+the proof. The Context Manager handles these needs separately. It can send a short reminder immediately
+and keep a record of the failed assumption for later use (Figure 1).
+Main agent
+Context manager
+Long-lived agent
+Solve task
+Receive update
+Continue solving
+Updated task context
+Advice
+Real-time advice
+when needed
+Memory
+Maintain
+session notes
+Claims
+Record current
+assertions
+Context Pruning
+Shorten the
+working context
+Figure 1 The main agent continues solving the task while the Context Manager checks its reasoning, updates notes,
+and selects passages to prune. These updates reach the main agent at different times.
+1.1
+Background agent
+Each session has a long-lived Context Manager. It observes the main agent’s messages and tool results. The
+main agent does not need to issue a tool call to start a check or save a finding.
+Advice.
+By default, the manager checks the current line of reasoning every eight steps. It reads up to 30
+recent messages and tool results, subject to a 24,000-byte limit. If it finds evidence that warrants a change of
+course, it can suggest a next step. The harness filters repeated suggestions and appends the reminder to the
+next model request as a user-role message. In the matrix example, the reminder could read as follows, with
+metadata omitted.
+<system-reminder>
+<context_manager_advice>
+evidence: The problem allows the zero matrix.
+advice:
+Check the case A = 0 before taking an inverse.
+</context_manager_advice>
+</system-reminder>
+Memory and claims.
+A memory note records a finding worth reusing. A claim note records an assertion
+whose status may change. In this example, the admissibility of the zero matrix is a fact about the problem. It
+invalidates the claim that every admissible matrix is invertible. The following excerpt illustrates how the two
+entries appear in the note index.
+<context_manager_catalog>
+Note directory: .sciagent/memory/example-session/
+- Admissible case [memory/verified] -- A = 0 is allowed. (id: zero)
+- Every admissible A is invertible [claim/invalidated] -- A = 0 is singular. (id: inv)
+</context_manager_catalog>
+The manager can revise the Markdown notes once the active history has grown by one eighth of the context
+window since its last note update. It keeps a separate claim log on disk. The main agent sees a bounded
+index in the prompt prefix and can open <id>.md in the listed directory to read a full note.
+2
+
+
+1.2
+Context Pruning
+A search may produce pages of output and a single useful counterexample. The manager can preserve that
+counterexample verbatim and summarize the surrounding search (Figure 2).
+When to prune.
+Pruning starts when new history since the last checkpoint fills 25% of the window or active
+history fills 70%. Both counts exclude the system prefix and note index. The main agent keeps working unless
+occupancy reaches 78%, when the harness may delay the next request for pruning to finish.
+What to keep.
+For each span, the manager specifies the first and last message indices, a summary, and any
+evidence to keep verbatim. The harness protects user instructions and the newest quarter of messages, keeps
+tool calls with their results, and rejects overlapping edits or replacements that save no space.
+Figure 2 One pruning pass shortens three spans. The agent can follow P2 to recover messages 10–14 verbatim.
+After all tool calls return, the harness checks that the spans are still contiguous, archives the originals, and
+applies the edits before the next request. Protected evidence stays visible alongside each summary.
+1.3
+KV Cache Management
+Consecutive requests often begin with the same text. The model can reuse the attention keys and values (KV
+cache) it has already computed for that shared prefix. Appending advice leaves the prefix intact. Changing
+the note index near the start of the request requires recomputing the history that follows it.
+The manager writes note edits to disk in batches. The harness checks for a revised index before the next step
+and can refresh it together with a pruning pass (Figure 3). A note update can also change the index between
+passes. In either case, the cache remains reusable up to the first changed token.
+Advice arrives
+Before
+Existing context
+After
+Existing context
+New advice
+Reusable prefix
+Pruning and index refresh
+Memory and claim index in the prefix
+Before
+Fixed prefix
+Previous index
+Selected older span
+Recent history
+After
+Fixed prefix
+Updated index
+Summary + pointer
+Recent history
+Reusable prefix
+Recompute from the first changed token in the index
+Figure 3 Advice preserves the existing prefix. The lower panel shows a checkpoint at which the index and history
+change together.
+3
+
+
+2
+Skill Router
+The Context Manager tracks what the agent has established. Skill cards help it decide how to proceed. Each
+Markdown card describes when to use a method, how to apply it, and what to check before submission.
+2.1
+Selecting a skill
+At the start of a task, the plugin supplies routing instructions and a catalog of eligible cards. For example, a
+closed-book task excludes cards that require external sources. The instructions ask the agent to identify what
+it must deliver. An exact value may require matching upper and lower bounds, while an explicit construction
+calls for a candidate and a check of each constraint.
+When the next step is clear, the main agent can proceed directly. Otherwise it can search card descriptions
+and call the skill tool to load a selected procedure. A change in the user’s request or a new subproblem can
+prompt another choice (Figure 4).
+The agent can reconsider if the task changes
+Yes
+No
+Main agent
+Is another skill needed?
+Call the skill tool
+Load the selected card
+Continue solving
+Figure 4 The main agent can reconsider which skills to load at any stage of the task.
+A routing example.
+ArxivMath 0926 problem 32 asks for the largest chromatic number in a class of graphs.
+In the combined run, the main agent searched the catalog for methods related to the chromatic number of
+a union of two planar graphs. It loaded research-math-solver and then graph-certificates. The first
+card covers exact answers and independent checks. The second distinguishes a witness that attains a value
+from an exhaustive search that rules out larger values. Section 3.2 examines the resulting argument.
+2.2
+Skill library
+The general library contains 41 cards, including the router. We curated existing procedures and refined
+others through recursive self-improvement (RSI). The public package includes 34 cards, with seven available
+separately. Table 1 also lists the dedicated research card used on PRL-Bench.
+Refining the router.
+We use failed runs to decide which instructions to revise. An earlier router asked the
+agent to load claim-falsification for proof tasks. In several failed BrokenArXiv runs, the agent tried to
+prove a false statement. The routing instructions were still present in its context, but the load logs showed
+that it had never opened the card.
+We moved three checks into the initial routing instructions. The agent should state the negation of the claim,
+test candidate counterexamples against every hypothesis, and identify any gap left in the proof. We replayed
+earlier requests and new examples to verify that these checks reached the agent before its first step. This
+revision makes the checks available even when the agent proceeds without a tool call.
+4
+
+
+Table 1
+Skill cards by category.
+Asterisks mark the seven optional cards.
+The public router is named
+endless-skill-router.
+Category (count)
+Skill card identifiers
+Mathematics (10)
+additive-combinatorics-and-difference-bases, closed-form-discovery,
+construction-and-search, exact-operator-algebra*, extremal-construction,
+graph-certificates*, interval-verification*, knot-invariants*,
+proof-construction*, research-math-solver
+Physics (13)
+long-horizon-physics, physics-computational-verification*,
+physics-derivation-ledger, physics-model-selection,
+physics-numerics-assertions, prl-bench-researcher, qft-and-amplitudes,
+quantum-and-manybody-computation, quantum-information-and-channels, qutip,
+statistical-and-astrophysics, theoretical-physics-checks*, units-uncertainty
+Shared methods (12)
+bayesian-modeling, claim-calibration, claim-falsification,
+graph-coding-geometry-search, high-precision-numerics,
+long-horizon-research-loop, number-theory-and-algebra-computation,
+paper-and-literature-mining, probe-and-refine, reproducibility-artifacts,
+special-functions-and-asymptotics, symbolic-computation
+Lean (3)
+lean-physics-repair, lean-proof, lean-statement-audit
+Skill development (2)
+skill-authoring, skill-evolution
+Fallback (1)
+generic-research
+Router (1)
+rsi-skill-router
+3
+Evaluation
+3.1
+Experimental setup
+We compare four DeepSeek-V4.1-Flash configurations. DSH uses native compaction. Ours-Memory enables
+the Context Manager. Ours-Skill uses on-demand routing except on PRL-Bench. Ours-Mem & Skill combines
+both plugins. Enabling both automatically turns off direct advice to the main agent while retaining note
+taking, claim tracking, and pruning.
+Each configuration receives the full task set. Each task starts in a fresh session at maximum reasoning effort.
+On both MathArena benchmarks, deepseek-v4.1-flash-1017 judges only the final answer [5].
+BrokenArXiv 0926.
+The solver has two hours per problem to prove a false statement. The judge sees both
+the false and original true statements and awards 0 to 3 points, with partial credit for valid progress and
+explicit proof gaps. We report the percentage of 159 points earned across 53 problems.
+ArxivMath 0926.
+The solver has twelve hours per problem. We report accuracy on 53 problems drawn from
+September 2026 papers. The judge compares each answer with a reference.
+TCSExam construction.
+Each of 20 Lean tasks allows twelve hours. We average the official verifiers’ raw
+rewards over graded tasks. Matching the reference earns 1, and better constructions can score higher [6].
+PRL-Bench.
+The 60 physics tasks contain 215 subtasks [7]. The solver has two hours per task to submit a
+report with supporting evidence. Both skill configurations preload prl-bench-researcher. We use the same
+judge as on MathArena, with high reasoning effort, one vote, and a 15-minute limit. We average the fraction
+of rubric items satisfied over graded tasks, including zeros.
+Timeouts and retries.
+We retry recoverable setup failures and failed grading of on-time submissions. Each
+MathArena grading pass allows up to three model calls. On MathArena and TCSExam, a timeout without a
+submission receives no score or automatic retry. We exclude ungraded attempts and count at most one score
+per task and configuration.
+5
+
+
+3.2
+Results
+Table 2 Scores, estimated cost per task in CNY, and recorded tokens per task in millions (uncached input / output /
+cached input). Bold marks the highest reported score on each benchmark. The Ours-Mem & Skill score on TCSExam
+covers 17 of 20 tasks.
+Benchmark
+Harness
+Score
+Cost (CNY)
+In / Out / Cached (M)
+BrokenArXiv 0926
+DSH
+49.69%
+1.543
+0.151 / 0.142 / 2.592
+Ours-Memory
+55.28%
+1.800
+0.184 / 0.165 / 2.870
+Ours-Skill
+59.71%
+1.701
+0.175 / 0.149 / 3.943
+Ours-Mem & Skill
+65.41%
+1.577
+0.111 / 0.156 / 2.650
+ArxivMath 0926
+DSH
+45.28%
+2.213
+0.255 / 0.184 / 5.719
+Ours-Memory
+54.0%
+2.159
+0.242 / 0.185 / 4.893
+Ours-Skill
+49.05%
+2.645
+0.336 / 0.205 / 8.249
+Ours-Mem & Skill
+45.28%
+2.832
+0.288 / 0.221 / 12.297
+TCSExam construction
+DSH
+0.8013
+7.304
+1.009 / 0.338 / 64.638
+Ours-Memory
+0.8991
+7.579
+1.575 / 0.397 / 31.283
+Ours-Skill
+0.8221
+12.5
+3.113 / 0.417 / 73.395
+Ours-Mem & Skill
+0.8739
+9.508
+1.236 / 0.537 / 68.385
+PRL-Bench
+DSH
+83.40%
+3.127
+0.080 / 0.231 / 27.937
+Ours-Memory
+86.49%
+4.909
+0.594 / 0.373 / 18.469
+Ours-Skill
+87.32%
+3.012
+0.074 / 0.237 / 24.217
+Ours-Mem & Skill
+88.85%
+4.295
+0.502 / 0.279 / 26.564
+Where do the gains come from?
+Ours-Memory improves on DSH across all four benchmarks. It achieves the
+highest accuracy on ArxivMath 0926 (54.0%) and the highest mean reward on TCSExam (0.8991). Ours-Mem
+& Skill leads on BrokenArXiv 0926 (65.41%) and PRL-Bench (88.85%), scores 0.8739 on TCSExam, and
+matches DSH on ArxivMath with 24 of 53 problems solved (45.28%).
+We compute the relative change from DSH separately for each benchmark and average the four changes with
+equal weight. The gains are 11.6% for Ours-Memory, 8.9% for Ours-Skill, and 11.8% for Ours-Mem & Skill.
+The similar averages for the two memory configurations hide a reversal on the mathematics benchmarks. The
+combined configuration gains the most over DSH on BrokenArXiv 0926, where identifying a proof gap can
+earn credit. Ours-Memory gains the most on ArxivMath, where only a correct final answer earns credit.
+Recognizing a gap in a proof.
+On BrokenArXiv 0926, the combined configuration earns 104 of 159 points.
+Six responses received three points, 43 received two, and four received zero. Most of the credit therefore comes
+from partial answers. On problem 44, for example, the agent proved the converse and handled special cases,
+but it could not justify the remaining step in the forward direction. It stated that gap explicitly and earned
+two points. The score of 65.41% thus includes substantial credit for identifying the limits of an argument.
+What a search establishes.
+On the graph problem in Section 2.1, the agent used the complete graph K8 to
+argue for a lower bound of eight. Several checks for a graph requiring nine colors returned unknown, yet the
+final answer claimed that an exhaustive search had ruled out nine. The reference answer is nine.
+Did the uncertainty survive?
+We examined the last note index available to the main agent in each run. On
+problem 44 the index recorded the unresolved step in the general Kähler case, and the final answer identified
+the same gap. On problem 32 the index still described the exact maximum as unresolved and noted that
+a check on a 17-vertex candidate had timed out. A later check also returned unknown. In this case the
+uncertainty survived in memory but disappeared from the conclusion.
+6
+
+
+3.3
+Cost and limitations
+We estimate cost from recorded token use at DeepSeek’s peak rates [8]. Across the four benchmarks, estimated
+cost per task rises by 18.7% for Ours-Memory, 24.3% for Ours-Skill, and 24.4% for Ours-Mem & Skill relative
+to DSH, weighting each benchmark equally. The largest cost increase for Ours-Memory occurs on PRL-Bench,
+where both uncached input and output grow. Missing background usage can understate the increase. Only 31
+of 57 graded Ours-Memory tasks on PRL-Bench have complete usage logs.
+Scope of the comparison.
+The graded subsets can differ across configurations.
+We used failures on
+BrokenArXiv to refine the routing instructions during development. On PRL-Bench we fixed the choice of skill
+in advance. The comparisons therefore describe the configurations in Table 2. Isolating the effect of routing
+would require comparing the same cards under fixed and on-demand selection with advice held constant.
+4
+Conclusion
+The Context Manager lets the main agent continue solving a task while a separate agent records evidence
+and decides which parts of the history to shorten. It improves on standard DSH across all four benchmarks.
+The two cases above point to a further question for long-horizon agents. When the final answer makes a
+stronger claim than the last recorded evidence supports, what new observation justifies that change? A useful
+next step is to check for such evidence before submission, especially when the record ends in a timeout or an
+unresolved proof obligation.
+References
+[1] Anthropic. Memory tool. Developer documentation.
+[2] Anthropic. How Claude Code works. Context management.
+[3] X. Liu et al. The Pensieve Paradigm: Stateful Language Models Mastering Their Own Context. arXiv:2602.12108,
+2026.
+[4] Y. Zheng et al. Free(): Learning to Forget in Malloc-Only Reasoning Models. arXiv:2602.08030, 2026.
+[5] MathArena. Benchmark datasets and evaluation code.
+[6] Moonshot AI. TCSExam benchmark and scoring protocol.
+[7] T. Miao et al. PRL-Bench: A Comprehensive Benchmark Evaluating LLMs’ Capabilities in Frontier Physics
+Research. arXiv:2604.15411, 2026. We use the PRL-Bench Verified task set.
+[8] DeepSeek. Models and pricing. Peak schedule accessed December 6, 2026.
+A
+Enabling the Endless plugins in DSH
+Both plugins are DSH bundles published on npm and listed in the Endless plugin index. Use DSH 0.2.1-rc.5
+or later in the 0.2 series and Node.js 24.9 or later. We recommend installing from the index.
+1. Open Plugins. Under Experimental plugins, turn on Custom plugin indexes. The Discover tab appears
+next to Installed.
+2. Open Discover, choose Add index source, paste the following URL, and save it.
+https://endless-frontic.github.io/endless-plugins/market-index.json
+3. Search for Endless Context Manager or Skill Router. Open each plugin you want to use and click
+Install. The Context Manager starts automatically.
+4. To enable Skill Router, open Endless skills in the sidebar and turn on Self-organizing skill.
+7

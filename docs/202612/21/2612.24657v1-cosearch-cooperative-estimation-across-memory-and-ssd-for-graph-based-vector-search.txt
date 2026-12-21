@@ -1,0 +1,2227 @@
+CoSearch: Cooperative Estimation across Memory and SSD
+for Graph-Based Vector Search
+Kejing Lu
+University of Yamanashi, Kofu, Japan
+lu@db.is.i.nagoya-u.ac.jp
+Zhenpeng Pan
+Beijing Institute
+of Technology, Zhuhai, China
+ispan.zhenpeng@bit.edu.cn
+Yoshiharu Ishikawa
+Nagoya University, Nagoya, Japan
+ishikawa@i.nagoya-u.ac.jp
+Chuan Xiao
+Osaka University, Osaka, Japan
+chuanx@ist.osaka-u.ac.jp
+Ye Yuan
+Beijing Institute
+of Technology, Beijing, China
+yuan-ye@bit.edu.cn
+Jianbin Qin∗
+Shenzhen University, Shenzhen, China
+qinjianbin@szu.edu.cn
+ABSTRACT
+SSD-based graph search uses compact in-memory codes to select
+vector records for retrieval, but longer codes improve routing at
+the cost of collection-wide memory. We present CoSearch, which
+combines estimates from point codes in memory and edge codes
+stored with parent SSD records. CoSearch builds on CoEst, a unified
+unbiased inner-product estimator with variance and probability
+bounds that guide codebook design and fusion. As edge informa-
+tion arrives from multiple parents, CoSearch incrementally refines
+candidate priorities before issuing SSD reads. Independently ad-
+justable point and edge budgets let SSD information compensate
+for short or absent point codes. With no point codes, CoSearch
+achieves about twice the geometric-mean QPS of PipeANN at
+95% recall for top-100 search while using 60–88% less peak search
+memory. At matched standard point-code budgets, it performs 15–
+74% fewer random I/Os than PipeANN. Our code is available at
+https://github.com/KejingLu-810/CoSearch.
+1
+INTRODUCTION
+Approximate nearest neighbor search (ANNS) finds the data vectors
+most similar to a query without comparing the query with every
+vector in a dataset. In recent years, it has become a fundamental
+operation in modern data systems and supports applications such
+as semantic search, recommendation, and retrieval augmented gen-
+eration. Graph indexes are among the most widely used approaches
+to ANNS because they provide a favorable tradeoff between search
+accuracy and query latency. These advantages have led many main-
+stream vector database systems to adopt graph indexes as a core
+component of their vector search engines.
+We first briefly review how graph indexes are constructed and
+searched. During construction, each data vector is represented by
+a node connected to a small set of carefully selected neighbors,
+forming a sparse proximity graph. During search, the system starts
+from one or more entry nodes and repeatedly expands the most
+promising unexpanded candidate. Its neighbors are evaluated and
+considered for further exploration. By visiting only a small part of
+the graph, the search can achieve high recall while examining far
+fewer vectors than exhaustive search.
+∗Corresponding author.
+For large or high-dimensional datasets, keeping both the graph
+and full vectors in memory can be impractical. To tackle this is-
+sue, graph indexes reduce this memory demand by storing node
+records on SSDs. However, fetching a candidate’s vector when-
+ever its distance is evaluated would incur many random I/Os. SSD
+graph search methods such as DiskANN and PipeANN therefore
+retain compact vector codes, typically product quantization (PQ)
+codes [18], for all points in memory [16, 32]. These codes estimate
+candidate distances before SSD reads are issued, helping the search
+select promising candidates and reduce unnecessary random I/Os.
+Although compact codes substantially reduce memory use, stor-
+ing one code for every point still requires memory proportional to
+the dataset size. In the configurations evaluated in this paper, these
+codes occupy approximately 0.5%–8% of the space required by the
+full vectors. Their combined memory footprint therefore remains
+substantial at large scale. Shortening the codes saves memory but
+can increase distance estimation errors. These errors can misorder
+candidates and cause unnecessary SSD reads, reducing search ef-
+ficiency at a given recall. This tradeoff raises a question. Can SSD
+graph search further reduce, or even eliminate, its dependence on codes
+stored in memory while matching or surpassing the search efficiency
+of existing systems at the same recall?
+We address this question with CoSearch, an SSD graph search
+method that combines distance estimates from memory and SSD.
+CoSearch uses two kinds of compact codes. An optional point code
+stored in memory provides a point estimate of a data vector’s dis-
+tance to the query. For each directed edge, an edge code is stored
+in the SSD node record of its source node, which we call the parent.
+Reading this SSD node record provides the parent vector and edge
+codes needed to compute edge estimates for its neighbors before
+their own SSD node records are fetched. When the same candidate
+is reached through several parents, each parent can provide another
+edge estimate. CoSearch combines the available point and edge esti-
+mates before deciding whether to read the candidate. Independent
+budgets for point and edge codes let SSD information compensate
+for shorter point codes.
+To combine point and edge estimates effectively, we need a com-
+mon way to quantify their errors. We study this problem through
+inner product estimation because both cosine and ℓ2 distances can
+be computed from inner products and vector norms. Once the
+required norms are known, the inner product is the remaining
+arXiv:2612.24657v1  [cs.DB]  15 Dec 2026
+
+
+quantity to estimate. However, point and edge codes represent dif-
+ferent vectors and may introduce different biases and variances. To
+account for these differences, we introduce CoEst, a unified inner
+product estimator for compact vector representations. CoEst first
+applies the same random orthogonal transform to the query and
+the vector being encoded. It then uses moments of the decoded
+representation to correct estimation bias and quantify estimation
+error. We prove that this calibration yields an unbiased estimator
+and derive explicit variance formulas and probability bounds. The
+variance formulas provide a basis for weighting point and edge
+estimates when combining them in CoSearch. The analysis also
+guides shared codebook selection to reduce mean estimation error.
+During graph traversal, however, an additional edge estimate
+can influence a candidate’s read decision only before its SSD read
+is submitted. CoSearch therefore maintains a frontier that orders
+candidates by their current fused scores. As further edge estimates
+are incorporated, CoSearch updates the candidate’s score and its
+position in the frontier, allowing the new estimates to change the
+order of future reads. If a candidate leaves the frontier before its
+read is submitted, CoSearch retains its accumulated estimates. A
+later edge estimate can therefore improve its score and bring it back
+into the frontier. This refinement continues until the candidate’s
+read request is submitted, at which point its fused score is fixed.
+CoSearch performs these updates alongside concurrent SSD reads
+and submits each candidate at most once.
+Our contributions in this paper are as follows.
+• We introduce CoEst, a unified inner product estimator, and estab-
+lish its unbiasedness, variance formulas, and probability bounds
+for compact representations. These results relate estimation error
+to the representation’s alignment and norm moments, allowing
+different coding rules to be compared within the same analy-
+sis. They also yield a codebook selection objective that targets
+average estimation error and provide variance information for
+weighting estimates according to their reliability.
+• We develop CoSearch, an SSD graph search method with in-
+dependently adjustable budgets for point and edge codes. By
+deriving compatible distance estimates from these representa-
+tions, CoSearch allows information stored on SSD to compensate
+for shorter point codes in memory. This design supports search
+without a point table and allows the same graph topology to
+serve different memory budgets through changes to its asso-
+ciated codes, exposing a tradeoff between SSD space and the
+memory required to store point codes.
+• We design a search procedure that integrates fusion from multi-
+ple parents with candidate ordering before SSD read submission.
+Later estimates can therefore change future read decisions and
+return promising candidates to the frontier after they have been
+displaced. Two accumulated sums support constant time fusion
+updates with constant space per candidate. This keeps refinement
+inexpensive as estimates accumulate and allows it to proceed
+alongside concurrent SSD reads.
+• We evaluate CoSearch on four datasets containing 100 million
+to one billion vectors with dimensions from 96 to 1536. Without
+point codes, CoSearch delivers about twice the geometric-mean
+throughput of PipeANN at 95% recall for top-100 search and
+reduces peak search RSS by 60–88%. At matched standard point-
+code budgets, CoSearch performs 15–74% fewer random I/Os
+than PipeANN.
+2
+UNIFIED INNER PRODUCT ESTIMATION
+In this section, given vectors q, v ∈R𝑑, we seek an accurate es-
+timate of their inner product ⟨q, v⟩= q⊤v using compact vector
+representations. We first construct CoEst, a unified inner product
+estimator, and characterize its variance and probability bounds. We
+then study how several estimates of the same inner product can be
+combined, including the case in which their errors are correlated.
+Finally, we use the resulting error characterization to construct
+and select shared codebooks for blocks of the same dimension.
+Complete proofs are provided in the technical appendix [9].
+2.1
+A General Inner-Product Estimator
+We keep q uncompressed and use a compact code to represent
+the transformed direction of v. For nonzero v, draw 𝐻from the
+uniform (Haar) distribution on 𝑂(𝑑), apply it to both vectors, and
+define s = 𝐻v/∥v∥. Orthogonality gives ⟨𝐻q, 𝐻v⟩= ⟨q, v⟩, while
+the random orthogonal transform makes s uniform on S𝑑−1 ⊂R𝑑.
+Let 𝑔(s) ∈R𝑑be its decoded representation, including any nor-
+malization and scalar multiplier applied during decoding. Unless
+otherwise specified, moments and unconditional probabilities are
+taken over 𝐻. To calibrate the decoded representation, we define its
+mean alignment as 𝜇= E⟨s,𝑔(s)⟩. When 𝜇> 0 and E∥𝑔(s)∥2 < ∞,
+we define CoEst by
+K𝑔(q, v) = ∥v∥
+𝜇⟨𝐻q,𝑔(𝐻v/∥v∥)⟩.
+(1)
+When either vector is zero, we define CoEst to be zero with zero vari-
+ance. Then, we characterize CoEst through two additional moments.
+For a uniform direction s, let 𝑀2 = E∥𝑔(s)∥2 and 𝜇2 = E⟨s,𝑔(s)⟩2.
+For 𝑑> 1, define 𝑎= 𝜇2/𝜇2 −1 and 𝑏= (𝑀2 −𝜇2)/(𝜇2(𝑑−1)).
+These moments characterize CoEst as follows.
+Theorem 1 (Unbiasedness and variance). For 𝑑> 1 and fixed
+vectors q and v chosen independently of 𝐻, the estimator in Equa-
+tion (1) satisfies EK𝑔(q, v) = ⟨q, v⟩and 𝑎,𝑏≥0. Its variance is
+Var K𝑔(q, v) = 𝑏∥q∥2∥v∥2 + (𝑎−𝑏)⟨q, v⟩2.
+(2)
+The variance formula gives the average squared error over the
+random orthogonal transform. We next condition on the trans-
+formed direction to separate alignment variation from perpendicu-
+lar fluctuation. For v ≠0, write 𝜃= ⟨q, v⟩and q𝑟= q−𝜃v/∥v∥2. For
+s = 𝐻v/∥v∥, define 𝐿= ⟨s,𝑔(s)⟩and 𝑇= ∥𝑔(s) −𝐿s∥. Conditional
+on s, the representation is fixed, while the direction of 𝐻q𝑟remains
+uniform in the subspace perpendicular to s. Concentration on the
+unit sphere of this subspace therefore controls the conditional es-
+timation error. For any 0 < 𝜖< 1, we define the corresponding
+conditional error radius 𝑅𝜖(s) as follows:
+𝑅𝜖(s) = ∥v∥∥q𝑟∥𝑇
+𝜇
+√︂
+2 log(2/𝜖)
+𝑑−1
+.
+(3)
+With this radius, the following theorem characterizes the con-
+ditional mean and bounds the deviation around it.
+2
+
+
+Theorem 2 (Conditional probability bound). For fixed q, v ∈
+R𝑑with 𝑑> 1 and v ≠0, the conditional mean is E[K𝑔| s] = 𝜃𝐿/𝜇.
+Moreover, we have
+Pr
+[︃K𝑔−𝜃𝐿
+𝜇
+ > 𝑅𝜖(s)
+ s
+]︃
+≤𝜖.
+(4)
+Consequently, the conditional absolute error is at most 𝑅𝜖(s) + |𝜃||𝐿−
+𝜇|/𝜇with probability at least 1 −𝜖.
+In Theorem 2, the term |𝜃||𝐿−𝜇|/𝜇accounts for variation in 𝐿,
+while 𝑅𝜖(s) accounts for perpendicular fluctuation through 𝑇. To
+bound both without conditioning on s, let 𝑇max bound 𝑇uniformly
+over s, and let 𝜎2 ≥0 satisfy E𝑒𝜆(𝐿−𝜇) ≤𝑒𝜆2𝜎2/2 for every 𝜆∈R.
+Using these bounds, we define 𝑉𝑔as follows.
+𝑉𝑔= 𝜎2𝜃2
+𝜇2
++
+𝑇2
+max
+𝜇2(𝑑−1)
+(︁∥q∥2∥v∥2 −𝜃2)︁.
+(5)
+The following corollary gives the unconditional error bound.
+Corollary 1 (Unconditional probability bound). Under the
+preceding conditions, 𝑉𝑔gives the following concentration bound for
+the centered estimation error. For every 0 < 𝜖< 1,
+Pr
+[︃
+|K𝑔−𝜃| >
+√︃
+2𝑉𝑔log(2/𝜖)
+]︃
+≤𝜖.
+(6)
+The preceding results give probability bounds for a fixed vector
+pair. The same moment characterization also gives the average
+squared error of any fixed representation map 𝑔. For a fixed unit
+vector v and an independent uniform unit query q, we define this
+average error R(𝑔) as follows.
+R(𝑔) = E𝐻,q
+[︂(︁K𝑔(q, v) −⟨q, v⟩)︁2]︂
+= 𝑀2/𝜇2 −1
+𝑑
+.
+(7)
+Equation (7) also determines the magnitude assigned to a selected
+direction. Let z(s) be a selected unit direction and write 𝐴(s) =
+⟨s, z(s)⟩. For a representation 𝑔𝑓(s) = 𝑓(s)z(s) with E[𝑓(s)2] < ∞
+and E[𝑓(s)𝐴(s)] > 0, we have 𝜇= E[𝑓(s)𝐴(s)] and 𝑀2 = E[𝑓(s)2].
+Let 𝜈= E[𝐴(s)2]. Substituting these moments into Equation (7)
+and applying the Cauchy–Schwarz inequality gives
+R(𝑔𝑓) = 1
+𝑑
+(︃
+E[𝑓(s)2]
+E[𝑓(s)𝐴(s)]2 −1
+)︃
+≥1
+𝑑
+(︃1
+𝜈−1
+)︃
+.
+(8)
+Equality holds when 𝑓(s) = 𝑐𝐴(s) with probability one for some
+positive constant 𝑐. The constant is removed by the calibration
+in Equation (1), so we use 𝑓(s) = 𝐴(s). Thus, once the direction
+is selected, multiplying it by its alignment minimizes the average
+squared estimation error within this family. Section 2.3 applies this
+result to the equal-norm rule using shared codebooks.
+2.2
+Fusion of Unbiased Estimates
+Section 2.1 characterizes the accuracy of CoEst. We now determine
+how multiple estimates of the same inner product can be combined.
+Let 𝐷= (𝐷1, . . . , 𝐷𝑚)⊤satisfy E𝐷= 𝜃1, where 𝜃= ⟨q, v⟩and
+1 ∈R𝑚is the vector of ones. Let Σ = Cov(𝐷). For deterministic
+weights w, the linear estimate w⊤𝐷is unbiased under the con-
+straint 1⊤w = 1 and has variance w⊤Σw. We choose w to minimize
+this variance. When Σ is positive definite, the classical solution [2]
+gives the optimal weight vector w∗and the variance Var(w⊤
+∗𝐷) of
+the resulting estimate as follows.
+w∗=
+Σ−11
+1⊤Σ−11,
+Var(w⊤
+∗𝐷) =
+1
+1⊤Σ−11.
+(9)
+Suppose the estimation errors 𝐷𝑖−𝜃are mutually uncorrelated.
+Then their covariance matrix is Σ = diag(𝑉1, . . . ,𝑉𝑚) with 𝑉𝑖=
+Var(𝐷𝑖) > 0. Substituting this covariance matrix into Equation (9)
+yields the inverse variance weighted estimate ˆ︁𝜃𝑓as follows.
+ˆ︁𝜃𝑓=
+∑︁𝑚
+𝑖=1 𝐷𝑖/𝑉𝑖
+∑︁𝑚
+𝑖=1 1/𝑉𝑖
+.
+(10)
+Equation (10) also admits an incremental form. This form applies
+when estimates of the same inner product become available se-
+quentially, as described in Section 3.3. Set 𝑆= 𝑃= 0 initially.
+When an estimate 𝐷𝑖becomes available, update 𝑆←𝑆+ 𝐷𝑖/𝑉𝑖and
+𝑃←𝑃+ 1/𝑉𝑖. After at least one estimate has been incorporated,
+the fused estimate is ˆ︁𝜃𝑓= 𝑆/𝑃. Its variance is 1/𝑃when the weights
+are fixed and the estimation errors are uncorrelated.
+The incremental update requires the variance𝑉𝑖of each estimate
+𝐷𝑖. However, Equation (2) depends on the unknown inner product
+being estimated, so 𝑉𝑖cannot be evaluated directly. During search,
+we therefore use estimated variances in place of the exact variances
+assumed in the analysis above.
+2.3
+Shared Codebooks for Estimation
+To instantiate the representation map 𝑔, partition s = 𝐻v/∥v∥into
+𝐵blocks. Let s𝑏denote block 𝑏and let 𝑑𝑏denote its dimension,
+where ∑︁𝐵
+𝑏=1 𝑑𝑏= 𝑑. Define D = {𝑑𝑏: 1 ≤𝑏≤𝐵} as the set of
+distinct block dimensions, and let 𝐽≥2 be an even codebook size.
+Blocks of the same dimension share one codebook. For each 𝑑′ ∈D,
+let ¯𝐶𝑑′ = {¯c𝑑′,1, . . . , ¯c𝑑′,𝐽} be a reference codebook containing 𝐽/2
+nonzero codewords and their negatives. The reference codebooks
+are generated offline and reused across datasets.
+We use two codebook families, called equal-norm and variable-
+norm. Equal-norm codebooks offer more efficient query evaluation,
+while variable-norm codebooks can provide higher estimation accu-
+racy for blocks of small dimension. In the equal-norm family, every
+reference codeword ¯c𝑑′,𝑗has unit length. We set c𝑑′,𝑗= ¯c𝑑′,𝑗/
+√
+𝐵
+so that the concatenation of 𝐵selected codewords has unit length.
+In the variable-norm family, the reference codewords may have
+different lengths. We instead set c𝑑′,𝑗= ¯c𝑑′,𝑗/
+√
+𝑑to match the coor-
+dinate scale of s. For either family, let 𝐶𝑑′ = {c𝑑′,1, . . . , c𝑑′,𝐽} denote
+the scaled codebook, and let 𝐶= {𝐶𝑑′ : 𝑑′ ∈D} collect the scaled
+codebooks used by the block partition. Each block is represented
+by the index of its nearest codeword. The assignment and complete
+reconstruction are defined as follows.
+𝑗𝑏(s) ∈arg min
+1≤𝑗≤𝐽
+∥s𝑏−c𝑑𝑏,𝑗∥2,
+(11)
+𝑍𝐶(s) = (c𝑑1,𝑗1 (s), . . . , c𝑑𝐵,𝑗𝐵(s)).
+(12)
+To connect the reconstruction above to CoEst, define its unit
+direction as z𝐶(s) = 𝑍𝐶(s)/∥𝑍𝐶(s)∥and its alignment with s as
+𝐴𝐶(s) = ⟨s, z𝐶(s)⟩. Let 𝜇𝐶= E[𝐴𝐶] and 𝜈𝐶= E[𝐴2
+𝐶]. The variable-
+norm rule uses 𝑔(s) = z𝐶(s). It normalizes the complete reconstruc-
+tion once and therefore preserves the relative lengths of the selected
+3
+
+
+block codewords. This rule has (𝜇, 𝜇2, 𝑀2) = (𝜇𝐶,𝜈𝐶, 1). Before code-
+word quantization, the equal-norm reconstruction 𝑍𝐶(s) already
+has unit length. The equal-norm rule uses 𝑔(s) = 𝐴𝐶(s)z𝐶(s) and
+has (𝜇, 𝜇2, 𝑀2) = (𝜈𝐶, E[𝐴4
+𝐶],𝜈𝐶). Substituting these moments into
+Equation (7) gives
+R(z𝐶) = (𝜇−2
+𝐶−1)/𝑑,
+(13)
+R(𝐴𝐶z𝐶) = (𝜈−1
+𝐶−1)/𝑑.
+(14)
+The equal-norm rule uses the optimal alignment scaling for its
+selected directions. The variable-norm rule can select different di-
+rections and saves scalar bytes by omitting the stored multiplier.
+We therefore select between them under a common representation
+budget for codes and scalar values. Notably, codebook selection
+also accounts for the finite precision of stored codewords and mul-
+tipliers. For both rules, we compute z𝐶and 𝐴𝐶after decoding and
+normalizing the complete reconstruction. We use these decoded
+representations for both selection and moment calibration. For
+the equal-norm rule, let ˆ︁
+𝐴𝐶denote the decoded alignment multi-
+plier. The corresponding moments are 𝜇= E[ ˆ︁
+𝐴𝐶𝐴𝐶], 𝑀2 = E[ ˆ︁
+𝐴2
+𝐶],
+and 𝜇2 = E[( ˆ︁
+𝐴𝐶𝐴𝐶)2]. The risk is therefore determined by 𝑀2/𝜇2,
+which reduces to 1/𝜈𝐶when ˆ︁
+𝐴𝐶= 𝐴𝐶.
+We next generate the codebook candidates that will be evaluated
+by these objectives. Algorithm 1 constructs reusable candidates for
+supported block dimensions up to 16. The equal-norm procedure as-
+signs uniform unit samples to their most aligned signed codewords
+and updates each codeword to a leading unit eigenvector of the
+sum of outer products of its assigned samples, as specified in the
+algorithm. The variable-norm procedure assigns Gaussian samples
+to their nearest signed codewords and updates each codeword to
+the sign aligned mean of its assigned samples. Repeated initial-
+izations produce multiple candidates for both families. For block
+dimensions above 16, we instead use equal-norm codebooks formed
+by combining directions from randomly rotated cross-polytopes.
+To choose the final representation from these candidates, we
+compare codebooks together with block partitions under a fixed
+representation budget. The block dimensions must sum to 𝑑, and
+the codes and scalar values must fit this budget. For each candidate
+representation, independent uniform validation directions estimate
+𝑀2/𝜇2. Equation (7) shows that minimizing this ratio is equivalent
+to minimizing the average estimation error R(𝑔), so we retain the
+representation with the lowest estimated risk. Once the codebooks
+and block partition are fixed, we use a separate independent sample
+of uniform unit directions to estimate 𝜇, 𝜇2, and 𝑀2 for the selected
+representation. These moments supply the calibration constant in
+Equation (1) and the variance coefficients in Equation (2).
+2.4
+Comparison with Quantization
+CoEst expresses the unbiased estimators of RaBitQ [14], ExRa-
+BitQ [12], EDEN [35], and BlockQuant [3] through𝑔= z/𝐴, where z
+is the reconstructed unit direction and 𝐴= ⟨s, z⟩. This form satisfies
+the moment conditions of Section 2.1 when 𝐴> 0 with probability
+one and E[𝐴−2] < ∞. For RaBitQ, 𝐴≥1/
+√
+𝑑ensures these condi-
+tions. Theorem 1 therefore characterizes their variances through
+the same moment formula. Different reconstruction rules deter-
+mine these moments, allowing their estimation errors to be com-
+pared within a common analysis. Our equal-norm rule multiplies
+Algorithm 1: Offline generation of shared codebooks
+Input: Block dimension 𝑑′ ≤16, even codebook size 𝐽,
+and 𝑛init initializations
+Output: Equal-norm and variable-norm candidate codebooks
+1 Draw uniform unit samples in R𝑑′
+2 Draw standard Gaussian samples in R𝑑′
+3 foreach initialization from 1 to 𝑛init do
+4
+Initialize 𝐽/2 unit codewords from the unit samples
+5
+while first iteration or unit assignments change do
+6
+Assign unit samples by largest absolute inner product
+7
+foreach codeword with assigned samples y do
+8
+Update to a leading unit eigenvector of ∑︁yy⊤
+9
+Reset unassigned codewords with distinct unit samples
+having the smallest maximum absolute inner products
+10
+Save the equal-norm codewords and their negatives
+11
+Initialize 𝐽/2 nonzero codewords from Gaussian samples
+12
+while first iteration or assignments or signs change do
+13
+Assign samples to the nearest codeword or its negative
+14
+foreach codeword with assigned samples do
+15
+Reverse the signs of samples assigned to its negative
+16
+Update the codeword to the mean of these samples
+17
+Reset unassigned codewords with distinct Gaussian
+samples farthest from their nearest codeword or negative
+18
+Save the variable-norm codewords and their negatives
+19 return all saved candidate codebooks
+by alignment through 𝑔= 𝐴z and uses shared moment calibration,
+giving 𝐴z/𝜈with 𝜈= E[𝐴2] before multiplier quantization. This
+choice minimizes the mean squared error (MSE) under uniform unit
+queries for the same direction rule, as established in Equation (8).
+Our variable-norm rule uses 𝑔= z and mean alignment calibration,
+saving the stored alignment multiplier under tighter representa-
+tion budgets. We recover RaBitQ’s probability bound (Theorem 3.2
+in [14]) by substituting𝑔= z/𝐴into Theorem 2 and using 𝜇= 𝐿= 1,
+𝑇2 = 𝐴−2 −1, and ∥q𝑟∥≤1 for unit vectors. Section 5.2 compares
+our point estimates with ExRaBitQ, EDEN, BlockQuant, and Tur-
+boQuant under matching preprocessing and total byte budgets.
+3
+COSEARCH: COOPERATIVE
+ESTIMATION FOR SSD GRAPH SEARCH
+Section 2 introduced CoEst, characterized its errors, and derived a
+rule for fusing estimates of the same target. Building on these results,
+we propose CoSearch, an SSD graph search method that combines
+point estimates from memory with edge estimates obtained after
+reading parent nodes. These estimates refine each candidate’s score
+before its SSD read is submitted. This section describes code place-
+ment, distance estimation, screening, and fusion. Section 4 gives
+the construction and search algorithms.
+3.1
+Overview of CoSearch
+Consider a dataset 𝑋= {x1, . . . , x𝑁} ⊂R𝑑indexed by a directed
+proximity graph 𝐺= (𝑋, 𝐸) whose node records reside on SSD.
+CoSearch preserves the graph topology and augments each parent
+record with codes for its outgoing edges, while optionally retaining
+point codes in memory. For a query q, the available point and edge
+4
+
+
+codes provide estimates of candidate distances, which CoSearch
+combines to order candidate SSD reads.
+CoSearch supports three modes. Fused mode combines point
+and edge estimates and is the default. Point mode uses only point
+estimates and stores no edge codes. Edge mode uses only edge
+estimates and stores no point codes.
+To make these estimates available at different stages of traversal,
+CoSearch stores the point table in memory and edge payloads on
+SSD, as illustrated in Figure 1. A small entry graph in memory sup-
+plies the initial candidates. When point codes are stored, the point
+table contains one code and its scalar values for each node, making
+its point estimate available upon discovery. The SSD node record of
+a parent u contains its vector, outgoing neighbor IDs, and one edge
+payload for each (u, x) ∈𝐸. Reading this SSD node record provides
+edge estimates for the neighbors before fetching their own records.
+This placement allows CoSearch to allocate space independently
+to point and edge codes. Let 𝑏𝑝denote the bytes used by each point
+code and its associated scalars in memory. For each directed edge,
+let𝑏𝑒and𝑏𝑠denote the bytes used by its code and associated scalars
+on SSD, respectively. These budgets determine the accuracy of the
+corresponding estimates. To account for differences in accuracy,
+CoSearch weights the estimates by their estimated variances.
+3.2
+Point and Edge Estimates
+We independently sample the point and edge transforms 𝐻𝑝and
+𝐻𝑒and hold them fixed throughout construction and search. They
+replace 𝐻in Equation (1) for their respective estimates. Each use of
+K𝑔below takes the representation map and calibration moments of
+the corresponding point or edge code. The analysis in Section 2.1
+models these transforms by the Haar distribution. The implemen-
+tation uses structured orthogonal transforms and recalibrates the
+representation moments for the selected codes.
+For normalized cosine search, the routing score is 1 −⟨q, x⟩.
+For ℓ2 search, dropping the query dependent term ∥q∥2/2 leaves
+∥x∥2/2 −⟨q, x⟩. We therefore define 𝛿0(x) = 1 for cosine search
+and 𝛿0(x) = ∥x∥2/2 for ℓ2 search. Both point and edge estimates
+target the routing score 𝛿0(x) −⟨q, x⟩. We apply CoEst in Equa-
+tion (1) using the representation map 𝑔selected for the point code
+in Section 2.3. Under the variable-norm rule, the point code en-
+codes x directly, giving the inner product estimate K𝑔(q, x). For
+this case, define q𝑜= q and r𝑜= x. Under the equal-norm rule,
+let o = (∑︁𝑁
+𝑖=1 x𝑖)/∥∑︁𝑁
+𝑖=1 x𝑖∥denote the normalized dataset mean,
+using the first coordinate unit vector when the mean is zero, and de-
+fine q𝑜= q−⟨o, q⟩o and r𝑜= x−⟨o, x⟩o. The point code encodes r𝑜,
+while the scalar ⟨o, x⟩is stored separately. Applying CoEst in Equa-
+tion (1) to q𝑜and r𝑜gives the inner product estimate K𝑔(q𝑜, r𝑜).
+We define the point estimate ˆ︁𝛿𝑝for the two coding rules as follows.
+ˆ︁𝛿𝑝=
+{︄
+𝛿0(x) −K𝑔(q, x),
+variable-norm rule,
+𝛿0(x) −⟨o, q⟩⟨o, x⟩−K𝑔(q𝑜, r𝑜),
+equal-norm rule.
+(15)
+Once a parent node has been read, let u ∈𝑋denote the corre-
+sponding vector. The edge code on (u, x) provides another estimate
+for candidate x by representing the difference e𝑢,𝑥= x −u. For
+a fixed candidate x, we omit 𝑥from the subscripts of its edge es-
+timates, norm products, and fusion weights. We apply CoEst in
+Equation (1) to q and e𝑢,𝑥using the equal-norm rule of Section 2.3.
+Since ⟨q, x⟩= ⟨q, u⟩+ ⟨q, e𝑢,𝑥⟩, we define the edge estimate ˆ︁𝛿𝑒,𝑢:
+ˆ︁𝛿𝑒,𝑢= 𝛿0(x) −⟨q, u⟩−K𝑔(q, e𝑢,𝑥).
+(16)
+To combine the point and edge estimates for a candidate x using
+inverse variance weighting, we estimate their variances. For the
+𝑖th point or edge estimate, let ˆ︁𝐾𝑖denote the inner product estimate
+used in its computation. Specifically, ˆ︁𝐾𝑖= K𝑔(q𝑜, r𝑜) for a point
+estimate and ˆ︁𝐾𝑖= K𝑔(q, e𝑢,𝑥) for an edge estimate. Let ℎ𝑖denote
+the product of the two vector norms, with ℎ2
+𝑝= ∥q𝑜∥2∥r𝑜∥2 and
+ℎ2
+𝑒,𝑢= ∥q∥2∥e𝑢,𝑥∥2. The other terms in Equations (15) and (16) are
+known, so each point or edge estimate has the same variance as
+its inner product estimate. Let 𝑎(𝑖) and 𝑏(𝑖) denote the values of 𝑎
+and 𝑏defined in Section 2.1, calculated from the moments of the
+coding rule used to produce the 𝑖th inner product estimate.
+With 𝑎(𝑖), 𝑏(𝑖), and ℎ𝑖specified, Equation (2) gives the variance
+of the 𝑖th point or edge estimate as a function of the squared true
+inner product. Since the true inner product is unknown before read-
+ing x, we replace its square with ˆ︁𝐾2
+𝑖. The resulting approximation
+to the variance of the 𝑖th estimate is 𝑏(𝑖)ℎ2
+𝑖+ (𝑎(𝑖) −𝑏(𝑖))ˆ︁𝐾2
+𝑖. The
+Cauchy–Schwarz inequality bounds the squared true inner product
+by ℎ2
+𝑖, whereas ˆ︁𝐾2
+𝑖may exceed ℎ2
+𝑖. We therefore use min{ˆ︁𝐾2
+𝑖,ℎ2
+𝑖}
+in place of ˆ︁𝐾2
+𝑖when evaluating the variance approximation. The
+reciprocal of the estimated variance serves as a fusion weight, so
+we also require the estimated variance to be at least 𝑉min > 0 to
+keep the weight bounded. Combining the cap on the squared inner
+product estimate with the lower bound on the variance, we define
+the variance estimate ˆ︁𝑉𝑖as follows.
+ˆ︁𝑉𝑖= max
+{︂
+𝑉min,𝑏(𝑖)ℎ2
+𝑖+ (𝑎(𝑖) −𝑏(𝑖)) min{ˆ︁𝐾2
+𝑖,ℎ2
+𝑖}
+}︂
+.
+(17)
+To use these variance estimates in the fusion rule of Section 2.2,
+CoSearch applies a diagonal covariance approximation with ˆ︁𝑉𝑖as
+the diagonal entries. The inverse variance rule then assigns the
+weight 𝜔𝑖= 1/ˆ︁𝑉𝑖to the 𝑖th point or edge estimate. CoSearch uses
+these weights to combine the available point and edge estimates
+into a fused score for each candidate.
+3.3
+Candidate Fusion and Screening
+Section 3.2 provides the point and edge estimates and their fusion
+weights. We now specify which incoming edge estimates contribute
+to a candidate’s fused score. CoSearch maintains an ordered set of
+at most 𝐹candidates, called the frontier, where smaller scores have
+higher priority. When the frontier is full, let 𝜏denote its largest
+score. This boundary provides a reference for screening incoming
+edge estimates [23]. While the frontier has room, we set 𝜏= +∞
+and incorporate edge estimates directly. Once it is full, the screening
+test below determines whether each edge estimate enters fusion.
+To apply this boundary to an edge (u, x), we write the routing
+score as 𝛿0(x) −⟨q, u⟩−⟨q, e𝑢,𝑥⟩. For this score to be at most 𝜏,
+the edge inner product must satisfy ⟨q, e𝑢,𝑥⟩≥𝛿0(x) −⟨q, u⟩−𝜏.
+When ℎ𝑒,𝑢= 0, the routing score is the known value 𝛿0(x) −⟨q, u⟩,
+which we compare with 𝜏directly. For ℎ𝑒,𝑢> 0, dividing the edge
+inner product by ℎ𝑒,𝑢gives the cosine between q and e𝑢,𝑥. Dividing
+both sides of the inequality by ℎ𝑒,𝑢therefore gives the minimum
+cosine needed to meet the score boundary, which we denote by
+5
+
+
+Figure 1: CoSearch architecture. Memory holds the entry graph, point table, and candidate state. SSD node records store
+vectors, neighbor IDs, and edge payloads. (1) The entry graph supplies initial candidates. (2) Reading parents 𝑢1,𝑢2 supplies
+edge estimates for candidate 𝑥. (3) The screened edge estimates are combined with the point estimate of 𝑥to update its frontier
+priority. (4) Candidate 𝑥is submitted for reading once. (5) Its fetched vector is scored and its neighbors are expanded.
+𝜌0 = (𝛿0(x) −⟨q, u⟩−𝜏)/ℎ𝑒,𝑢. Since a cosine lies in [−1, 1], the
+candidate’s routing score must exceed 𝜏when 𝜌0 > 1, so we discard
+the edge estimate. When 𝜌0 < −1, the routing score must be below
+𝜏, so we incorporate the edge estimate directly. When 𝜌0 ∈[−1, 1],
+an edge estimate can exceed𝜏even when the true routing score is at
+most 𝜏. CoSearch therefore allows a margin above 𝜏before discard-
+ing the estimate. We obtain this margin from a table 𝑄𝜖(𝜌0, ˆ︁
+𝐴𝐶)
+prepared offline. Here ˆ︁
+𝐴𝐶is the stored approximation of the re-
+construction alignment 𝐴𝐶defined in Section 2.3. The parameter
+0 < 𝜖< 1 specifies the allowed fraction of calibration samples
+whose edge estimates exceed 𝜏plus this margin. We divide the
+positive excess above 𝜏by ℎ𝑒,𝑢, giving max{0, (ˆ︁𝛿𝑒,𝑢−𝜏)/ℎ𝑒,𝑢}. Each
+table entry stores a squared margin calibrated from this normal-
+ized excess. Multiplying its square root by ℎ𝑒,𝑢gives the allowed
+amount above 𝜏for the current vectors. We discard the incoming
+edge estimate under the following condition.
+ˆ︁𝛿𝑒,𝑢> 𝜏+ ℎ𝑒,𝑢
+√︃
+𝑄𝜖(𝜌0, ˆ︁
+𝐴𝐶).
+(18)
+To determine these margins, we generate unit query and edge
+vectors with known cosines and encode the edge vectors using the
+selected codebooks and scalar precision. For these unit vectors, the
+normalized excess is max{0, 𝜌0 −K𝑔(q, e𝑢,𝑥)}. The table divides
+𝜌0 and the stored alignment into intervals. Within each pair of
+intervals, we sample threshold values and true cosines at least as
+large as each threshold. For each sampled threshold and true co-
+sine, we compute the empirical 1 −𝜖quantile of this excess among
+samples in the alignment interval. The largest of these quantiles is
+squared and stored in the table. During search, we use the entry for
+the intervals containing 𝜌0 and ˆ︁
+𝐴𝐶. An edge estimate discarded by
+this test leaves the candidate’s accumulated estimates unchanged.
+Notably, estimates from other parents can still contribute later.
+Each edge estimate retained by screening contributes to the can-
+didate’s fused score using the weights from Section 3.2. Write 𝜔𝑝
+and 𝜔𝑒,𝑢for the weights of the point estimate and the edge esti-
+mate from parent u, respectively. For candidate x, let 𝑃𝑥denote the
+sum of the incorporated weights and let 𝑆𝑥denote the sum of the
+estimates multiplied by their weights. When its candidate state is
+first created, we initialize 𝑆𝑥= 𝑃𝑥= 0. We also initialize its edge-
+estimate count to zero and stop accepting further edge estimates
+once this count reaches a fixed cap. If a point code is stored for x,
+we compute its point estimate once and initialize 𝑆𝑥= 𝜔𝑝ˆ︁𝛿𝑝and
+𝑃𝑥= 𝜔𝑝. Each retained edge estimate updates the sums as follows.
+𝑃𝑥←𝑃𝑥+ 𝜔𝑒,𝑢
+and
+𝑆𝑥←𝑆𝑥+ 𝜔𝑒,𝑢ˆ︁𝛿𝑒,𝑢.
+(19)
+After each update, we define the candidate’s fused score as ˆ︁𝛿𝑥=
+𝑆𝑥/𝑃𝑥. The point estimate contributes once, while later parents can
+contribute further edge estimates through the same update until the
+cap is reached. Algorithm 2 summarizes this screening and fusion.
+4
+ALGORITHMS AND COMPLEXITY ANALYSIS
+Section 3 specifies the point and edge estimates and how they con-
+tribute to a fused score. We now give the complete algorithms that
+generate these codes on a given graph and use them during search.
+We then analyze their storage and computational costs.
+4.1
+Index Construction
+Given the dataset 𝑋, an existing graph 𝐺= (𝑋, 𝐸), and nonnegative
+budgets 𝑏𝑝,𝑏𝑒with at least one positive, construction generates the
+codes needed by Section 3.2. We first select the block partitions
+and shared codebooks as described in Section 2.3. For point and
+edge coding, we use the fixed orthogonal transforms 𝐻𝑝and 𝐻𝑒
+introduced in Section 3.2. We then calibrate the moments of the
+selected representations using uniform unit directions as described
+6
+
+
+Algorithm 2: UpdateCandidate(q, u, x,𝜏)
+Input: Query q, read parent u, candidate x, and boundary 𝜏
+Output: Whether the edge estimate was incorporated
+1 if x has a state whose edge estimate count has reached the cap
+then return false
+2 Compute (ˆ︁𝛿𝑒,𝑢,𝜔𝑒,𝑢) by (16) and (17)
+3 Screen the estimate as in Section 3.3
+4 if the estimate is discarded then return false
+5 if x has no candidate state then
+6
+𝑆𝑥←0, 𝑃𝑥←0
+7
+Initialize its edge-estimate count to zero
+8
+if a point code is stored for x then
+9
+Compute (ˆ︁𝛿𝑝,𝜔𝑝) by (15) and (17)
+10
+𝑆𝑥←𝜔𝑝ˆ︁𝛿𝑝, 𝑃𝑥←𝜔𝑝
+11 𝑆𝑥←𝑆𝑥+ 𝜔𝑒,𝑢ˆ︁𝛿𝑒,𝑢
+12 𝑃𝑥←𝑃𝑥+ 𝜔𝑒,𝑢
+13 Increment the edge-estimate count of x
+14 ˆ︁𝛿𝑥←𝑆𝑥/𝑃𝑥
+15 return true
+in Section 2.3. When 𝑏𝑒> 0, we also prepare the edge screening
+table 𝑄𝜖as described in Section 3.3.
+With these choices fixed, we generate one point code for each
+x ∈𝑋when 𝑏𝑝> 0. The encoded vector is x for the variable-norm
+rule and r𝑜for the equal-norm rule, as specified in Section 3.2. Its
+transformed unit direction is partitioned into blocks, and Equa-
+tion (11) selects the codeword index stored for each block. The
+point table associates these indices with the vector norm and scalar
+values required by Equations (15) and (17).
+The same assignment procedure generates the edge codes. For
+each (u, x) ∈𝐸, we encode the direction of e𝑢,𝑥= x−u using 𝐻𝑒and
+the equal-norm rule. The edge payload stores the selected indices,
+the edge norm, and ˆ︁
+𝐴𝐶, together with 𝛿0(x) for ℓ2 search. These
+values evaluate the edge estimate, its weight, and the screening
+test from Section 3. Each payload is attached to the corresponding
+neighbor ID in the SSD node record of u. The point table and SSD
+node records therefore implement the estimates of Section 3.2 while
+preserving 𝐺. An entry graph over sampled points supplies the en-
+try nodes. Algorithm 3 summarizes construction for the requested
+point and edge codes. In point mode, the same algorithm skips edge
+encoding and 𝑄𝜖calibration and stores only vectors and neighbor
+IDs in the SSD node records.
+4.2
+Search Procedure
+We are now ready to describe the complete search procedure of
+CoSearch using the fused scores from Section 3.3. The frontier ca-
+pacity 𝐹≥𝑘controls the search breadth, and we use 𝑊to denote
+the maximum number of concurrent SSD reads. The query first pre-
+pares lookup tables for the point and edge codes, then searches the
+entry graph to obtain entry nodes. For each entry node x, we initial-
+ize its frontier score and the sums 𝑆𝑥, 𝑃𝑥. If a point code is stored, the
+initial score is ˆ︁𝛿𝑝, with 𝑆𝑥= 𝜔𝑝ˆ︁𝛿𝑝and 𝑃𝑥= 𝜔𝑝. Otherwise, we set
+𝑆𝑥= 𝑃𝑥= 0 and initialize its frontier score with the routing score
+computed from its vector stored in the entry graph. This initial score
+is replaced by 𝑆𝑥/𝑃𝑥when the first edge estimate is incorporated
+Algorithm 3: CoSearch index construction
+Input: Dataset 𝑋and existing graph 𝐺= (𝑋, 𝐸)
+Budgets 𝑏𝑝,𝑏𝑒≥0 with at least one positive
+Candidate codebooks from Section 2.3
+Output: Point table and SSD node records
+Entry graph and calibrated tables
+1 Select block partitions and final codebooks as in Section 2.3
+2 Fix 𝐻𝑝, 𝐻𝑒and calibrate the decoded moments
+3 if 𝑏𝑒> 0 then
+4
+Prepare 𝑄𝜖as in Section 3.3
+5 foreach point x ∈𝑋do
+6
+if 𝑏𝑝> 0 then
+7
+Encode x or r𝑜using (11)
+8
+Store its point code and scalar values in the point table
+9 foreach parent u ∈𝑋do
+10
+Create the SSD node record for u
+11
+Store its vector and outgoing neighbor IDs
+12
+if 𝑏𝑒> 0 then
+13
+foreach outgoing neighbor x of u do
+14
+Encode e𝑢,𝑥using (11)
+15
+Store the edge code and scalar values beside the ID of x
+16 Build the entry graph that supplies entry nodes
+17 return the completed index
+before read submission. Using these initial scores, we insert the
+entry nodes into the frontier. As candidates are expanded, we com-
+pute their routing scores from the vectors read from SSD and retain
+the 𝑘candidates with the smallest scores in a separate result set.
+With the initial candidates in place, CoSearch uses later edge
+estimates to revise the order of future reads. Each edge estimate
+incorporated by Algorithm 2 updates the candidate’s score and its
+position in the frontier. A candidate outside the frontier is inserted
+when there is room or its score is smaller than the largest frontier
+score. Insertion into a full frontier removes the candidate with the
+largest score. When a candidate is removed before read submission,
+its accumulated estimates remain available. A later edge estimate
+can therefore improve its score and return it to the frontier. Refine-
+ment ends when its SSD read is submitted, fixing its score. Each
+candidate is submitted at most once.
+These updated scores determine which candidates are read and
+expanded next. CoSearch submits candidates in frontier order, al-
+lowing up to 𝑊concurrent reads. When reads complete, it selects
+the first unexpanded candidate in frontier order whose SSD node
+record has arrived. If no such candidate is available, it waits for a
+read to complete and checks again. Expanding a candidate u com-
+putes its stored vector score, updates the result set, and marks u as
+expanded. Its frontier entry remains until displaced by a better can-
+didate. Each outgoing neighbor whose read has not been submitted
+is then passed to Algorithm 2, and the frontier is updated using
+the resulting score. Following PipeANN [16], SSD reads overlap
+with processing returned SSD node records, and the number of
+concurrent reads can increase up to 𝑊during traversal.
+As traversal proceeds, CoSearch releases the buffers of removed
+candidates whose SSD node records have arrived. A read already
+in progress completes, but its returned SSD node record is dis-
+carded if the candidate has left the frontier. The parent’s buffer is
+released after its neighbors have been processed. CoSearch stops
+7
+
+
+Algorithm 4: CoSearch(q,𝑘, 𝐹,𝑊)
+Input: Index, query q, and result count 𝑘
+Frontier capacity 𝐹≥𝑘and maximum concurrent reads 𝑊
+Output: The 𝑘selected point IDs
+1 Prepare lookup tables and search the entry graph
+2 Initialize entry candidate states and scores as described above
+3 Initialize the frontier and result set
+4 while the frontier contains an unexpanded candidate do
+5
+Submit frontier candidates
+with no read request, allowing up to 𝑊concurrent reads
+6
+Collect completed SSD reads
+7
+if no unexpanded frontier candidate has been read then
+8
+Wait for a read to complete
+9
+continue
+10
+Select the first unexpanded
+frontier candidate u whose SSD node record has arrived
+11
+Score u using its stored vector
+12
+Update the result set and mark u as expanded
+13
+foreach neighbor x of u with no submitted read do
+14
+Refresh 𝜏from the frontier
+15
+if UpdateCandidate(q, u, x,𝜏) = false then
+16
+continue
+17
+Update or insert x, keeping the 𝐹smallest frontier scores
+18
+Release the parent’s buffer
+19 Finish outstanding reads
+20 return point IDs from the result set
+when the frontier contains no unexpanded candidate. It then fin-
+ishes outstanding reads and returns the IDs of the 𝑘best candidates.
+Algorithm 4 summarizes the procedure.
+4.3
+Space and Time Complexity
+We analyze the space and computation required by the preceding
+algorithms. The point table occupies 𝑁𝑏𝑝bytes of memory. Addi-
+tional memory is used by the entry graph, shared tables, resident ID
+mapping and index loading structures, and workspaces of concur-
+rent queries. The mapping and loading structures include memory
+proportional to 𝑁. Setting 𝑏𝑝= 0 removes the point table. On SSD,
+the stored vectors and neighbor IDs require 𝑂(𝑁𝑑+ |𝐸|) space at
+fixed precision, and edge payloads add |𝐸|(𝑏𝑒+ 𝑏𝑠) bytes.
+Constructing this index requires encoding the requested points
+and edges of the given graph. Direct comparison against 𝐽code-
+words in each block costs 𝑂(𝐽𝑑) per encoded vector. After prepar-
+ing the transforms, the total code assignment cost is therefore
+𝑂((𝑁+ |𝐸|)𝐽𝑑), in addition to writing the index. Codebook gener-
+ation and moment calibration are reusable offline computations.
+During search, the query transforms and lookup tables are pre-
+pared once. Each point or edge estimate takes time linear in the
+number of its code blocks, and incorporating an estimate into fu-
+sion takes 𝑂(1) time. Scoring a stored vector takes 𝑂(𝑑) time, while
+an insertion or score update in the ordered frontier takes at most
+𝑂(𝐹) time. The total query work therefore depends on the points
+and edges examined during traversal. The I/O cost depends on the
+number and sizes of the SSD node records read, with each candidate
+read at most once.
+5
+EXPERIMENTS
+We use a server with two Intel Xeon Platinum 8276L processors
+(56 physical cores and 112 hardware threads), 754 GiB of DRAM,
+an 8 TB GM9000 NVMe SSD, and Ubuntu 22.04.5. We build indexes
+with multiple threads and, following the single-query setting of
+ANN-Benchmarks [4], run all searches with one query thread. Ev-
+ery method has a 64 GiB peak search memory limit. We evaluate
+normalized cosine search on all four datasets.
+5.1
+Experimental Setup
+Table 1 summarizes our four evaluation datasets. We compare with
+DiskANN, PipeANN, Starling, AlayaLaser, and RaBitQ-SSD [8, 16,
+32, 37, 39]. All SSD-resident base graphs use maximum out-degree
+64 and construction list size 200. Other settings follow the papers
+or released implementations. The details are as follows.
+•
+DiskANN. We use PQ and native disk search with beam width
+8 and no node cache.
+•
+PipeANN. We use PQ and pipelined search. Its sampled entry
+graph uses a 1% sample, maximum out-degree 32, construction
+list size 64, 𝛼= 1.2, and search list size 10. Beam width is 32,
+except 8 on Turing1B.
+•
+Starling. We report Starling on MS MARCO and DataCompDR
+because constructing its two 1B indexes exceeds the available
+memory. On the high-dimensional datasets, we use 128-byte PQ
+and an 8-KiB page so that each node fits in one page.
+•
+AlayaLaser. We use PCA256 with 500 candidate entry points.
+Its code requires at least 128 dimensions, excluding DEEP1B
+and Turing1B, and its configuration is fixed across the high-
+dimensional code-budget groups.
+•
+RaBitQ-SSD. We use 16-byte binary prefixes on DEEP1B and
+Turing1B and 64- and 128-byte prefixes on MS MARCO and
+DataCompDR, plus 12 bytes of scoring factors and separate 4-
+byte IDs. We show the low-dimensional 16-byte prefixes in the
+corresponding 16-byte group.
+•
+DiskANN/PipeANN + CoSearch. Conversion preserves each
+source graph’s adjacency, neighbor order, and external IDs. Both
+converted indexes use CoSearch, so each comparison with its
+source baseline fixes topology. Following PipeANN, CoSearch
+overlaps computation with up to 𝑊= 32 SSD reads per query.
+Fusion and multi-parent updates are enabled, with at most three
+edge estimates per candidate. The entry graph uses 10,000 points,
+maximum out-degree 64, construction list size 128, and 𝛼= 1.2.
+Edge-screening confidence is 1 −𝜖= 0.95.
+Code budgets and measurement protocol. We report query
+throughput in queries per second (QPS), random I/Os per query, and
+peak search resident set size (RSS). Random I/Os count transitions
+between noncontiguous read ranges submitted by a query. The res-
+ident point-code budget 𝑏𝑝includes auxiliary scalars and matches
+the DiskANN/PipeANN PQ bytes per vector. We test 𝑏𝑝∈{16, 32}
+on DEEP1B and Turing1B and 𝑏𝑝∈{32, 64, 128} on MS MARCO
+and DataCompDR. Unless otherwise specified, CoSearch uses fused
+mode and an edge-code budget 𝑏𝑒of 16 bytes on DEEP1B, 16
+bytes on Turing1B, 64 bytes on MS MARCO, and 96 bytes on Dat-
+aCompDR. When edge estimates are enabled, CoSearch stores SSD-
+resident vector coordinates in INT16 together with the correspond-
+ing edge codes. After including the edge codes and 4-KiB alignment,
+8
+
+
+Table 1: Dataset statistics.
+Dataset
+#Vectors
+𝑑
+#Queries
+Size (GiB)
+DEEP1B
+1B
+96
+10,000
+357.6
+Turing1B
+1B
+100
+1,000
+372.5
+MS MARCO
+113.5M
+1024
+1,677
+433.0
+DataCompDR
+100M
+1536
+10,000
+572.2
+the resulting records occupy at least as many 4-KiB blocks per node
+as the corresponding DiskANN or PipeANN records on all four
+datasets. Each configuration is warmed up before measurement.
+5.2
+Estimator Accuracy and Fusion
+We compare with ExRaBitQ [12], EDEN [35], BlockQuant [3], and
+TurboQuant [41]. Comparisons use matched total bytes per vector,
+including scalar values. In Table 2, bits/dim counts code bits only,
+whereas 𝑏𝑝includes the scalar. We compute the mean of the dataset
+vectors and subtract it from the data vectors before encoding. We
+restore each query’s inner product with this mean when evaluating
+the estimates and measure root mean squared error (RMSE) against
+cosine distances between the original data vectors and queries. We
+report mean RMSE over five trials. Full-dimensional encoders share
+the primary random orthogonal transform in each trial. We evaluate
+EDEN with coordinate subsampling before and after this transform.
+The latter uses an independent mask and a lower-dimensional ran-
+dom orthogonal transform. TurboQuant uses an additional inde-
+pendent Gaussian residual sketch. We use the official ExRaBitQ
+implementation and the official EDEN scalar quantizer, with EDEN
+adjusted to each byte budget. We implement BlockQuant and Tur-
+boQuant following their papers. Table 2 isolates estimator accuracy
+under this common centered protocol. The search experiments in-
+stead use the point estimators in Section 3.2, including their runtime
+treatment of the dataset mean.
+Table 2 compares our point estimates with the evaluated baseline
+having the lowest RMSE for each dataset, budget, and pair group.
+CoSearch achieves the lowest mean RMSE in 19 of the 20 settings
+across all three groups of query–vector pairs. Reductions reach
+15–26% below 0.7 bit per coordinate and 6–12% near one bit. The
+largest gains therefore occur at small byte budgets.
+We next evaluate fusion using the point and edge estimates
+defined in Section 3.2. Table 3 reports their errors before edge
+screening. For each query, we use candidates among the exact 100
+nearest neighbors that have at least eight parents in the graph. We
+select eight parents for each candidate using a fixed hash of their
+IDs. Here E𝑚combines 𝑚edge estimates, and P+E𝑚adds one point
+estimate using inverse variance weights. On DEEP1B at 32 bytes,
+one parent lowers RMSE by 13.6% relative to the point estimate and
+eight lower it by 41.5%. Using eight parents reduces RMSE by 26.0%
+on Turing1B at 32 bytes and 41.8% on MS MARCO at 128 bytes.
+These results show that edge estimates can provide complementary
+information to point estimates.
+5.3
+Search under Resident-Code Budgets
+Figure 2 compares search under smaller and standard resident-code
+budgets. Comparisons between CoSearch and its corresponding
+DiskANN or PipeANN baseline use the same source graph and
+Table 2: Mean RMSE reduction (%) of point estimates relative
+to the most accurate evaluated estimator under the same
+total byte budget. Random uses random query–data pairs.
+Top-10 and Top-100 use the corresponding exact nearest
+neighbors. Positive values favor CoSearch. Bits/dim counts
+code bits per coordinate.
+Dataset
+𝑏𝑝(B)
+bits/dim
+Random
+Top-10
+Top-100
+DEEP1B
+16
+1.00
++8.8
++6.4
++5.9
+DEEP1B
+28
+2.00
++2.5
++1.3
++1.2
+DEEP1B
+32
+2.33
+−2.8
+−3.3
+−3.3
+Turing1B
+11
+0.56
++19.4
++22.6
++24.0
+Turing1B
+16
+0.96
++11.1
++11.5
++11.9
+Turing1B
+17
+1.04
++10.8
++10.0
++10.3
+Turing1B
+29
+2.00
++5.6
++5.0
++5.2
+Turing1B
+32
+2.24
++12.0
++12.1
++11.7
+Turing1B
+33
+2.32
++12.8
++12.8
++12.6
+MS MARCO
+32
+0.22
++20.4
++26.2
++24.4
+MS MARCO
+64
+0.47
++18.3
++25.2
++22.5
+MS MARCO
+68
+0.50
++19.8
++14.5
++16.3
+MS MARCO
+128
+0.97
++10.6
++11.2
++10.7
+MS MARCO
+132
+1.00
++9.6
++8.5
++9.4
+DataCompDR
+32
+0.15
++21.0
++26.4
++25.0
+DataCompDR
+64
+0.31
++20.0
++25.0
++24.2
+DataCompDR
+68
+0.33
++19.7
++14.9
++16.5
+DataCompDR
+100
+0.50
++19.2
++15.1
++16.2
+DataCompDR
+128
+0.65
++18.6
++22.3
++21.3
+DataCompDR
+196
+1.00
++8.3
++7.8
++7.6
+Table 3: Fusion RMSE (×102) on exact ranks 1–100 with eight
+available graph parents. E𝑚combines 𝑚edge estimates.
+P+E𝑚additionally includes one point estimate.
+RMSE (×102)
+Dataset
+𝑏𝑝(B)
+Point
+E1
+P+E1
+P+E2
+P+E4
+P+E8
+E8
+DEEP1B
+16
+3.84
+2.66
+2.18
+1.71
+1.32
+1.03
+1.07
+DEEP1B
+32
+1.47
+2.66
+1.27
+1.15
+1.00
+0.86
+1.07
+Turing1B
+16
+4.58
+4.06
+3.04
+2.54
+2.11
+1.81
+1.93
+Turing1B
+32
+1.92
+4.06
+1.72
+1.61
+1.50
+1.42
+1.93
+MS MARCO
+32
+5.31
+2.65
+2.38
+1.84
+1.47
+1.23
+1.25
+MS MARCO
+128
+1.82
+2.65
+1.50
+1.33
+1.18
+1.06
+1.25
+DataCompDR
+32
+3.44
+2.31
+1.94
+1.70
+1.54
+1.45
+1.49
+DataCompDR
+64
+2.14
+2.31
+1.59
+1.51
+1.44
+1.40
+1.49
+DataCompDR
+128
+1.25
+2.31
+1.13
+1.15
+1.21
+1.26
+1.49
+resident point-code budget. At the standard matched point-code
+budgets of 32 bytes on DEEP1B and Turing1B and 128 bytes on
+MS MARCO and DataCompDR, CoSearch reduces random I/Os by
+15–74% relative to PipeANN at 95% recall for 𝑘= 100. For 𝑘= 10 at
+98% recall, it provides 34–56% higher QPS. The curves also compare
+CoSearch with DiskANN, Starling, AlayaLaser, and RaBitQ-SSD.
+Table 6 reports edge mode, which uses no point codes in memory.
+At 95% recall for 𝑘= 100, CoSearch delivers about twice PipeANN’s
+geometric-mean QPS while reducing peak search RSS by 60–88%.
+Adding the standard matched point codes reduces random I/Os by
+19–26% relative to edge mode across all four datasets.
+9
+
+
+20
+40
+60
+80
+100
+Recall (%)
+20
+50
+100
+200
+500
+1k
+2k
+QPS
+DEEP1B, 16 B, k = 100
+20
+40
+60
+80
+100
+Recall (%)
+20
+50
+100
+200
+500
+1k
+2k
+Turing1B, 16 B, k = 100
+40
+60
+80
+100
+Recall (%)
+10
+20
+50
+100
+200
+500
+1k
+MS MARCO, 64 B, k = 100
+20
+40
+60
+80
+100
+Recall (%)
+10
+20
+50
+100
+200
+500
+1k
+DataCompDR, 64 B, k = 100
+20
+40
+60
+80
+100
+Recall (%)
+20
+50
+100
+200
+500
+1k
+2k
+5k
+Random I/Os per query
+DEEP1B, 16 B, k = 100
+20
+40
+60
+80
+100
+Recall (%)
+20
+50
+100
+200
+500
+1k
+2k
+5k
+Turing1B, 16 B, k = 100
+40
+60
+80
+100
+Recall (%)
+100
+200
+500
+1k
+2k
+MS MARCO, 64 B, k = 100
+20
+40
+60
+80
+100
+Recall (%)
+100
+200
+500
+1k
+2k
+DataCompDR, 64 B, k = 100
+20
+40
+60
+80
+100
+Recall (%)
+20
+50
+100
+200
+500
+1k
+2k
+QPS
+DEEP1B, 32 B, k = 100
+20
+40
+60
+80
+100
+Recall (%)
+20
+50
+100
+200
+500
+1k
+2k
+Turing1B, 32 B, k = 100
+40
+60
+80
+100
+Recall (%)
+10
+20
+50
+100
+200
+500
+1k
+MS MARCO, 128 B, k = 100
+20
+40
+60
+80
+100
+Recall (%)
+10
+20
+50
+100
+200
+500
+1k
+DataCompDR, 128 B, k = 100
+20
+40
+60
+80
+100
+Recall (%)
+20
+50
+100
+200
+500
+1k
+2k
+5k
+Random I/Os per query
+DEEP1B, 32 B, k = 100
+20
+40
+60
+80
+100
+Recall (%)
+20
+50
+100
+200
+500
+1k
+2k
+5k
+Turing1B, 32 B, k = 100
+40
+60
+80
+100
+Recall (%)
+100
+200
+500
+1k
+2k
+MS MARCO, 128 B, k = 100
+20
+40
+60
+80
+100
+Recall (%)
+100
+200
+500
+1k
+2k
+DataCompDR, 128 B, k = 100
+20
+40
+60
+80
+100
+Recall (%)
+20
+50
+100
+200
+500
+1k
+2k
+QPS
+DEEP1B, 16 B, k = 10
+20
+40
+60
+80
+100
+Recall (%)
+50
+100
+200
+500
+1k
+2k
+Turing1B, 16 B, k = 10
+40
+60
+80
+100
+Recall (%)
+20
+50
+100
+200
+500
+1k
+2k
+MS MARCO, 64 B, k = 10
+20
+40
+60
+80
+100
+Recall (%)
+20
+50
+100
+200
+500
+1k
+2k
+DataCompDR, 64 B, k = 10
+20
+40
+60
+80
+100
+Recall (%)
+50
+100
+200
+500
+1k
+2k
+QPS
+DEEP1B, 32 B, k = 10
+20
+40
+60
+80
+100
+Recall (%)
+50
+100
+200
+500
+1k
+Turing1B, 32 B, k = 10
+40
+60
+80
+100
+Recall (%)
+10
+20
+50
+100
+200
+500
+1k
+2k
+MS MARCO, 128 B, k = 10
+20
+40
+60
+80
+100
+Recall (%)
+10
+20
+50
+100
+200
+500
+1k
+2k
+DataCompDR, 128 B, k = 10
+DiskANN
+PipeANN
+DiskANN + CoSearch
+PipeANN + CoSearch
+Starling
+RaBitQ-SSD
+AlayaLaser
+Figure 2: Search performance. 𝐵denotes the resident point-code length and the binary-prefix length for RaBitQ-SSD.
+Figure 3 further shows the memory tradeoff from shorter point
+codes. Reducing the point-code budget from 32 to 16 bytes on
+DEEP1B and Turing1B and from 128 to 32 bytes on MS MARCO
+and DataCompDR reduces CoSearch peak search RSS from 51.1 to
+36.2 GiB, 51.0 to 36.1 GiB, 16.1 to 6.0 GiB, and 14.5 to 5.5 GiB, respec-
+tively. On MS MARCO and DataCompDR, Starling with PQ128 uses
+21.5–22.0 GiB, and AlayaLaser uses about 48 GiB. Tables 4 and 5
+report the indexes’ conversion cost and SSD footprint.
+10
+
+
+16 B
+32 B
+0
+10
+20
+30
+40
+50
+Peak search RSS (GiB)
+DEEP1B
+16 B
+32 B
+0
+10
+20
+30
+40
+50
+60
+Turing1B
+32 B
+64 B
+128 B
+0
+10
+20
+30
+40
+50
+MS MARCO
+32 B
+64 B
+128 B
+0
+10
+20
+30
+40
+50
+DataCompDR
+DiskANN
+Starling
+PipeANN
+RaBitQ-SSD
+DiskANN + CoSearch
+AlayaLaser
+PipeANN + CoSearch
+PipeANN mapping/load overhead
+Figure 3: Peak search RSS for 𝑘= 100. Starling uses PQ128. AlayaLaser uses PCA256 and is shown in the 128-byte groups.
+RaBitQ-SSD uses 16-, 64-, and 128-byte prefixes in the corresponding groups. Hatching marks PipeANN mapping and loading
+overhead. CoSearch uses the same PipeANN-derived search runtime, so its bars include this overhead.
+60
+70
+80
+90
+100
+Recall (%)
+200
+500
+1k
+Random I/Os per query
+DEEP1B, k = 100
+60
+70
+80
+90
+100
+Recall (%)
+100
+200
+500
+1k
+QPS
+DEEP1B, k = 100
+70
+80
+90
+100
+Recall (%)
+200
+500
+1k
+Random I/Os per query
+DataCompDR, k = 100
+70
+80
+90
+100
+Recall (%)
+100
+200
+500
+QPS
+DataCompDR, k = 100
+DEEP1B be = 2
+DEEP1B be = 8
+DEEP1B be = 16
+DataCompDR be = 24
+DataCompDR be = 48
+DataCompDR be = 96
+Figure 4: Edge-code budgets for 𝑘= 100 on DiskANN graphs. Point codes use 32 bytes on DEEP1B and 128 bytes on DataCompDR.
+60
+80
+100
+Recall (%)
+100
+200
+500
+1k
+QPS
+DEEP1B
+60
+70
+80
+90
+100
+Recall (%)
+100
+200
+500
+1k
+Turing1B
+70
+80
+90
+100
+Recall (%)
+100
+200
+500
+1k
+MS MARCO
+60
+70
+80
+90
+100
+Recall (%)
+100
+200
+500
+1k
+DataCompDR
+PipeANN
+CoSearch point mode
+k = 10
+k = 100
+Figure 5: PQ vs. CoSearch point mode. Point codes use 32 bytes on DEEP1B and Turing1B and 128 bytes on MS MARCO and
+DataCompDR. CoSearch point mode uses data-independent codebooks and reads FP32 vectors from SSD.
+Table 4: Graph build and CoSearch conversion time in hours
+for the DiskANN and PipeANN source-index paths.
+DiskANN path
+PipeANN path
+Dataset
+Build
+Convert
+Build
+Convert
+DEEP1B
+22.65
+11.09
+39.53
+11.21
+Turing1B
+26.28
+13.46
+35.88
+15.09
+MS MARCO
+12.55
+5.63
+15.01
+5.88
+DataCompDR
+16.56
+11.48
+38.05
+11.05
+Table 5: SSD index size (GiB). The edge-code budget is
+adjustable. Point mode adds no edge-code storage.
+DiskANN path
+PipeANN path
+Dataset
+𝑏𝑒(B)
+DiskANN
+CoSearch
+PipeANN
+CoSearch
+DEEP1B
+16
+665.6
+1925.5
+678.3
+1918.7
+Turing1B
+16
+699.1
+1920.9
+678.6
+1914.8
+MS MARCO
+64
+879.6
+879.0
+879.6
+878.5
+DataCompDR
+96
+774.9
+1107.8
+774.9
+1051.8
+11
+
+
+Table 6: CoSearch edge mode on PipeANN graphs at 95% recall
+for 𝑘= 100. PipeANN uses its standard 32-byte PQ on DEEP1B
+and Turing1B and 128-byte PQ on MS MARCO and DataCom-
+pDR. Peak search RSS reports PipeANN/CoSearch in GiB, and
+QPS is relative to PipeANN. Random I/O reduction is mea-
+sured after enabling the standard 32- or 128-byte point codes.
+Dataset
+RSS
+QPS / PipeANN
+Random I/O reduction (%)
+DEEP1B
+52.88 / 21.25
+2.16
+24.1
+Turing1B
+54.84 / 21.24
+1.89
+26.2
+MS MARCO
+20.50 / 2.59
+1.23
+22.7
+DataCompDR
+20.20 / 2.52
+2.39
+19.2
+Table 7: SSD (GiB)–performance tradeoff at 95% recall for
+𝑘= 100. CoSearch uses DiskANN source graphs. Best is the
+higher-QPS result of DiskANN and PipeANN.
+Dataset
+𝑏𝑒(B)
+Best SSD
+CoSearch
+QPS ratio
+DEEP1B
+8
+678.3
+1315.6
+1.68×
+16
+678.3
+1925.5
+2.23×
+DataCompDR
+48
+774.9
+772.4
+2.48×
+96
+774.9
+1107.8
+2.63×
+5.4
+Ablation Studies
+Figure 4 varies 𝑏𝑒on DiskANN graphs with fixed point codes and
+𝑘= 100. On DEEP1B at 95% recall, increasing 𝑏𝑒from 2 to 8 im-
+proves QPS by 75% and reduces random I/Os by 24%. At 16 bytes, the
+gains over 2 bytes reach 132% and 39%. On DataCompDR, moving
+from 24 to 48 bytes improves QPS by 14% and reduces random I/Os
+by 13%. At 96 bytes, these gains reach 21% and 31%, respectively.
+Larger edge-code budgets therefore improve read selection.
+Table 7 compares each CoSearch configuration with the best
+baseline. On DEEP1B, reducing 𝑏𝑒from 16 to 8 bytes reduces the
+SSD index size by 31.7% while retaining 1.68× the best baseline’s
+QPS. On DataCompDR, 𝑏𝑒= 48 yields a slightly smaller SSD index
+than the best baseline and reaches 2.48× its QPS. Figure 5 isolates
+the point estimator. CoSearch uses reusable codebooks generated
+independently of the indexed dataset while retaining the PipeANN
+graph, FP32 SSD vectors, and search procedure. Without dataset-
+specific training, CoSearch point mode remains competitive with
+PipeANN’s trained PQ in several operating ranges.
+6
+RELATED WORK
+Graph-based ANNS organizes vectors in sparse proximity graphs
+and searches by repeatedly expanding promising candidates [10, 27].
+Recent database research improves graph construction and orga-
+nization [11, 20, 26, 29, 36, 40], accelerates distance evaluation and
+adapts search to query difficulty [1, 5, 7, 13, 15], and addresses query
+distribution shifts and dynamic updates [6, 17, 21, 25]. Projection-
+based routing also reduces unnecessary exact comparisons [22–24].
+In this paper, we focus on SSD-based graph search, where tra-
+versal must account for the cost of reading records from storage.
+DiskANN stores full vectors and graph records on SSD while re-
+taining compressed point codes in memory to guide traversal [32].
+FreshDiskANN extends this design to streaming workloads, sup-
+porting concurrent insertions, deletions, and searches [31]. Pi-
+peANN overlaps computation and I/O through an asynchronous
+pipeline, improving I/O utilization while retaining resident point
+codes for routing [16]. DiskANN++ and Starling shorten naviga-
+tion paths through query-sensitive entry selection and auxiliary
+memory graphs, respectively, and improve disk locality through
+graph reordering and page or block search [28, 37]. OctopusANN
+combines navigation, layout, and scheduling optimizations [19]. In
+these systems, choosing the next records to read still relies on the
+available distance estimates.
+To reduce the memory required by routing codes, LM-DiskANN
+and AiSAQ store neighbors’ compressed codes with their par-
+ent records instead of retaining the complete code array in mem-
+ory [30, 33]. LM-DiskANN also supports dynamic maintenance,
+while AiSAQ studies rapid index switching and billion-scale re-
+trieval. Loading neighbor codes with a parent allows search with
+little resident routing data, at the cost of additional SSD space. This
+storage overhead depends on the graph degree and the length of
+the duplicated codes. However, copies of a fixed candidate code still
+describe the same vector in the same way. Encountering that code
+through another parent therefore repeats the same estimate.
+Other systems target computation and data movement costs.
+AlayaLaser uses principal component analysis and vectorized neigh-
+bor layouts to accelerate high-dimensional SSD search, with effec-
+tiveness sensitive to query distribution shifts [8]. Beyond CPU-
+only execution, FusionANNS uses CPU/GPU cooperative filter-
+ing and reranking to reduce data movement among CPUs, GPUs,
+and SSDs [34]. FlashANNS overlaps GPU graph traversal and SSD
+accesses through a GPU-driven asynchronous I/O pipeline [38].
+RaBitQ-SSD [39] combines IVF-based candidate selection, split Ra-
+BitQ codes, and pipelined I/O for SSD-resident vector search. A
+configurable code prefix remains in memory and supports distance
+estimation and candidate pruning.
+7
+CONCLUSION
+We studied cooperative estimation for memory-efficient SSD graph
+search. To combine information from memory and SSD, we intro-
+duced CoEst to calibrate point and edge estimates and CoSearch
+to fuse them before issuing reads. This cooperation allows edge
+information to compensate for shorter or absent point codes, reduc-
+ing the memory needed to guide search. Experiments on four large
+datasets show that CoSearch reduces random I/Os at matched stan-
+dard point-code budgets and exceeds PipeANN’s QPS with 60–88%
+lower peak search RSS in edge mode.
+AI DECLARATION
+We used LLMs for writing and coding assistance. The authors re-
+viewed the outputs and take full responsibility for the final work.
+REFERENCES
+[1] Cecilia Aguerrebere, Ishwar Singh Bhati, Mark Hildebrand, Mariano Tepper,
+and Theodore Willke. 2023.
+Similarity Search in the Blink of an Eye with
+Compressed Indices.
+Proceedings of the VLDB Endowment 16, 11 (2023),
+3433–3446. https://doi.org/10.14778/3611479.3611537
+[2] A. C. Aitken. 1936.
+IV.—On Least Squares and Linear Combination of
+Observations. Proceedings of the Royal Society of Edinburgh 55 (1936), 42–48.
+https://doi.org/10.1017/S0370164600014346
+12
+
+
+[3] Heesang Ann, Joongkyu Lee, and Min-hwan Oh. 2026. Block-Sphere Vector
+Quantization. arXiv:2605.19972 [cs.LG] https://arxiv.org/abs/2605.19972
+[4] Martin Aumueller, Erik Bernhardsson, and Alexander Faithfull. 2026. ANN-
+Benchmarks: Benchmarks for Single Queries.
+https://ann-benchmarks.com/
+Accessed: 2026-11-01.
+[5] Manos Chatzakis, Yannis Papakonstantinou, and Themis Palpanas. 2025.
+DARTH: Declarative Recall Through Early Termination for Approximate
+Nearest Neighbor Search. Proceedings of the ACM on Management of Data 3,
+4, Article 242 (2025), 26 pages. https://doi.org/10.1145/3749160
+[6] Meng Chen, Kai Zhang, Zhenying He, Yinan Jing, and X. Sean Wang. 2024.
+RoarGraph: A Projected Bipartite Graph for Efficient Cross-Modal Approximate
+Nearest Neighbor Search. Proceedings of the VLDB Endowment 17, 11 (2024),
+2735–2749. https://doi.org/10.14778/3681954.3681959
+[7] Patrick H. Chen, Wei-Cheng Chang, Jyun-Yu Jiang, Hsiang-Fu Yu, Inderjit S.
+Dhillon, and Cho-Jui Hsieh. 2023. FINGER: Fast Inference for Graph-based
+Approximate Nearest Neighbor Search. In Proceedings of the ACM Web
+Conference 2023. Association for Computing Machinery, New York, NY, USA,
+3225–3235. https://doi.org/10.1145/3543507.3583318
+[8] Weijian Chen, Haotian Liu, Yangshen Deng, Long Xiang, Liang Huang, and Bo
+Tang. 2026. Efficient Index Layout and Search Strategy for Large-scale High-
+dimensional Vector Similarity Search. Proceedings of the ACM on Management
+of Data 4, 3, Article 168 (2026), 27 pages. https://doi.org/10.1145/3802045
+[9] CoSearch Authors. 2026.
+CoSearch Technical Appendix.
+https:
+//github.com/KejingLu-810/CoSearch/blob/main/CoSearch_appendix.pdf
+[10] Cong Fu, Chao Xiang, Changxu Wang, and Deng Cai. 2019.
+Fast Ap-
+proximate Nearest Neighbor Search With The Navigating Spreading-
+out Graph.
+Proceedings of the VLDB Endowment 12, 5 (2019), 461–474.
+https://doi.org/10.14778/3303753.3303754
+[11] Yujian Fu, Cheng Chen, Yao Chen, Weng-Fai Wong, and Bingsheng He. 2025.
+Vista: Vector Indexing and Search for Large-Scale Imbalanced Datasets. In 2025
+IEEE 41st International Conference on Data Engineering (ICDE). IEEE, 543–556.
+https://doi.org/10.1109/ICDE65448.2025.00047
+[12] Jianyang Gao, Yutong Gou, Yuexuan Xu, Yongyi Yang, Cheng Long, and
+Raymond Chi-Wing Wong. 2025.
+Practical and Asymptotically Optimal
+Quantization of High-Dimensional Vectors in Euclidean Space for Approximate
+Nearest Neighbor Search. Proceedings of the ACM on Management of Data 3,
+3, Article 202 (2025), 26 pages. https://doi.org/10.1145/3725413
+[13] Jianyang Gao and Cheng Long. 2023. High-Dimensional Approximate Nearest
+Neighbor Search: with Reliable and Efficient Distance Comparison Operations.
+Proceedings of the ACM on Management of Data 1, 2, Article 137 (2023), 27 pages.
+https://doi.org/10.1145/3589282
+[14] Jianyang Gao and Cheng Long. 2024. RaBitQ: Quantizing High-Dimensional
+Vectors with a Theoretical Error Bound for Approximate Nearest Neighbor
+Search. Proceedings of the ACM on Management of Data 2, 3, Article 167 (2024),
+27 pages. https://doi.org/10.1145/3654970
+[15] Yutong Gou, Jianyang Gao, Yuexuan Xu, and Cheng Long. 2025. SymphonyQG:
+Towards Symphonious Integration of Quantization and Graph for Approximate
+Nearest Neighbor Search. Proceedings of the ACM on Management of Data 3,
+1, Article 80 (2025), 26 pages. https://doi.org/10.1145/3709730
+[16] Hao Guo and Youyou Lu. 2025.
+Achieving Low-Latency Graph-
+Based Vector Search via Aligning Best-First Search Algorithm with
+SSD. In 19th USENIX Symposium on Operating Systems Design and
+Implementation (OSDI 25). USENIX Association, Boston, MA, 171–186.
+https://www.usenix.org/conference/osdi25/presentation/guo
+[17] Zhiyuan Hua, Qiji Mo, Zebin Yao, Lixiao Cui, Xiaoguang Liu, Gang Wang, Zijing
+Wei, Xinyu Liu, Tianxiao Tang, Shaozhi Liu, and Lin Qu. 2025. Dynamically
+Detect and Fix Hardness for Efficient Approximate Nearest Neighbor Search.
+Proceedings of the ACM on Management of Data 3, 6, Article 318 (2025), 28 pages.
+https://doi.org/10.1145/3769783
+[18] Hervé Jégou, Matthijs Douze, and Cordelia Schmid. 2011. Product Quantization
+for Nearest Neighbor Search. IEEE Transactions on Pattern Analysis and Machine
+Intelligence 33, 1 (2011), 117–128. https://doi.org/10.1109/TPAMI.2010.57
+[19] Liang Li, Shufeng Gong, Yanan Yang, Yiduo Wang, and Jie Wu. 2026.
+I/O
+Optimizations for Graph-Based Disk-Resident Approximate Nearest Neighbor
+Search: A Design Space Exploration. Proceedings of the VLDB Endowment 19,
+7 (2026), 1484–1498. https://doi.org/10.14778/3801059.3801064
+[20] Zhonggen Li, Xiangyu Ke, Yifan Zhu, Bocheng Yu, Baihua Zheng, and Yunjun
+Gao. 2025.
+Scalable Graph Indexing using GPUs for Approximate Nearest
+Neighbor Search. Proceedings of the ACM on Management of Data 3, 6, Article
+360 (2025), 27 pages. https://doi.org/10.1145/3769825
+[21] Dawei Liu, Bolong Zheng, Ziyang Yue, Fuhao Ruan, Xiaofang Zhou, and
+Christian S. Jensen. 2025.
+Wolverine: Highly Efficient Monotonic Search
+Path Repair for Graph-Based ANN Index Updates. Proceedings of the VLDB
+Endowment 18, 7 (2025), 2268–2280. https://doi.org/10.14778/3734839.3734860
+[22] Kejing Lu, Zhenpeng Pan, Yoshiharu Ishikawa, Chuan Xiao, and Jianbin Qin.
+2026. Approximate Nearest Neighbor Search for Modern AI: A Projection-
+Augmented Graph Approach. In Proceedings of the 43rd International Conference
+on Machine Learning (Proceedings of Machine Learning Research), Vol. 306. PMLR,
+81405–81430. https://proceedings.mlr.press/v306/lu26y.html
+[23] Kejing Lu, Chuan Xiao, and Yoshiharu Ishikawa. 2024.
+Probabilistic
+Routing for Graph-Based Approximate Nearest Neighbor Search. In Pro-
+ceedings of the 41st International Conference on Machine Learning (Pro-
+ceedings of Machine Learning Research), Vol. 235. PMLR, 33177–33195.
+https://proceedings.mlr.press/v235/lu24l.html
+[24] Kejing Lu, Chuan Xiao, and Yoshiharu Ishikawa. 2026. Probabilistic Kernel
+Function for Fast Angle Testing. In International Conference on Learning
+Representations. 133320–133342. https://proceedings.iclr.cc/paper_files/paper/
+2026/hash/d7df683136b06837c9822592c05a9c7c-Abstract-Conference.html
+[25] Ruiyao Ma, Yifan Zhu, Baihua Zheng, Lu Chen, Congcong Ge, and Yunjun
+Gao. 2024. GTI: Graph-Based Tree Index with Logarithm Updates for Nearest
+Neighbor Search in High-Dimensional Spaces.
+Proceedings of the VLDB
+Endowment 18, 4 (2024), 986–999. https://doi.org/10.14778/3717755.3717760
+[26] Xinran Ma, Zhaoqi Zhou, Chuan Zhou, Zaijiu Shang, Guoliang Li, and Zhiming
+Ma. 2026. Sparse Neighborhood Graph-Based Approximate Nearest Neighbor
+Search Revisited: Theoretical Analysis and Optimization. Proceedings of the VLDB
+Endowment 19, 10 (2026), 2817–2830. https://doi.org/10.14778/3828612.3828634
+[27] Yury A. Malkov and Dmitry A. Yashunin. 2020. Efficient and Robust Approximate
+Nearest Neighbor Search Using Hierarchical Navigable Small World Graphs.
+IEEE Transactions on Pattern Analysis and Machine Intelligence 42, 4 (2020),
+824–836. https://doi.org/10.1109/TPAMI.2018.2889473
+[28] Jiongkang Ni, Xiaoliang Xu, Yuxiang Wang, Can Li, Jiajie Yao, Shihai Xiao,
+and Xuecang Zhang. 2023.
+DiskANN++: Efficient Page-based Search over
+Isomorphic Mapped Graph Index using Query-sensitivity Entry Vertex.
+arXiv:2310.00402 [cs.IR] https://arxiv.org/abs/2310.00402
+[29] Hiroyuki Ootomo, Akira Naruse, Corey Nolet, Ray Wang, Tamas Feher,
+and Yong Wang. 2024.
+CAGRA: Highly Parallel Graph Construction
+and Approximate Nearest Neighbor Search for GPUs. In 2024 IEEE 40th
+International Conference on Data Engineering (ICDE). IEEE, 4236–4247.
+https://doi.org/10.1109/ICDE60146.2024.00323
+[30] Yu Pan, Jianxin Sun, and Hongfeng Yu. 2023.
+LM-DiskANN: Low Mem-
+ory Footprint in Disk-Native Dynamic Graph-Based ANN Indexing. In
+2023 IEEE International Conference on Big Data (BigData). IEEE, 5987–5996.
+https://doi.org/10.1109/BigData59044.2023.10386517
+[31] Aditi Singh, Suhas Jayaram Subramanya, Ravishankar Krishnaswamy, and
+Harsha Vardhan Simhadri. 2021. FreshDiskANN: A Fast and Accurate Graph-
+Based ANN Index for Streaming Similarity Search. arXiv:2105.09613 [cs.IR]
+https://arxiv.org/abs/2105.09613
+[32] Suhas Jayaram Subramanya, Devvrit, Rohan Kadekodi, Ravishankar Krish-
+naswamy, and Harsha Vardhan Simhadri. 2019.
+DiskANN: Fast Accurate
+Billion-point Nearest Neighbor Search on a Single Node. In Advances in Neural
+Information Processing Systems, Vol. 32. Curran Associates, Inc., Red Hook, NY,
+USA, 13766–13776. https://dl.acm.org/doi/abs/10.5555/3454287.3455520
+[33] Kento Tatsuno, Daisuke Miyashita, Taiga Ikeda, Kiyoshi Ishiyama, Kazunari
+Sumiyoshi, and Jun Deguchi. 2024. AiSAQ: All-in-Storage ANNS with Product
+Quantization for DRAM-free Information Retrieval. arXiv:2404.06004 [cs.IR]
+https://arxiv.org/abs/2404.06004
+[34] Bing Tian, Haikun Liu, Yuhang Tang, Shihai Xiao, Zhuohui Duan, Xiaofei
+Liao, Hai Jin, Xuecang Zhang, Junhua Zhu, and Yu Zhang. 2025. Towards
+High-throughput and Low-latency Billion-scale Vector Search via CPU/GPU
+Collaborative Filtering and Re-ranking. In 23rd USENIX Conference on File and
+Storage Technologies (FAST 25). USENIX Association, Santa Clara, CA, 171–185.
+https://www.usenix.org/conference/fast25/presentation/tian-bing
+[35] Shay Vargaftik, Ran Ben Basat, Amit Portnoy, Gal Mendelson, Yaniv Ben
+Itzhak, and Michael Mitzenmacher. 2022.
+EDEN: Communication-Efficient
+and Robust Distributed Mean Estimation for Federated Learning. In Pro-
+ceedings of the 39th International Conference on Machine Learning (Pro-
+ceedings of Machine Learning Research), Vol. 162. PMLR, 21984–22014.
+https://proceedings.mlr.press/v162/vargaftik22a.html
+[36] Hongya Wang, Wenlong Wu, Cong Luo, Aobei Bian, Chunguang Meng, Yishuo
+Wu, and Ji Sun. 2025. Boosting Accuracy and Efficiency for Vector Retrieval
+with Local Scaling Graph. In 2025 IEEE 41st International Conference on Data En-
+gineering (ICDE). IEEE, 336–348. https://doi.org/10.1109/ICDE65448.2025.00032
+[37] Mengzhao Wang, Weizhi Xu, Xiaomeng Yi, Songlin Wu, Zhangyang Peng,
+Xiangyu Ke, Yunjun Gao, Xiaoliang Xu, Rentong Guo, and Charles Xie.
+2024.
+Starling: An I/O-Efficient Disk-Resident Graph Index Framework
+for High-Dimensional Vector Similarity Search on Data Segment.
+Proceed-
+ings of the ACM on Management of Data 2, 1, Article 14 (2024), 27 pages.
+https://doi.org/10.1145/3639269
+[38] Yang Xiao, Mo Sun, Ziyu Song, Bing Tian, Jie Sun, Jie Zhang, Zeke Wang,
+Zonghui Wang, Wenzhi Chen, and Fei Wu. 2026. FlashANNS: GPU-Driven
+Asynchronous I/O Pipelining for Eliminating Storage-Compute Bottlenecks in
+Billion-Scale Similarity Search. Proceedings of the ACM on Management of Data
+4, 1, Article 38 (2026), 27 pages. https://doi.org/10.1145/3786652
+[39] Yuexuan Xu, Jianyang Gao, Michael Norris, Alibek Zhakubayev, Pankaj Singh,
+Junjie Qi, Matthijs Douze, and Cheng Long. 2026. RaBitQ-SSD: Split Codes
+and Pipelined I/O for SSD-Resident Vector Search. arXiv:2610.02652 [cs.DB]
+13
+
+
+https://arxiv.org/abs/2610.02652
+[40] Shuo Yang, Jiadong Xie, Yingfan Liu, Jeffrey Xu Yu, Xiyue Gao, Qianru Wang, Yan-
+guo Peng, and Jiangtao Cui. 2025. Revisiting the Index Construction of Proximity
+Graph-Based Approximate Nearest Neighbor Search. Proceedings of the VLDB
+Endowment 18, 6 (2025), 1825–1838. https://doi.org/10.14778/3725688.3725709
+[41] Amir Zandieh, Majid Daliri, Majid Hadian, and Vahab Mirrokni. 2026.
+TurboQuant:
+Online
+Vector
+Quantization
+with
+Near-optimal
+Distor-
+tion
+Rate.
+In
+International
+Conference
+on
+Learning
+Representations.
+56418–56439.
+https://proceedings.iclr.cc/paper_files/paper/2026/hash/
+5c802ef38ab6e366c2ea06eee554c088-Abstract-Conference.html
+14

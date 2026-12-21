@@ -1,0 +1,1434 @@
+Retrieval-Optimal is not Knowledge-Optimal: Disentangled Agentic Search with
+Confidence Shaping
+Youchao Zhou1∗, Heyan Huang1, Shumin Shi1†, Shuanghong Huang1, Xinglin Wang1, Rong-Cheng
+Tu2, Lizi Liao3, Yang Deng3
+1School of Computer Science and Technology, Beijing Institute of Technology
+2Colledge of Computing and Data Science, Nanyang Technological University
+3School of Computing and Information Systems, Singapore Management University
+{yczhou, hhy63, bjssm, shuanghong, wangxinglin} @bit.edu.cn, rongcheng.tu@ntu.edu.sg, {lzliao, ydeng}@smu.edu.sg
+Abstract
+Agentic retrieval-augmented generation trains large language
+models to act as search agents that iteratively decide when
+and what to retrieve. These agents must operate with imper-
+fect retrieval systems. A knowledge-optimal trajectory, whose
+subqueries follow a logically sound decomposition plan, may
+fail to retrieve the evidence needed to answer the question.
+In contrast, a retrieval-optimal trajectory may rely on seem-
+ingly tangential subqueries to obtain the necessary evidence.
+Existing methods typically train a single interaction policy
+that couples subquery generation with evidence reasoning.
+However, this coupling makes it difficult to adapt subquery
+generation to retriever-specific behavior without interfering
+with knowledge-conditioned reasoning. The model may fall
+back on its internal parametric knowledge rather than ground-
+ing its answers in the retrieved evidence. Our goal is to pre-
+serve the model’s knowledge-based reasoning ability while
+enabling retrieval-adapted generation. Therefore, we propose
+Disc, a disentangled agentic retrieval framework that sepa-
+rates retrieval planning from knowledge-conditioned reason-
+ing through two complementary policies. The retrieval policy
+adapts to retriever interaction patterns, while the knowledge
+policy determines whether the accumulated evidence is suf-
+ficient to answer the question. We jointly train the two poli-
+cies with reinforcement learning in an explore–shape loop, in
+which the knowledge policy’s confidence gain guides the re-
+trieval policy toward evidence-enriching subqueries. Across
+four multi-hop question-answering benchmarks, Disc outper-
+forms recent agentic retrieval systems. Moreover, the critic
+learned by the knowledge policy serves as a knowledge-state
+estimator, enabling more reliable refusal decisions.
+Code & Logs — https://github.com/zuochao912/Disc
+Introduction
+Agentic retrieval-augmented generation (RAG) extends large
+language models (LLMs) from passive retrieval users to ac-
+tive search agents that iteratively decide when and what to
+retrieve from external knowledge sources (Su et al. 2024;
+∗This work was done during an internship at SMU
+†Corresponding author.
+Copyright © 2027, Association for the Advancement of Artificial
+Intelligence (www.aaai.org). All rights reserved.
+Jin et al. 2025). An ideal problem-solving process comprises
+two components: a knowledge-gap-guided subquery genera-
+tion process and a knowledge-based reasoning process. The
+ideal process would logically decompose the original ques-
+tion based on the model’s knowledge gaps and retrieve the
+relevant knowledge needed to fill those gaps. We refer to these
+plans as knowledge-optimal ones. To approximate this ideal
+problem-solving process, existing outcome (Jin et al. 2025)
+and process reward models (Wang et al. 2025; Zheng et al.
+2025a) focus primarily on assigning credit to intermediate
+retrieval effectiveness. Under their optimization objectives,
+models learn the retrieval plans that effectively elicit useful
+evidence from a particular retriever; we refer to these plans
+as retrieval-optimal ones.
+Due to imperfections in the retrieval model and the under-
+lying corpus, a knowledge-optimal plan may not necessarily
+retrieve the knowledge it requires in practice. Conversely,
+as illustrated in Figure 1, a retrieval-optimal plan may ar-
+rive at the correct answer through subqueries that do not
+fully align with the model’s knowledge gaps. Optimizing
+models to learn retrieval-optimal plans, existing methods al-
+low the process of subquery generation to interfere with the
+model’s knowledge-based reasoning process. However, exist-
+ing studies generally overlook the potential adverse effects of
+retrieval-adapted generation on knowledge-based reasoning.
+Most existing agentic retrieval methods (Jin et al. 2025;
+Wang et al. 2025; Zheng et al. 2025a) use a unified pol-
+icy for both retriever interaction and evidence-based reason-
+ing. Under outcome or process reward supervision, retriever-
+effective detours are reinforced within the same policy that
+decides what to retrieve and interprets the retrieved evi-
+dence. This entangles retrieval adaptation with knowledge-
+conditioned reasoning, obscuring whether failures arise
+from inaccurate subquery generation or insufficient exter-
+nal knowledge. Specifically, the agent may fall back on its
+internal parametric knowledge rather than grounding its an-
+swers in the retrieved evidence. More importantly, prior work
+largely overlooks the guiding role of the model’s own knowl-
+edge state during training, despite recent evidence that lan-
+guage model confidence can serve as an effective proxy for
+knowledge adequacy (Li et al. 2025a; Zhou et al. 2026).
+Our goal is to preserve the model’s knowledge-based rea-
+arXiv:2612.20834v1  [cs.IR]  13 Dec 2026
+
+
+Query: Which record label owns the series where Achy Jakey 
+Heart belongs?
+Ground truth: Walt Disney Records
+Trajectory 1 · Knowledge-optimal plan
+✗fails
+Plan
+… I split the question into two simpler questions: 1. What 
+series does “Achy Jakey Heart” belong to? 2. Which record 
+label is associated with #1?
+Sub Q1
+(knowledge-aligned) What series does Achy Jakey Heart 
+belong to?
+Retrieved
+(useful) … a two-part episode of the television series 
+Hannah Montana …
+Sub Q2
+(knowledge-aligned) Which record label is associated with 
+Hannah Montana’s music?
+Retrieved
+(not useful) Hannah Montana video games were published 
+by Disney Interactive Studios …
+Answer ✗
+unsure — “it does not mean they own the series …”
+Trajectory 2 · Retrieval-optimal plan
+✓succeeds
+Sub Q1
+(direct, retrieval-effective) What series does Achy Jakey 
+Heart belong to?
+Retrieved
+(useful) … a two-part episode of the television series 
+Hannah Montana …
+Sub Q2
+(indirect, retrieval-effective) Was Hollywood Records
+involved in producing Hannah Montana’s TV series?
+Retrieved
+(useful) … released on June 26, 2007, by Walt Disney 
+Records and Hollywood Records.
+Answer ✓
+Walt Disney Records
+Figure 1: Two agentic RAG trajectories on a MuSiQue query.
+Under a faithful but imperfect retriever, a logically aligned
+decomposition fails to retrieve the target evidence (Trajec-
+tory 1), whereas indirect, retrieval-adaptive subqueries suc-
+cessfully recover it (Trajectory 2). Existing methods may
+absorb such retrieval-specific detours into the knowledge-
+conditioned reasoning, potentially interfering with the evi-
+dence grounding ability.
+soning ability while enabling retrieval-adapted generation.
+We argue that agentic retrieval should explicitly disentan-
+gle the modeling of retrieval planning from knowledge-
+conditioned reasoning. Building on this perspective, we pro-
+pose Disc, a Disentangled agentic retrieval framework with
+confidence shaping. As shown in Figure 2(b), Disc decom-
+poses agentic retrieval into two complementary policies:
+a retrieval policy which adapts to retrieval-specific behav-
+iors, and a knowledge policy that is conditioned only on
+the accumulated retrieved evidence. By excluding query-
+planning traces from the knowledge policy, Disc provides a
+cleaner knowledge-conditioned state for evaluating retrieval
+outcomes. Rather than optimizing confidence directly as a
+reward, which destabilizes training and induces reward col-
+lapse (He et al. 2026), Disc treats confidence as a reward-
+shaping signal (Ng, Harada, and Russell 1999; Hu et al.
+2020) for evaluating whether retrieved evidence sufficiently
+supports answer generation. The two policies thereby form
+an explore-shape loop: the retrieval policy explores candidate
+subqueries to probe an imperfect retrieval system, while the
+knowledge policy’s confidence gain provides a dense proxy
+for evidence utility toward evidence-enriching trajectories.
+Our contributions are as follows:
+• We identify a mismatch between knowledge-aligned plan-
+ning and retriever-effective interaction under imperfect re-
+trieval systems. We empirically show that entanglement of
+retriever adaptation with knowledge-conditioned reason-
+ing can weaken the faithful use of retrieved evidence.
+• We propose Disc, a disentangled agentic retrieval frame-
+work in which a retrieval policy explores retriever-adaptive
+subqueries and a knowledge policy provides a confidence-
+based shaping signal over accumulated evidence.
+• We validate Disc on four multi-hop QA benchmarks. In
+addition to strong task performance, we show that the
+knowledge-policy critic can serve as a knowledge-state
+estimator for more reliable refusal.
+Related work
+Agentic RAG
+Real-world tasks such as multi-hop QA re-
+quire information needs that unfold across steps, motivat-
+ing agentic RAG, where LLMs actively decide when and
+what to retrieve (Xu et al. 2024; Jin et al. 2025), broadly
+split into prompt-based and training-based methods. Prompt-
+based methods estimate the model’s knowledge state or re-
+trieval utility to guide retrieval: Su et al. (2024) trigger re-
+trieval from confidence over low-confidence contexts, and
+Sun et al. (2025) use MCTS rollouts to train process re-
+ward models (PRMs) for retrieval planning. Training-based
+methods instead optimize retrieval via reinforcement learn-
+ing (RL): Search-R1 (Jin et al. 2025) applies outcome-level
+RL with exact-match rewards, while later works add process
+supervision based on sub-query redundancy (Zheng et al.
+2025a), answer-aware information gain (Wang et al. 2025), or
+MCTS-derived PRMs (Zhang et al. 2026c). However, these
+methods optimize retrieval trajectories toward final-answer
+performance, without modeling the LLM’s internal knowl-
+edge state under an imperfect retrieval system.
+Knowledge State Estimation
+Knowledge state estimation
+is central to deciding when and what to retrieve (Li et al.
+2025a; Deng et al. 2025), and existing methods largely rely
+on confidence estimation (CE) from internal representations
+or generation behaviors (Ye et al. 2024; Vashurin et al. 2025).
+In retrieval-augmented settings, CE is substantially harder
+due to the interaction between self-generated reasoning and
+external evidence (Moskvoretskii et al. 2025). Prior stud-
+ies investigate CE for both single-hop (Zhou et al. 2026) and
+multi-hop retrieval settings (Moskvoretskii et al. 2025), while
+recent works further model uncertainty transitions in multi-
+step agentic retrieval (Zhang et al. 2026b,a). Yet Oh et al.
+(2026) note that reliable uncertainty estimation for agentic
+retrieval remains open. We instead disentangle retrieval in-
+teraction from knowledge-conditioned reasoning, giving a
+cleaner foundation for CE.
+Confidence-Driven Training
+Confidence signals increas-
+ingly guide model optimization and exploration (Da Silva
+et al. 2020; Xue et al. 2025). Recent reinforcement learning
+with intrinsic rewards (RLIR) approaches use confidence
+or uncertainty directly as rewards for reasoning and search
+
+
+(a) Vanilla Unified Policy
+Turn t
+(b) Disentangled Interaction Policy
+Turn t
+ht-1
+Policy
+Model θ
+qt
+Search
+Environment
+dt
+at
+1
+2
+3
+4
+5
+ht = { Iplan, q0, ( q1, d1, a1), …, (qt, dt, at) }
+hr
+t-1
+Retrieval Policy
+Model θr
+qt
+Search
+Environment
+hk
+t-1
+Knowledge Policy
+Model θk
+dt
+at
+1
+2
+3
+4
+5
+ht
+r = { IQgen, q0, (q1, d1), …, (qt, dt) }
+ht
+k = { IAgen, q0, d1, …, dt }
+6
+7
+Figure 2: Vanilla unified policy (a) vs. our disentangled interaction policy (b). The vanilla unified policy interleaves thinking,
+subquery generation, and answering within a single trajectory ht. In contrast, Disc maintains two interaction histories: the
+retrieval branch hr
+t carries planning and subquery generation, while the answer branch hk
+t is conditioned solely on accumulated
+retrieval contexts.
+(Cheng et al. 2025; Zhao et al. 2025; Wang et al. 2025), but
+directly optimizing such rewards tends to destabilize train-
+ing and collapse over time (He et al. 2026). We instead use
+confidence as a reward-shaping signal over the disentangled
+knowledge policy, enabling more stable process supervision.
+Methodology
+As illustrated in Figure 3, we propose Disc, a two-stage train-
+ing framework for disentangled agentic retrieval. Across all
+stages, Disc maintains a disentangled interaction structure
+of two complementary policies: a retrieval policy that gen-
+erates retrieval actions, and a knowledge policy that eval-
+uates whether the accumulated evidence suffices for an-
+swering. Stage 1 addresses cold-start exploration via prefix-
+anchored preference learning, aligning the retrieval policy
+with retriever-compatible query distributions before online
+RL; and Stage 2 introduces confidence-based reward shap-
+ing to optimize knowledge-state-aware retrieval through RL.
+Stage 1 updates only the retrieval policy πθr via DPO, while
+keeping the knowledge policy fixed. Stage 2 jointly optimizes
+both policies via PPO with role-specific rewards and critics.
+Disentangled Interaction Policy
+Unlike the unified policy of prior work (Jin et al. 2025; Zheng
+et al. 2025a; Feng et al. 2026), which couples subquery gen-
+eration with evidence interpretation in a single trajectory,
+we disentangle the interaction into two complementary poli-
+cies: a retrieval policy for retriever-effective planning and a
+knowledge policy for knowledge-state reasoning.
+Retrieval Policy.
+At step t, the retrieval policy generates re-
+trieval actions (subqueries) conditioned only on the retrieval
+interaction history:
+hr
+t = (IQgen, q0, (q1, d1), ..., (qt, dt)),
+where IQgen is the retrieval-policy instruction, q0 is the orig-
+inal question, qt is the generated subquery, and dt is the
+retrieved evidence. Rather than generating long reasoning
+traces before retrieval, IQgen instructs the policy model to
+directly generate diverse retrieval-oriented subqueries from
+different perspectives. This encourages diverse exploration
+while avoiding commitment to a decisive decomposition
+plan. Then the subquery qt is sent to the retriever to obtain
+documents dt at turn t.
+Knowledge Policy.
+At step t, the knowledge policy gener-
+ates answers conditioned only on the accumulated retrieved
+evidence to give a response at:
+hk
+t = (IAgen, q0, d1, . . . , dt),
+where IAgen is the knowledge-policy instruction. We instruct
+the model to output a response at that contains either a
+substantive answer or a refusal (implemented as the control
+string unsure). Then we decide a termination decision σt
+that triggers further retrieval:
+σt =
+{︄
+retrieve
+g(at) = unsure ∧t < T
+terminate
+g(at)̸ = unsure ∨t = T
+(1)
+where T is the maximum turn and g(·) is the parsing function
+to extract a substantive answer or refusal. This disentangle-
+ment yields two benefits. First, it isolates knowledge-state
+from explicit query-planning traces for more reliable confi-
+dence estimation (Oh et al. 2026). Second, it reduces opti-
+mization interference between query planning and evidence-
+based answer reasoning, thereby avoiding the accumulation
+of conflicting local reasoning decisions in a unified trajectory.
+Stage 1: Retrieval Alignment
+Applying online RL directly is often ineffective: under imper-
+fect retrieval, logically reasonable queries may still fail to re-
+trieve useful evidence, leaving early RL with sparse rewards
+and a hard credit-assignment problem across long trajecto-
+ries. We therefore introduce retrieval alignment to warm-
+start the retrieval policy. The idea is to localize preference
+supervision to retrieval decisions under retrieval histories.
+We first collect retrieval prefixes hr
+t from rollout trajectories.
+For each prefix, we sample K candidate retrieval actions
+qk
+t ∼πθr(·|hr
+t−1)
+k = 1, 2, ..., K.
+Starting from each candidate action, we independently roll
+out the policy to termination. We label qk
+t as chosen if its con-
+tinuation reaches the correct final answer and as rejected oth-
+erwise. Preference pairs are constructed only between can-
+didate actions branching from the same prefix. We repeat
+
+
+Stage 1: Retrieval Alignment
+DPO — updates the retrieval policy θr only
+(1) Retrieval policy rollout
+ht
+r
+Turn 1
+q1
+1
+⋮
+q1
+K
+sample K subqueries
+Turn 2
+Retrieval
+Policy
+Model θr
+Retrieval
+Policy
+Model θr
+q1
+2
+q2
+K
+q2
+i+1
+⋮
+⋮
+roll out to end
+a1
+final
+aK
+final
+ai+1
+final
+⋮
+⋮
+(2) Prefix-anchored preference construction
+q1
+1
+q1
+2
+q2
+2
+q1
+3
+a1
+final
+✓
+q2
+3
+a2
+final
+✗
+q3
+3
+a3
+final
+✓
+q4
+3
+a4
+final
+✗
+q5
+3
+a5
+final
+✗
+q6
+3
+a6
+final
+✗
+same prefix → chosen / rejected
+q1
+1
+q1
+2
+q1
+3
+q2
+3
+chosen
+rejected
+q1
+1
+q1
+2
+q3
+3
+q2
+3
+chosen
+rejected
+q1
+1
+q1
+2
+q2
+2
+chosen
+rejected
+Stage 2 : Knowledge-State Guided Retrieval Optimization
+PPO — jointly updates θr and θk
+ℎ𝑇
+𝑟:
+q1
+d1
+…
+qt
+dt
+…
+qT
+dT
+zoom into turn t
+d1
+d2
+…
+dT
+aT
+rT
+Outcome reward
+Turn t
+ℎt-1
+𝑟
+Retrieval
+Policy
+Model θr
+… qfinal
+1
+dfinal
+1
+⋮
+Rollout
+ℎt
+k
+Knowledge
+Policy
+Model θk
+a1
+final
+aK
+final
+⋮
+ψt
+Shape Reward 
+with Knowledge-
+state (confidence) 
+estimate
+Retrieval
+Policy
+Model θr
+…
+q1
+final
+d1
+final
+ℎ𝑇
+𝑘:
+Figure 3: Overview of the two-stage Disc framework. Stage 1 addresses the cold-start problem of agentic retrieval training;
+Stage 2 uses the knowledge policy to shape the retrieval policy’s reward. We implement the two stages using DPO and PPO,
+respectively.
+this prefix-sharing procedure across retrieval turns, yielding
+step-level preference pairs anchored at different interaction
+histories. We optimize these prefix-anchored preferences us-
+ing the DPO (Rafailov et al. 2023) algorithm.
+LDPO(θr) = −E(x,yw,yl)∼D
+[︂
+log σ
+(︂
+β log πθr (yw|x)
+πref(yw|x)
+−β log πθr (yl|x)
+πref(yl|x)
+)︂]︂
+,
+(2)
+where x = hr
+t−1 is the prefix-anchored retrieval history, and
+yw and yl denote the chosen and rejected retrieval actions,
+respectively, πref is a frozen copy of the retrieval policy before
+Stage 1 optimization. We retain only format-valid candidate
+continuations and construct preference pairs when candidates
+branching from the same prefix exhibit different correctness
+outcomes; prefixes with no such contrast are discarded.
+Stage 2: Knowledge-State Guided Retrieval
+Optimization
+This stage optimizes the disentangled policy via RL with
+confidence-based reward shaping. Confidence estimated
+from knowledge-policy rollouts provides a dense signal of
+whether the accumulated evidence supports a stable answer.
+Since directly optimizing confidence as a reward induces
+overconfidence and destabilizes training (He et al. 2026), we
+use it as a shaping signal rather than a direct target. In partic-
+ular, confidence shaping directly supervises only the retrieval
+policy, while the knowledge policy is optimized using exact-
+match outcome rewards.
+MDP Formulation.
+Following prior work (Zheng et al.
+2025b; Guan et al. 2025), we formulate agentic retrieval as
+a Markov Decision Process (MDP). At interaction turn t,
+the state is st−1 = (hr
+t−1, hk
+t−1). The retrieval policy πθr
+generates a subquery qt ∼πθr(·|hr
+t−1). The retrieval system
+R returns evidence dt ∼R(·|qt), and the retrieval-state and
+knowledge-state histories are updated as:
+hr
+t = hr
+t−1 ∪{qt, dt},
+hk
+t = hk
+t−1 ∪{dt}.
+(3)
+Then the knowledge policy πθk generates a response at ∼
+πθk(·|hk
+t ) and a termination decision (σt in Eq.1).
+Confidence-based Reward Shaping.
+We first define the
+base reward without confidence shaping:
+rt =
+{︄
+−maxj<t ROUGE-L(qt, qj)
+σt̸ = terminate
+EM(at, y∗),
+σt = terminate
+(4)
+where y∗is the ground truth answer. The intermediate reward
+penalizes redundant retrieval queries (Zheng et al. 2025a) to
+encourage diverse retrieval exploration, while the terminal
+reward evaluates final-answer correctness using exact match.
+We then shape the retrieval policy reward using confidence
+estimated from the knowledge policy:
+rr
+t = I(τ) · [rt + λ(γΨ(hk
+t ) −Ψ(hk
+t−1))]
+(5)
+where Ψ(hk
+t ) denotes the confidence estimate at knowledge
+state hk
+t , γ is the discount factor, λ controls the shaping
+strength. The format-validity indicator I(τ) equals one for
+a format-valid trajectory and zero otherwise. This shaping
+term rewards retrieval actions that increase the knowledge
+policy’s confidence after incorporating new evidence.
+To estimate Ψ(hk
+t ), we perform M rollouts from the
+knowledge policy conditioned on hk
+t and compute confi-
+dence using self-consistency voting over sampled answers.
+This provides a Monte Carlo estimate of whether the current
+evidence supports stable answer generation. We discuss the
+choice of Ψ(·) in Appendix E.
+
+
+Method
+HotpotQA
+2Wiki
+MuSiQue
+Bamboogle
+EM
+F1
+EM
+F1
+EM
+F1
+EM
+F1
+Prompt-Based Method
+Direct Generation
+18.7
+29.1
+24.6
+31.2
+2.7
+8.3
+12.3
+24.2
+IRCoT (Trivedi et al. 2023)
+14.1
+23.2
+14.2
+24.1
+7.2
+15.9
+21.6
+31.9
+RAG (Lewis et al. 2020)
+28.7
+39.1
+23.1
+32.6
+6.1
+14.2
+21.4
+31.6
+Search-O1 (Li et al. 2025b)
+19.3
+28.8
+18.1
+28.9
+5.3
+12.7
+30.2
+42.7
+Disentangled Interaction Policy
+33.6
+45.5
+29.6
+37.4
+8.4
+17.2
+31.2
+41.1
+Training-Based Method
+Search-R1 † (Jin et al. 2025)
+38.7
+49.8
+35.6
+39.8
+16.3
+24.6
+39.6
+49.4
+DeepResearcher (local) (Zheng et al. 2025b)
+-
+45.4
+-
+36.3
+-
+22.7
+-
+48.7
+StepSearch (Zheng et al. 2025a)
+38.0
+49.3
+38.5
+45.0
+21.6
+30.4
+46.7
+57.3
+GiGPO (Feng et al. 2026)
+-
+50.6
+-
+43.6
+-
+25.6
+-
+58.9
+Disc
+42.8
+55.8
+43.2
+52.5
+25.3
+34.9
+53.5
+64.2
+Table 1: Overall performance on four multi-hop QA benchmarks. The best result in each group is shown in bold and the
+second best is marked with underline. Results for prompting-based baselines are taken from StepSearch (Zheng et al. 2025a).
+Training-based baselines marked with † are reproduced and evaluated by us, the others are from their original papers. “-” denotes
+numbers not reported in the source.
+Method
+Retriever
+HotpotQA
+2Wiki
+MuSiQue
+Bamboogle
+EM
+F1
+EM
+F1
+EM
+F1
+EM
+F1
+E5
+38.7
+49.8
+35.6
+39.8
+16.3
+24.6
+39.6
+49.4
+Search-R1
+BM25
+30.3
+43.1
+23.8
+31.5
+13.8
+19.8
+30.0
+36.8
+∆
+8.4
+6.7
+11.8
+8.3
+2.5
+4.8
+9.6
+12.6
+E5
+42.8
+55.8
+43.2
+52.5
+25.3
+34.9
+53.5
+64.2
+Disc
+BM25
+33.0
+47.7
+28.8
+40.3
+18.4
+25.4
+40.7
+47.1
+∆
+9.8
+8.1
+14.4
+12.2
+6.9
+9.5
+12.8
+17.1
+Table 2: Cross-retriever evaluation. The model is trained with
+E5 as the retriever and evaluated using either E5 or BM25 at
+test time. ∆denotes the performance difference between the
+two test-time retrievers.
+Role-Specific Policy Optimization.
+Motivated by recent
+evidence (Jin et al. 2025; Zhang et al. 2026b) that critic-
+based RL (Yu et al. 2025) can provide more stable optimiza-
+tion than critic-free alternatives in agentic retrieval settings,
+we optimize Disc using PPO (Schulman et al. 2017). Al-
+though both policies are optimized using PPO, they receive
+different rewards. The retrieval policy is optimized using
+the confidence-shaped reward rr
+t in Eq. (5). In contrast, the
+knowledge policy receives only the exact-match outcome re-
+ward:
+rk
+t =
+{︃I(τ) · EM(at, y∗),
+σt = terminate,
+0,
+σt̸ = terminate
+(6)
+For each policy j ∈{r, k}, we maximize the clipped PPO
+objective (Schulman et al. 2017):
+Jj
+PPO(θj) = Et
+[︂
+min
+(︂
+ρj
+tAj
+t, clip(ρj
+t, 1 −ϵ, 1 + ϵ)Aj
+t
+)︂]︂
+,
+(7)
+where ρj
+t is the importance ratio. The retrieval advantage Ar
+t
+is computed from the shaped retrieval return, whereas the
+knowledge advantage Ak
+t is computed from the exact-match
+return in Eq. (6).
+We train two role-specific critics: Vϕr(hr
+t) estimates the
+shaped retrieval return, while Vϕk(hk
+t ) estimates the exact-
+match return under the current evidence state. Their objec-
+tives are
+Lcritic = Et
+[︂
+(Vϕr(hr
+t) −Gr
+t)2 +
+(︁
+Vϕk(hk
+t ) −Gk
+t
+)︁2]︂
+,
+(8)
+where Gr
+t and Gk
+t are the reward-to-go computed from rr
+t
+and rk
+t , respectively.
+Experiments
+Experimental Setup
+Datasets & Metrics
+We conduct our experiments on four
+multi-hop QA datasets: HotpotQA (Yang et al. 2018), 2Wiki-
+MultiHopQA (2Wiki) (Ho et al. 2020), MuSiQue (Trivedi
+et al. 2022), and Bamboogle (Press et al. 2023). While the
+main experiments and ablation studies are conducted on the
+full test sets, other analysis results are reported on a smaller
+development set, constructed by randomly sampling 150 in-
+stances from each of the four datasets separately.
+Baselines
+We compare with prompt-based methods and
+training-based methods. (1) Prompt-based methods: vanilla
+generation, RAG (Lewis et al. 2020), IRCoT (Trivedi et al.
+2023), Search-O1 (Li et al. 2025b) and our proposed Dis-
+entangled Interaction Policy. (2) Training-based methods:
+Search-R1 (Jin et al. 2025), DeepResearcher (Zheng et al.
+2025b), StepSearch (Zheng et al. 2025a), GiGPO (Feng et al.
+2026). Except for Search-R1, which uses outcome-level re-
+wards, the latter three methods use process-level rewards.
+We report average single-rollout performance rather than
+self-consistency voting, so that the comparison reflects the
+expected quality of one sampled trajectory.
+Implementation Details
+Following prior work (Zheng
+et al. 2025a), we perform lightweight supervised fine-tuning
+on format-valid trajectories to initialize basic tool-use ca-
+pabilities before the two training stages. The main analysis
+experiments are conducted on the development set using
+Qwen-2.5-7B-Instruct. Results of other models are in Ap-
+pendix B. For retrieval, we use the 2018 Wikipedia dump
+
+
+0
+500
+1000
+Training step
+0.2
+0.4
+0.6
+(a)
+0
+500
+1000
+Training step
+0.10
+0.15
+0.20
+(b)
+0
+500
+1000
+Training step
+0.4
+0.5
+0.6
+0.7
+(c)
+Ours
+Ours w/ Unified policy
+Ours w/o Stage 1
+Ours
+Ours w/ Unified policy
+Ours w/o Stage 1
+Dev F1
+Pass@16 F1
+Figure 4: Training dynamics of ablated variants: (a) Dev F1
+and Pass@16 F1, (b) their gap ∆= Pass@16 F1−F1, and (c)
+average confidence Ψ over training steps. The disentangled
+policy converges faster without inflating confidence.
+Training
+Stage
+Method
+2Wiki
+MuSiQue
+EM
+F1
+EM
+F1
+Stage 2
+Ours
+43.2
+52.5
+25.3
+34.9
+Ours w/o Stage 1
+35.1
+44.9
+19.9
+29.4
+Ours w unified policy
+39.9
+48.2
+19.8
+30.6
+EM as ORM
+40.3
+48.8
+20.5
+31.2
+Ψ as PRM
+12.6
+18.2
+4.7
+9.1
+Stage 1
+Trajectory level
+31.3
+42.9
+15.2
+22.5
+Step level
+38.1
+46.1
+17.6
+29.0
+None
+Disentangled policy
+28.4
+34.2
+13.4
+17.5
+Table 3: Ablation study on 2Wiki and MuSiQue. We isolate
+the contributions of the two-stage pipeline, the disentangled
+policy, and confidence-based reward shaping.
+as the document corpus and E5 as the retriever, retrieving
+3 document chunks at each turn following baseline methods
+(Jin et al. 2025; Zheng et al. 2025a; Feng et al. 2026). The
+discount factor γ is set to 0.8, and the shaping strength λ is
+set to 1 empirically so that the scale of the shaping term is
+comparable to that of the base reward. For the LLM imple-
+mentation, θk and θr share a frozen backbone with separate
+trainable LoRA adapters. The rollout quantity M is 16 for
+accurate Ψ(·) estimation following prior work (Zhang et al.
+2026c; Zhou et al. 2026). More details are in Appendix A.
+Overall Performance
+The overall performance is shown in Table 1, from which we
+draw three observations. (1) Complex prompting does not
+guarantee better performance. On MuSiQue and HotpotQA,
+the basic RAG baseline surpasses multi-turn approaches such
+as IRCoT and Search-O1, and on 2Wiki direct generation is
+already strong, consistent with prior findings (Moskvoretskii
+et al. 2025) that LLMs hold sufficient parametric knowledge
+for some questions; multi-turn retrieval can instead accu-
+mulate intermediate errors. (2) The Disentangled Policy is
+effective even without training. Simply prompting the model
+with our Disentangled Policy yields clear gains: decoupling
+retrieval interaction from answer generation lowers prompt-
+design burden and lets the model explore more diverse so-
+lution paths, remaining competitive with several training-
+based baselines on HotpotQA and 2Wiki where parametric
+Train
+policy
+Test
+policy
+Inter-rollout
+Sim.
+Query
+Sim.
+F1
+Pass@16
+F1
+Disc
+Disc
+0.39
+0.64
+58.4
+71.8
+unified
+unified
+0.53
+0.75
+47.3
+59.7
+-
+Disc
+0.24
+0.52
+28.2
+52.4
+-
+unified
+0.47
+0.71
+25.0
+45.1
+-
+Plan-and-Solve
+0.88
+0.81
+22.8
+28.3
+Table 4: Analysis of retrieval policy. Inter-rollout sim. de-
+notes the average ROUGE-L similarity among subqueries
+across trajectories, and query sim. denotes cosine similarity
+to the original question. Disc achieves the best Pass@16 F1.
+knowledge is relatively strong. (3) Our full method shows
+strong performance and generalization. Disc performs con-
+sistently well with competitive results on the harder 2Wiki
+and MuSiQue.
+Since different models may learn retriever-specific charac-
+teristics during training, we further conduct a cross-retriever
+evaluation. As shown in Table 2, we find that both our method
+and the prior Search-R1 approach experience performance
+degradation when BM25 is used as the test-time retriever.
+Although the performance drop of our method is slightly
+larger than that of Search-R1, our method still achieves bet-
+ter overall performance under the BM25 setting.
+Ablation study
+We ablate the two-stage pipeline, the disentangled policy,
+and confidence-based reward shaping. (1) two-stage train-
+ing. Progressively adding the two stages consistently im-
+proves performance. In Stage 1, step-level DPO outperforms
+trajectory-level DPO, indicating that turn-wise branching
+provides more precise supervision for multi-turn retrieval.
+Comparing the full model with Ours w/o Stage 1 shows that
+applying Stage 2 alone yields only limited gains (though still
+above Search-R1), underscoring the role of Stage 1 in build-
+ing a strong interaction policy before RL. Training dynamics
+are shown in Figure 4. (2) Disentangled policy. The Uni-
+fied policy that merges answer generation into the retrieval
+branch improves over the baseline but trails the disentangled
+policy, confirming that decoupling retrieval interaction from
+answer reasoning reduces interference between functional
+objectives. (3) Confidence-based reward shaping. Among
+reward variants on the Stage 1 model, directly optimizing
+confidence as a reward (Ψ as PRM) causes unstable training
+and a large drop, whereas using confidence to shape retrieval
+gives the best results. Confidence is better suited as a shaping
+signal than as a direct objective.
+Further Analysis
+Analysis of the knowledge utilization.
+Existing studies
+have rarely examined whether models genuinely utilize the
+retrieved knowledge. To investigate this question, we conduct
+two complementary experiments. We focus on queries that
+the model answers correctly throughout training. (1) First,
+we conduct an evidence-knockout experiment. Specifically,
+we remove the evidence retrieved at each search turn indi-
+vidually and evaluate whether the model can still answer
+
+
+Figure 5: Evidence intervention experiments under the uni-
+fied and disentangled policies, showing how the model’s
+reliance on parametric and retrieved knowledge changes dur-
+ing training.
+the question correctly. If removing the evidence causes the
+model to produce an incorrect answer, we consider that the
+evidence necessary for solving the question. We define the
+proportion of such cases as the Necessity Rate. (2) Second,
+we conduct a counterfactual editing experiment. For the
+evidence identified as necessary, we counterfactually edit the
+facts that are directly relevant to the original question and ex-
+amine whether the model’s answer changes accordingly to
+reflect the edited facts. We define the proportion of answers
+that follow the counterfactually edited evidence as the Coun-
+terfactual Following Rate. Results are shown in Figure 5. As
+training progresses, the Necessity Rate of the unified policy
+increases more slowly than that of the disentangled policy.
+This may suggest that our method achieves more effective
+retrieval, or alternatively, that the unified policy relies more
+heavily on its parametric knowledge. We further examine
+the Counterfactual Following Rate. The rate of the unified
+policy decreases during training, while that of our method
+increases. These results indicate that our method encourages
+the model to genuinely ground its answers in externally re-
+trieved knowledge.
+Analysis of the retrieval policy.
+We examine the retrieval
+policy via two metrics in Table 4: inter-rollout similarity (av-
+erage pairwise best-aligned ROUGE-L between subqueries;
+lower is more diverse) and query relevance (cosine similarity
+between each subquery and the original question; higher is
+more relevant). The initial Plan-and-Solve strategy (Xu et al.
+2024; Zheng et al. 2025a) is low-diversity with subqueries
+among different trajectories. After training, the unified policy
+attains the highest relevance but at a large cost in diversity,
+while the Disc policy keeps a better relevance-exploration
+balance, avoiding collapse into overly similar retrieval paths.
+This balance pays off: Disc reaches a substantially higher
+Pass@16 F1, showing that controlled rather than indiscrim-
+inate, diversity raises the upper-bound performance under
+multiple rollouts. The training dynamics (Figure 4) corrob-
+orate this: Disc converges faster, makes better use of ∆, and
+improves retrieval without inflating self-confidence, whereas
+the Unified policy reduces diversity more aggressively; with-
+out Stage 1 the confidence stays low and convergence slows,
+confirming Stage 1 turns diverse exploration into effective
+task-solving.
+Test policy Refusal method
+F1
+F1 on
+answered
+Refusal
+ratio
+Disc
+policy verbal
+58.4
+71.6
+34.2
+unified
+policy verbal
+47.3
+57.8
+38.7
+Disc
+critic threshold
+61.7
+79.5
+30.3
+unified
+critic threshold
+48.1
+60.3
+44.4
+Table 5: Refusal performance. Verbal allows the knowledge
+policy to generate unsure directly. For critic threshold, verbal
+refusal is disabled: It is rejected only when the knowledge-
+policy critic value falls below a development-set threshold.
+Analysis of reward design.
+Compared with RLIR, which
+directly optimizes confidence, our method uses confidence
+only to shape the outcome-based reward. This design does
+not require confidence to be perfectly calibrated: the shap-
+ing signal relies primarily on relative confidence changes
+between consecutive knowledge states, rather than interpret-
+ing confidence as an absolute probability of correctness. As
+long as these local changes provide a meaningful proxy for
+evidence gain, they can guide retrieval exploration, while the
+outcome reward anchors optimization to task correctness.
+Detailed results are provided in Appendix E.
+Analysis of computation cost.
+Although our method re-
+quires two inference pathways, the additional computational
+overhead remains acceptable. In particular, the knowledge
+policy only needs to produce an answer conditioned on
+the retrieved evidence. Therefore, autoregressive decoding
+is limited to the answer and any necessary reasoning. Our
+framework is agnostic to the specific confidence estimator.
+A reliable single-pass estimator could replace the current
+Monte Carlo estimation of Ψ(·), substantially reducing the
+training cost. We provide a further training and inference cost
+analysis in Appendix C.
+Critic Model as Knowledge State Estimator
+Although estimating Ψ(·) requires multiple rollouts, the
+knowledge-policy critic Vϕk(hk
+t ), trained to predict the
+evidence-conditioned exact-match return, provides an effi-
+cient knowledge-state estimate at inference time. It better
+discriminates reliable from unreliable generations than its
+unified-policy counterpart. Replacing answers with unsure
+when the critic value falls below a development-set thresh-
+old improves both overall F1 and F1 on answered questions
+(Table 5); further discussion is provided in Appendix F.
+Conclusion
+We introduced Disc, a disentangled agentic retrieval frame-
+work that separates retrieval interaction from knowledge-
+conditioned reasoning. By using the knowledge policy’s
+confidence gain as a potential-inspired shaping signal, Disc
+guides retrieval toward evidence-enriching subqueries with-
+out directly maximizing confidence. Experiments show con-
+sistent gains over unified and reward-variant baselines.
+The auxiliary knowledge critic further provides a reusable
+knowledge-state estimator for refusal, offering a practical
+by-product of the disentangled design.
+
+
+Acknowledgments
+The authors thank all the reviewers for their suggestions and
+comments. This work is supported by National Natural Sci-
+ence Foundation of China (No.U21B2009). It is also sup-
+ported by scholarship under the State Scholarship Fund and
+a visiting to Singapore Management University organized by
+the China Scholarship Council (CSC).
+References
+Cheng, D.; Huang, S.; Zhu, X.; Dai, B.; Zhao, W. X.; Zhang,
+Z.; and Wei, F. 2025. Reasoning with Exploration: An En-
+tropy Perspective. In Proceedings of the AAAI Conference
+on Artificial Intelligence.
+Da Silva, F. L.; Hernandez-Leal, P.; Kartal, B.; and Taylor,
+M. E. 2020.
+Uncertainty-aware action advising for deep
+reinforcement learning agents. In Proceedings of the AAAI
+conference on artificial intelligence, 5792–5799.
+Deng, Y.; Li, M.; Pang, L.; Zhang, W.; and Lam, W. 2025.
+Unveiling knowledge boundary of large language models
+for trustworthy information access. In Proceedings of the
+48th International ACM SIGIR Conference on Research and
+Development in Information Retrieval, 4086–4089.
+Feng, L.; Xue, Z.; Liu, T.; and An, B. 2026.
+Group-in-
+group policy optimization for llm agent training. Advances in
+Neural Information Processing Systems, 38: 46375–46408.
+Guan, X.; Zeng, J.; Meng, F.; Xin, C.; Lu, Y.; Lin, H.; Han,
+X.; Sun, L.; and Zhou, J. 2025. Deeprag: Thinking to re-
+trieve step by step for large language models. arXiv preprint
+arXiv:2502.01142.
+He, B.; Zuo, Y.; Liu, Z.; Zhao, S.; Fu, Z.; Yang, J.; Qian, C.;
+Zhang, K.; Fan, Y.; Cui, G.; Chen, X.; Sun, Y.; Lv, X.; Zhu,
+X.-J.; Sheng, L.; Li, R.; Gao, H.; Zhang, Y.; Zhou, B.; Liu,
+Z.; and Ding, N. 2026. How Far Can Unsupervised RLVR
+Scale LLM Training? arXiv preprint arXiv:2603.08660.
+Ho, X.; Nguyen, A.-K. D.; Sugawara, S.; and Aizawa, A.
+2020. Constructing a multi-hop qa dataset for comprehen-
+sive evaluation of reasoning steps. In Proceedings of the
+28th International Conference on Computational Linguis-
+tics, 6609–6625.
+Hu, Y.; Wang, W.; Jia, H.; Wang, Y.; Chen, Y.; Hao, J.; Wu,
+F.; and Fan, C. 2020. Learning to utilize shaping rewards:
+A new approach of reward shaping. Advances in Neural
+Information Processing Systems, 33: 15931–15941.
+Jin, B.; Zeng, H.; Yue, Z.; Yoon, J.; Arik, S.; Wang, D.;
+Zamani, H.; and Han, J. 2025.
+Search-r1: Training llms
+to reason and leverage search engines with reinforcement
+learning. arXiv preprint arXiv:2503.09516.
+Lewis, P.; Perez, E.; Piktus, A.; Petroni, F.; Karpukhin, V.;
+Goyal, N.; Küttler, H.; Lewis, M.; tau Yih, W.; Rocktäschel,
+T.; Riedel, S.; and Kiela, D. 2020. Retrieval-Augmented
+Generation for Knowledge-Intensive NLP Tasks. Neural In-
+formation Processing Systems.
+Li, M.; Zhao, Y.; Zhang, W.; Li, S.; Xie, W.; Ng, S.-K.;
+Chua, T.-S.; and Deng, Y. 2025a. Knowledge Boundary of
+Large Language Models: A Survey. In Che, W.; Nabende,
+J.; Shutova, E.; and Pilehvar, M. T., eds., Proceedings of the
+63rd Annual Meeting of the Association for Computational
+Linguistics (Volume 1: Long Papers), 5131–5157. Vienna,
+Austria: Association for Computational Linguistics. ISBN
+979-8-89176-251-0.
+Li, X.; Dong, G.; Jin, J.; Zhang, Y.; Zhou, Y.; Zhu, Y.;
+Zhang, P.; and Dou, Z. 2025b. Search-o1: Agentic Search-
+Enhanced Large Reasoning Models. In Christodoulopoulos,
+C.; Chakraborty, T.; Rose, C.; and Peng, V., eds., Proceed-
+ings of the 2025 Conference on Empirical Methods in Natural
+Language Processing, 5420–5438. Suzhou, China: Associa-
+tion for Computational Linguistics. ISBN 979-8-89176-332-
+6.
+Moskvoretskii, V.; Marina, M.; Salnikov, M.; Ivanov, N.;
+Pletenev, S.; Galimzianova, D.; Krayko, N.; Konovalov, V.;
+Nikishina, I.; and Panchenko, A. 2025. Adaptive retrieval
+without self-knowledge? bringing uncertainty back home.
+In Proceedings of the 63rd Annual Meeting of the Associa-
+tion for Computational Linguistics (Volume 1: Long Papers),
+6355–6384.
+Ng, A. Y.; Harada, D.; and Russell, S. 1999. Policy invari-
+ance under reward transformations: Theory and application
+to reward shaping. In Icml, volume 99, 278–287. Citeseer.
+Oh, C.; Park, S.; Kim, T. E.; Li, J.; Li, W.; Yeh, S.; Du, X.;
+Hassani, H.; Bogdan, P.; Song, D.; and Li, S. 2026. Uncer-
+tainty Quantification in LLM Agents: Foundations, Emerg-
+ing Challenges, and Opportunities. arXiv:2602.05073.
+Press, O.; Zhang, M.; Min, S.; Schmidt, L.; Smith, N. A.; and
+Lewis, M. 2023. Measuring and narrowing the composition-
+ality gap in language models. In Findings of the Association
+for Computational Linguistics: EMNLP 2023, 5687–5711.
+Rafailov, R.; Sharma, A.; Mitchell, E.; Manning, C. D.; Er-
+mon, S.; and Finn, C. 2023. Direct preference optimization:
+Your language model is secretly a reward model. Advances
+in neural information processing systems, 36: 53728–53741.
+Schulman, J.; Wolski, F.; Dhariwal, P.; Radford, A.; and
+Klimov, O. 2017. Proximal policy optimization algorithms.
+arXiv preprint arXiv:1707.06347.
+Su, W.; Tang, Y.; Ai, Q.; Wu, Z.; and Liu, Y. 2024. DRA-
+GIN: Dynamic Retrieval Augmented Generation based on
+the Real-time Information Needs of Large Language Mod-
+els. In Ku, L.-W.; Martins, A.; and Srikumar, V., eds., Pro-
+ceedings of the 62nd Annual Meeting of the Association for
+Computational Linguistics (Volume 1: Long Papers), 12991–
+13013. Bangkok, Thailand: Association for Computational
+Linguistics.
+Sun, Z.; Wang, Q.; Yu, W.; Zang, X.; Zheng, K.; Xu, J.;
+Zhang, X.; Song, Y.; and Li, H. 2025. Rearter: Retrieval-
+augmented reasoning with trustworthy process rewarding. In
+Proceedings of the 48th International ACM SIGIR Confer-
+ence on Research and Development in Information Retrieval,
+1251–1261.
+Trivedi, H.; Balasubramanian, N.; Khot, T.; and Sabharwal,
+A. 2022.
+MuSiQue: Multihop Questions via Single-hop
+Question Composition. Transactions of the Association for
+Computational Linguistics, 10: 539–554.
+
+
+Trivedi, H.; Balasubramanian, N.; Khot, T.; and Sabharwal,
+A. 2023. Interleaving retrieval with chain-of-thought reason-
+ing for knowledge-intensive multi-step questions. In Pro-
+ceedings of the 61st annual meeting of the association for
+computational linguistics (volume 1: long papers), 10014–
+10037.
+Vashurin, R.; Fadeeva, E.; Vazhentsev, A.; Rvanova, L.;
+Vasilev, D.; Tsvigun, A.; Petrakov, S.; Xing, R.; Sadallah,
+A.; Grishchenkov, K.; et al. 2025.
+Benchmarking uncer-
+tainty quantification methods for large language models with
+lm-polygraph. Transactions of the Association for Computa-
+tional Linguistics, 13: 220–248.
+Wang, G.; Dai, S.; Ye, G.; Gan, Z.; Yao, W.; Deng, Y.; Wu,
+X.; and Ying, Z. 2025. Information Gain-based Policy Op-
+timization: A Simple and Effective Approach for Multi-Turn
+LLM Agents. arXiv preprint arXiv:2510.14967.
+Xu, S.; Pang, L.; Shen, H.; Cheng, X.; and Chua, T.-S. 2024.
+Search-in-the-chain: Interactively enhancing large language
+models with search for knowledge-intensive tasks. In Pro-
+ceedings of the ACM Web Conference 2024, 1362–1373.
+Xue, B.; Mi, F.; Zhu, Q.; Wang, H.; Wang, R.; Wang, S.;
+Yu, E.; Hu, X.; and Wong, K.-F. 2025. Ualign: Leveraging
+uncertainty estimations for factuality alignment on large lan-
+guage models. In Proceedings of the 63rd Annual Meeting
+of the Association for Computational Linguistics (Volume 1:
+Long Papers), 6002–6024.
+Yang, Z.; Qi, P.; Zhang, S.; Bengio, Y.; Cohen, W. W.;
+Salakhutdinov, R.; and Manning, C. D. 2018. HotpotQA:
+A Dataset for Diverse, Explainable Multi-hop Question An-
+swering. In Proceedings of the 2018 conference on empirical
+methods in natural language processing.
+Ye, F.; Yang, M.; Pang, J.; Wang, L.; Wong, D. F.; Yilmaz, E.;
+Shi, S.; and Tu, Z. 2024. Benchmarking llms via uncertainty
+quantification. Advances in Neural Information Processing
+Systems, 37: 15356–15385.
+Yu, Q.; Zhang, Z.; Zhu, R.; Yuan, Y.; Zuo, X.; Yue, Y.; Dai,
+W.; Fan, T.; Liu, G.; liu, j.; Liu, L.; Liu, X.; Lin, H.; Lin, Z.;
+Ma, B.; Sheng, G.; Tong, Y.; Zhang, C.; Zhang, M.; Zhang,
+R.; Zhang, W.; Zhu, H.; Zhu, J.; Chen, J.; Chen, J.; Wang,
+C.; Yu, H.; Song, Y.; Wei, X.; Zhou, H.; Liu, J.; Ma, W.-Y.;
+Zhang, Y.-Q.; Yan, L.; Wu, Y.; and Wang, M. 2025. DAPO:
+An Open-Source LLM Reinforcement Learning System at
+Scale. In Belgrave, D.; Zhang, C.; Lin, H.; Pascanu, R.;
+Koniusz, P.; Ghassemi, M.; and Chen, N., eds., Advances in
+Neural Information Processing Systems, volume 38, 113222–
+113244. Curran Associates, Inc.
+Zhang, C.; Yang, R.; Zhu, X.; Li, C.; Hu, T.; Dong, Y. R.;
+Yang, D.; and Collier, N. 2026a.
+Confidence Estima-
+tion for LLMs in Multi-turn Interactions.
+arXiv preprint
+arXiv:2601.02179.
+Zhang, J.; Choubey, P. K.; Huang, K.-H.; Xiong, C.; and
+Wu, C.-S. 2026b. Agentic Uncertainty Quantification. arXiv
+preprint arXiv:2601.15703.
+Zhang, W.; Li, X.; Dong, K.; Wang, Y.; Jia, P.; Li, X.; Zhang,
+Y.; Xu, D.; Du, Z.; Guo, H.; et al. 2026c. Process vs. outcome
+reward: Which is better for agentic rag reinforcement learn-
+ing. Advances in Neural Information Processing Systems,
+38: 58701–58729.
+Zhao, X.; Kang, Z.; Feng, A.; Levine, S.; and Song, D. 2025.
+Learning to reason without external rewards. arXiv preprint
+arXiv:2505.19590.
+Zheng, X.; An, K.; Wang, Z.; Wang, Y.; and Wu, Y. 2025a.
+StepSearch: Igniting LLMs search ability via step-wise prox-
+imal policy optimization. In Proceedings of the 2025 Confer-
+ence on Empirical Methods in Natural Language Processing,
+21816–21841.
+Zheng, Y.; Fu, D.; Hu, X.; Cai, X.; Ye, L.; Lu, P.; and
+Liu, P. 2025b.
+DeepResearcher: Scaling Deep Research
+via Reinforcement Learning in Real-world Environments.
+In Christodoulopoulos, C.; Chakraborty, T.; Rose, C.; and
+Peng, V., eds., Proceedings of the 2025 Conference on Em-
+pirical Methods in Natural Language Processing, 414–431.
+Suzhou, China: Association for Computational Linguistics.
+ISBN 979-8-89176-332-6.
+Zhou, Y.; Huang, H.; Liu, Y.; Dai, R.; Wang, X.; Zhang,
+X.; Shi, S.; and Deng, Y. 2026. Do Retrieval Augmented
+Language Models Know When They Don’t Know? In Pro-
+ceedings of the AAAI Conference on Artificial Intelligence,
+35158–35166.
