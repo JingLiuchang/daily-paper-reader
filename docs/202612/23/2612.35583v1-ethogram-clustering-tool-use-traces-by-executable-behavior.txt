@@ -1,0 +1,532 @@
+Title: ETHOGRAM: Clustering Tool-Use Traces by Executable Behavior
+
+URL Source: https://arxiv.org/pdf/2612.35583v1
+
+Published Time: Wed, 23 Dec 2026 01:03:13 GMT
+
+Number of Pages: 15
+
+Markdown Content:
+## ETHOGRAM: Clustering Tool-Use Traces by Executable Behavior 
+
+Harsh Amin 1, Evren Yortucboylu 2, Vishaal Kapoor 2, Sarthak Ahuja 2,Mariam Dundua 2, Neda Kordjazi 2, Rebecca Steinert 21University of British Columbia 2Amazon 
+
+{yortuc,vishaalk,sarahuja,madundua,nedakord}@amazon.com rsteinrt@amazon.de 
+
+Abstract 
+
+Production LLM agents emit large volumes of tool-use traces, most of which repeat a small number of underlying procedures. We present ETHOGRAM, a system that clusters agent traces by their executed behavior, the ordered sequence of tool calls, rather than by the user request that triggered them, to distill redundant traffic into representative scenario candidates and surface traces that match no known behavior as potential drift for review. Two difficulties shape the design. Execution order carries signal, so we embed each tool call separately and align traces with Dynamic Time Warping (DTW); a controlled compari-son shows order-agnostic optimal transport and retry-penalizing edit distance both do worse. And with no ground-truth labels, we validate with a label-free suite spanning three indepen-dent families (structure from the raw calls, a held-out cross-modal check on user text the clusterer never sees, and an LLM-perceptual audit), plus a matched-coverage test that sepa-rates real gains from methods that merely clus-ter fewer traces. On two production corpora from different agent architectures, per-call em-bedding with DTW raises tool-set contrast, an embedding-independent measure of how much more tool vocabulary traces share within a clus-ter than across clusters, by about 24% over the deployed baseline, and in production it distills recurring traffic into a few hundred candidate regression scenarios. 
+
+1 Introduction 
+
+A deployed LLM agent accumulates thousands of tool-use traces a day, yet most repeat a small set of underlying procedures: a user who types “my inbox is full” and one who types “I can’t receive email” can trigger the identical mailbox-quota-reset procedure. Knowing which distinct behaviors a corpus contains is useful in two ways: each re-curring behavior becomes a candidate regression-test scenario standing in for its thousands of near-duplicates (still needing an oracle, §6), and a trace matching nothing seen before is a candidate drift signal worth reviewing before it causes a field re-gression. This paper recovers that set of behaviors from traces alone. An agent trace is the ordered record of tool calls, arguments, and results in a session. Agent frame-works such as LangGraph and AutoGen emit ex-actly this structure as a byproduct of every run (Yao et al., 2022; Patil et al., 2023; Qin et al., 2024), so the data is already available; what is missing is a way to organize it by behavior. Manually curated test suites do not scale and drift out of sync with real usage, so we build the catalog bottom-up from production traffic. No behavior labels exist, so we treat this as un-supervised clustering, and it differs from ordinary text clustering in two ways that drive the design. First, the relevant notion of similarity is behavioral :two traces are equivalent if they invoke the same tools in a compatible order, regardless of how the user phrased the request. Second, execution order usually carries signal: reading a knowledge base 
+
+then filing a ticket is an informed action, filing then 
+
+reading is a blind one. This is not always so, since two independent requests in one utterance may run in either order with the same result, so we target single-goal procedures and segment multi-goal ses-sions before clustering. With no labels, validation is as much of the problem as clustering (§4). We call the framework ETHOGRAM. Its contri-butions are: 1. A behavioral clustering method for agent traces that embeds each tool call separately, aligns traces with order-aware Dynamic Time Warping, and clusters with ensemble HDB-SCAN, plus LLM-based segmentation of multi-goal sessions (§3). 2. A label-free validation methodology that combines three independent signal fami-arXiv:2612.35583v1 [cs.SE] 21 Dec 2026 lies (structural, cross-modal, and LLM-perceptual) under a win rule that credits a change only when independent families agree and the gain survives a matched-coverage test (§4). 3. A controlled distance comparison estab-lishing that order-agnostic optimal transport and retry-penalizing edit distance both lose to DTW on sequential agent traces (Appen-dices B–C). We evaluate on two production corpora with de-liberately contrasting architectures: RAG-Agent, read-dominated, and IT-Agent, mixed read/write (§5), both under active monitoring in the deployed system (§6). 
+
+2 Problem Formulation 
+
+Traces and episodes. An agent trace τ =(c1, . . . , c T ) is an ordered sequence of tool calls, each ci = (name i, args i, result i), of varying length T . We keep it variable-length and pair it with an order-aware distance, since aggregating per-call features to a fixed-dimensional vector discards execution order. The raw user request is excluded from the clustering input (its language volume over-whelms the tool-procedure signal) and kept only for validation and display. The unit of clustering is the episode , the contiguous subsequence serving one user goal: clustering a whole multi-goal ses-sion would blend two procedures into one vector, so we segment such sessions first (§3.5). 
+
+Behavior vs. intent. We distinguish behavioral 
+
+equivalence (traces execute the same tool-call pro-cedure: same tools, argument patterns, and com-patible order) from intent equivalence (the opening requests express the same goal, regardless of execu-tion path). These axes turn out to be nearly indepen-dent: measuring agreement with the Adjusted Rand Index (ARI) (Hubert and Arabie, 1985), clustering on intent text alone agrees only weakly with the behavioral partition (ARI 0.07 on IT-Agent, 0.19 
+
+on RAG-Agent; Appendix D, Figure 5). Intent groups traces by topic, behavior by executed proce-dure: complementary, not substitutable (Perkins and Yang, 2019; Lin et al., 2020; Zhang et al., 2021). Its role here is a held-out validation sig-nal (§4) and dashboard display, never a clustering input. 
+
+Objective. We sort traces into groups that each capture one recurring behavior, setting the rest aside as noise; the groups form the agent’s 
+
+ethogram . A good partition C = {C1, . . . , C k, N } 
+
+(i) puts behaviorally similar traces together (high within-group tool-set homogeneity), (ii) maximizes coverage 1 − |N | /N without collapsing everything into one group, and (iii) is deterministic (rerun-stability ARI =1 .0). 
+
+3 Method 
+
+Our distance is Dynamic Time Warping (DTW) (Sakoe and Chiba, 1978), the stan-dard order-aware alignment for unequal-length sequences. Because warping (stretching or repeating elements, never reordering) is free, two traces differing only in retry count align at zero cost while a reordering (read-then-write vs. write-then-read) cannot be hidden; §3.3 gives the objective, Appendix B the case against alternatives. The pipeline processes a raw trace corpus through five stages: serialization, per-call embed-ding, DTW distance, ensemble clustering, and cov-erage gating (Figure 1). A central requirement is de-terminism : the pipeline must produce bit-identical output on repeated runs, because it reconciles new clusters against previous batches and triggers down-stream test generation. The stages that use hosted LLMs (the segmenter and, optionally, a hosted en-coder) are not bit-stable, so we cache their outputs at ingestion (§3.1); every re-run then reads frozen vectors and boundaries. Seeding is not enough, since providers do not guarantee identical outputs over time even at fixed seed and temperature 0, so caching buys reproducibility, ruling out compo-nents that cannot be frozen. 
+
+3.1 Per-Call Serialization 
+
+To embed a tool call with a text encoder, we first 
+
+serialize it: render the call (its name, arguments, and result) into one canonical text string via a fixed deterministic rule set that drops fields with no be-havioral signal (timestamps, request IDs), normal-izes bounded-variation fields (boolean flags), keeps signal-carrying fields (tool name, key arguments), and truncates results to 50 characters. An abla-tion study shows the serializer sits on a robust plateau (every variant ARI ≥ 0.61 ), with one in-structive exception that keeps it tool-agnostic (§5, Appendix D). 1 session, 2 user goals                                           
+
+> reset_mbx check_quota goal 1
+> grant_access notify_owner goal 2
+> ⇒2 episodes Segment 1
+> reset_mbx ↦→v1
+> check_quota ↦→v2
+> ...
+> Eτ∈RT×d
+> dense-only, cached once at ingest
+> Per-call embed 2
+> τa:• • •◦
+> τb:••◦•
+> free-warp align
+> (order-aware)
+> ⇒d(τa, τ b)
+> retries warp free
+> DTW distance 3
+> mcs 3. . .K ⋆runs
+> →co-association
+> ≥0.7→conn. comp. drop <3→noise
+> K⋆auto-selected (size-driven knee)
+> Ensemble cluster 4
+> C1“reset mailbox”
+> C2“provision access”
+> C3“KB lookup” ...
+> +N(unmatched) = the ethogram
+> Ethogram 5
+> Coverage gate & drift loop (ingestion path). A mean-pooled vector from the same per-call embeddings scores each new trace by cosine against cluster medoids at threshold θ. Traces above θare already covered; those below are flagged as potentially novel , accumulated, and fed back into the next batch recluster , re-entering at stage 3 and passing through stages 3–4 again, where they may form a new behavior ( Ck+1 ), a new entry in the ethogram.
+> embeddings drift →re-enter stage 3
+
+Figure 1: The behavioral clustering pipeline. (1) Multi-goal sessions are segmented into single-goal episodes .
+
+(2) Each tool call is embedded independently into a per-call matrix Eτ , cached once at ingestion for determinism. 
+
+(3) DTW aligns episodes order-aware, warping retries at zero cost. (4) Ensemble HDBSCAN over mcs 3–K⋆ feeds a co-association connected-components finalizer. (5) The clusters plus a noise set form the ethogram . On the ingestion path (bottom band), an order-blind mean-pool coverage gate flags potentially novel traces; the dashed arrow shows them re-entering at stage 3, so a new behavior enters the catalog only once it clusters. Tool names are illustrative. 
+
+3.2 Per-Call Embedding 
+
+Rather than pooling an entire trace into a single vec-tor, we embed each serialized call independently 
+
+using a dense text encoder (BGE-M3 (Chen et al., 2024; Xiao et al., 2024) or Cohere embed-v4). This produces a variable-length matrix Eτ ∈ RT ×d for each trace of length T .Embedding each call separately keeps the tool-name signal from being averaged away: when a trace is pooled into one vector and the tool vo-cabulary is small, tool names drown and clusters form on argument patterns instead of procedures (cf. late-interaction retrieval (Khattab and Zaharia, 2020; Reimers and Gurevych, 2019)). It also re-moves the need for the earlier pipeline’s sparse lexical channel (Formal et al., 2021), whose gain does not survive matched coverage (§5); the en-coder is quality-free here, with Cohere embed-v4 and BGE-M3 tied (Appendix D). 
+
+3.3 Dynamic Time Warping Distance 
+
+The objective DTW minimizes, for two trace em-beddings Ea ∈ RTa×d and Eb ∈ RTb×d, is DTW (Ea, Eb) = min 
+
+> π∈A (Ta,T b)
+
+∑︂ (i,j )∈π
+
+dcos (︁ e(i) 
+
+> a
+
+, e(j)
+
+> b
+
+)︁ 
+
+(1) where dcos (u, v) = 1 − u · v/(∥u∥ ∥ v∥) is 1 mi-nus cosine similarity and π ∈ A (Ta, T b) is a mono-tone alignment (advancing by (+1 , 0) , (0 ,+1) , or 
+
+(+1 ,+1) ; monotonicity forbids reordering). We nor-malize by Ta+Tb for comparability and impose no Sakoe–Chiba band (Sakoe and Chiba, 1978): warping is free, the right model for the retries and polling loops pervasive in agent traces (Ap-pendix B, Figure 3). For the coverage gate (§3.6), which needs a point-to-point similarity, we mean-pool the same per-call embeddings. 
+
+3.4 Ensemble HDBSCAN with Co-Association Finalizer 
+
+We apply HDBSCAN (Campello et al., 2013; McInnes et al., 2017) in an ensemble in-spired by evidence accumulation (Fred and Jain, 2005) and multi-level clustering across granular-ities (Singh et al., 2017): run HDBSCAN at ev-ery min_cluster_size ∈ { 3, . . . , K ⋆}, build a co-association matrix Aij (fraction of runs grouping traces i, j ), then link pairs with Aij ≥ θ (θ=0 .7)into connected components, dropping components of size < 3 to noise. Linking by threshold and connected components (rather than a second HDB-SCAN pass, which we found order-dependent) makes the finalizer deterministic (ARI =1 .0); the threshold is inert because A is sharply bimodal (96.8% of entries at 0.0, 2.3% at 1.0), so any 
+
+θ ∈ [0 .5, 0.8] gives the same partition. The ceiling 
+
+K⋆ is auto-selected per run by a knee on the con-trast curve because its location depends on corpus size (§5). 
+
+3.5 Episode Segmentation 
+
+Before clustering, a conservative LLM segmenter (Claude Haiku, temperature 0, biased toward “when in doubt, keep together”) reads the con-versation and emits boundary turn-indices, reach-ing boundary-F1 0.917 on a 19-session gold set (inter-rater ceiling 0.93 ) where lexical and change-point segmenters degrade. Boundaries are cached by session ID, so clustering stays bit-identical on rerun. Segmentation is the only refinement that lifts the embedding-independent metric ( +0 .026 ,
+
+p < 0.001 ) rather than just the internal geometry, and 256 whole-session-noise sessions become clus-terable after splitting. We require ≥ 3 calls per episode, applying the floor at the session level to recover thin episodes without admitting single-call noise. 
+
+3.6 Coverage Gate 
+
+At ingestion each new trace is scored against cluster centroids by mean-pooled cosine similarity; those below a calibrated threshold θ are flagged as poten-tially novel and queued for the next recluster. This mean-pool is order-blind, so the gate is a first-stage 
+
+recall filter , not the final novelty decision, and its AUC > 0.99 (Youden’s J on held-out membership) reflects reproduction of existing membership rather than drift efficacy; an order-aware two-stage gate is future work. 
+
+4 Validation Without Labels 
+
+With no ground truth, a single internal index such as silhouette is not enough: it rewards what-ever geometry the embedding produces, so a method can score well while grouping unrelated traces (Rousseeuw, 1987; Liu et al., 2008). We build validation around one principle, no method should look good without actually grouping be-havior , and report metrics from three independent families. 
+
+Structural (primary). Tool-set contrast is com-puted from the raw tool calls, outside the embed-ding the clustering optimizes, so the algorithm can-not inflate it. With tools (τ ) the set of tool names in 
+
+τ and J their Jaccard overlap, for a partition C it is mean within-cluster minus mean between-cluster overlap: TS (C) = mean  
+
+> a,b same
+
+J(τa, τ b) − mean  
+
+> a,b diff.
+
+J(τa, τ b). (2) 
+
+Sequence contrast replaces J with an ordered-overlap similarity LCS (τa, τ b)/ max( Ta, T b) over the tool-name sequences, rewarding clusters whose members call the same tools in the same order , the axis that order-agnostic distances fail to improve. 
+
+Cross-modal. Held-out intent contrast is a cross-modal sanity check, not ground truth (behav-ior and intent are near-orthogonal, §2): it embeds each trace’s opening user request (never seen by the clusterer) and measures within- vs. between-cluster cosine similarity under the behavioral partition. A positive value shows behavioral clusters also group semantically related requests, corroborating the par-tition without adjudicating it: RAG-Agent +0 .197 ,IT-Agent +0 .079 , both far above their permutation nulls. 
+
+LLM-perceptual. A judge (Zheng et al., 2023) shown three traces from one cluster plus an in-truder from another identifies the odd one out at 
+
+∼0.99 (topic intrusion (Chang et al., 2009; Lau et al., 2014)). This saturates once clusters are tool-homogeneous, so a harder blind panel of eight judges also scores coherence and head-to-head pref-erence under a locked rubric enforcing entity inde-pendence : two traces that reset quotas for different users are the same procedure and must be scored the same (model, prompts, rubric in Appendix E). 
+
+Guards and the win rule. Two guards keep a gain honest. Matched-coverage ∆ re-scores both methods on only the traces both clustered, since a method can raise contrast simply by sending hard traces to noise; a positive shared-set ∆ means real structure (this is what rejects the sparse chan-nel, §3). Null-model significance shuffles clus-ter labels 1,000 times (sizes preserved) and com-pares (Liu et al., 2008); observed contrast exceeds all permutations, so we report p < 0.001 (not a 
+
+z-score, which with 1,000 draws would overstate the resolution). These seven metrics are not in-dependent: tool-set contrast, its significance, and its matched-coverage re-scoring are one quantity three ways, and the two LLM checks share a fam-ily, so they collapse to three families (structural, cross-modal, LLM-perceptual), and we claim no human-judgment family. A change is a win only if no metric regresses, at least two independent fami-lies improve, and matched-coverage confirms the gain is structure, not coverage-shedding. 
+
+5 Experiments and Results 
+
+5.1 Corpora 
+
+We evaluate on two production corpora with delib-erately contrasting architectures (Table 1). RAG-Agent is a retrieval-augmented enterprise assistant dominated by knowledge-base reads, with high Table 1: Corpora and which experiments use each. RAG-Agent and IT-Agent come from a single orga-nization; see Limitations. 
+
+RAG-Agent IT-Agent Extended 
+
+Raw traces 8,314 496 7,558 Clusterable 7,558 496 6,800 ep. Tools 20+ 15 20+ Noise % 64.8 13.3 51.5 Unit session session episode 
+
+noise (64.8%) because its one-off queries rarely re-cur; IT-Agent is an IT-support agent mixing reads and writes, with low noise (13.3%). Extended-Agent is the full multi-turn session log behind RAG-Agent, segmented into 6,800 episodes; “Ex-tended” is the wider multi-turn scope , not a larger count, and it is the corpus for all distance and ceil-ing experiments. 
+
+5.2 Baseline and Ablations 
+
+Our baseline, Deployed-Baseline , is the clustering pipeline this work replaces (whole-trace embed-ding with a dense-sparse hybrid distance), so gains are measured against a running system, not a straw-man. We ablate one serializer or distance parame-ter at a time (dense-sparse mixing weight, result-truncation length, and field inclusion), holding ev-erything else fixed (Appendix D, Table 4). Every variant produces flat contrast, so the improvements below (per-call embedding, DTW, segmentation) are architectural , not tuning. The one exception is instructive: dropping read-calls on RAG-Agent destroys the partition (ARI 0.06 ), so read calls are 
+
+the behavioral signal there and the serializer stays tool-agnostic (Appendix D). 
+
+5.3 Per-Call + DTW vs. the Deployed Baseline 
+
+Replacing whole-trace pooling with per-call em-bedding + DTW improves both structural axes on both corpora (Figure 2); on RAG-Agent the tool-set contrast gain is ∆ = +0 .107 (95% CI 
+
+[+0 .075 , +0 .115] ). RWMD, the order-agnostic transport variant, matches DTW on tool-set con-trast but its sequence contrast collapses far below. The gain is real structure, not DTW declin-ing more hard traces. Under matched coverage the shared-set ∆ stays positive on both axes and corpora ( +0 .011 on RAG-Agent, +0 .022 on IT-Agent) while the rejected sparse channel turns neg-ative ( −0.004 ; Figure 6). It sits below the raw ∆
+
+by construction (the intersection drops the traces the methods cluster differently), so we headline the Deployed base. (whole-trace) Mean-pool RWMD DTW (ours)      
+
+> 0.30 0.35 0.40 0.45 0.50 0.55 0.60 Contrast
+> 0.454 0.472 0.554 0.562 0.360 0.376 0.426 0.516
+> RAG-Agent (8.3k)
+> Deployed base. (whole-trace) Mean-pool RWMD DTW (ours)
+> 0.487 0.483 0.498 0.527 0.351 0.379 0.380 0.407
+> IT-Agent (496)
+> tool-set sequence
+> Per-call + DTW improves behavioral contrast on both agent architectures
+
+Figure 2: Per-call + DTW vs. the whole-trace deployed baseline and two intermediate representations (IT-Agent panel uses BGE-M3; Appendix D reports the Cohere run). Solid bars are tool-set contrast, hatched bars se-quence contrast; the dashed line marks the baseline. DTW is the only method lifting both axes on both cor-pora; RWMD’s tall solid but short hatched bar is the order-agnostic collapse made visible. 
+
+raw ∆ and use the shared-set ∆ as the coverage-shedding guard. Held-out intent contrast is main-tained ( 0.197 → 0.205 ) and the intrusion score held ( 0.99 ), so the improvement costs nothing in cross-modal agreement or coherence. 
+
+Distance choice. A controlled comparison vary-ing only the distance gives DTW the best qual-ity/coverage balance, with order-agnostic transport the consistent loser on sequence structure. Exact optimal transport ties on tool-set contrast ( 0.525 
+
+vs. DTW’s 0.535 ) but its sequence contrast col-lapses to 0.415 (DTW 0.499 ); on IT-Agent it loses on both axes at the least coverage, so the loss is structure. Edit distance is mixed rather than beaten; a matched-coverage ∆ across the family is the proper arbiter, leaving DTW best on Extended-Agent and best coverage-preserving on IT-Agent (Appendices B–C). 
+
+5.4 Ensemble Ceiling and Stability 
+
+The ensemble ceiling K⋆ is auto-selected per run rather than fixed. Widening it from mcs {3–7}
+
+to {3–15 } on Extended-Agent is a coverage win at held quality : coverage rises +1 .8pp while the matched-coverage ∆ is +0 .001 (a tie). Because the knee uses the same contrast family scored later, we treat the ceiling as an operating choice, not in-dependent evidence (Appendix D). Crucially the right ceiling tracks corpus size , not architecture: subsampling Extended-Agent to IT-Agent’s scale flips the sign of the widening effect (a small corpus has too few members per behavior, so a wide ceil-ing over-merges), which is why the deployed sys-tem recomputes it per run with a coverage-guarded plateau knee (Appendix D, Figure 7). The partition is stable and non-random: re-clustering on 20% subsamples gives ARI 0.898 
+
+(RAG-Agent) and 0.828 (IT-Agent) against the full-corpus partition, rerun determinism is ARI =1 .0
+
+by construction, and every deterministic metric ex-ceeds all 1,000 label permutations ( p < 0.001 ). A blind eight-judge panel finds no coherence degra-dation (not significant at n=16 ; Appendix D). A pure-LLM upper bound (ARI 0.84 across runs, un-stable names), noise recovery, cross-encoder parity, a symbolic baseline, and a ToolBench result are in Appendix D. 
+
+6 Deployment 
+
+Onboarding a new agent needs only a lightweight adapter that normalizes its raw traces into the com-mon tool-call schema; the clustering, validation, and gating stages are agent-agnostic. 
+
+Cost. Clustering runs as a periodic batch, not in the request path. A full recluster of Extended-Agent ( ∼6,800 episodes) from cached vectors takes about 13 minutes on one machine, dominated (∼85%) by the O(T 2) DTW distance. Embed-once-at-ingestion amortizes embedding across reclusters, so reclustering cadence, not latency, is the operational lever. 
+
+Scenario generation. A cluster is triggered into a scenario only when it clears deployment thresh-olds (minimum trace count, at least two distinct users, a recency window), so one-off behaviors do not spawn spurious tests. Each triggered cluster yields one scenario seed from its medoid trace, spliced byte-exactly from the parent session: afaithful replay of what the agent did, not an or-acle for what it should do. RAG-Agent’s clustered traffic distills to roughly 380 candidate scenarios, an order-of-magnitude cut in test-authoring sur-face (Yoo and Harman, 2012; Fraser and Arcuri, 2013); the store must redact sensitive arguments. 
+
+Drift detection. Traces below the coverage-gate threshold are flagged as potential drift (Gama et al., 2014; Lu et al., 2020); accumulated flagged traces are reclustered next batch, and a new triggered clus-ter surfaces for review: a candidate new behavior entering the catalog before it causes a field regres-sion. 
+
+7 Related Work 
+
+Process-mining trace clustering (Song et al., 2009; van der Aalst et al., 2004; Bose and van der Aalst, 2009; De Weerdt et al., 2013) is the clos-est framing but operates on symbolic activity labels from a small alphabet; our contribution extends its long-established alignment distances to open-vocabulary, semantically-embedded calls, with the finding that free-warp alignment beats penalized edit distance. DTW clustering is standard for nu-meric time series (Sakoe and Chiba, 1978; Petit-jean et al., 2011; Aghabozorgi et al., 2015); un-like soft-DTW (Cuturi and Blondel, 2017) or deep temporal clustering (Madiraju et al., 2018) we pri-oritize determinism and interpretability. Agent benchmarks (Qin et al., 2024; Yao et al., 2024; Trivedi et al., 2024; Liu et al., 2024; Jimenez et al., 2024) measure how well an agent performs on fixed tasks; we ask which behaviors appear in or-ganic traffic. Two contemporaneous efforts cluster recurring traces toward compilation (TraceCom-piler (El Yadouni and Li, 2026) into workflows, Muscle Memory (Omran et al., 2026) into special-ist agents) over whole-conversation embeddings; we instead treat clustering-and-validation as the contribution, embed per call, and validate without labels. Recent trace-analysis work (Vu et al., 2026; Lopez-Miguel et al., 2026; Lu et al., 2026; Li et al., 2026) puts an LLM inside the induction loop, so yields no reproducible partition. Label-free evalu-ators (Rousseeuw, 1987; Hennig, 2007; Liu et al., 2008; Zheng et al., 2023; Liu et al., 2023) each capture one facet; ours is their composition under a win rule requiring cross-family agreement. 
+
+8 Conclusion 
+
+Agent traces should be grouped by what they do ,not by what the user asked for: behavior and in-tent are near-orthogonal, so a tool-call-only, order-aware representation lifts tool-set contrast, our primary embedding-independent metric, by about 24% over the deployed baseline. Without labels the claim is only as trustworthy as its evaluation, so the label-free suite is as much a contribution as the clustering, and two negative results (order-blind transport, penalized edit distance) support it. 
+
+Limitations 
+
+Single-organization data. Both corpora come from one organization’s production agents; agree-ment across two contrasting architectures (read-dominated vs. read/write; 13% vs. 65% noise) is a within-organization credibility argument, not cross-organization generalization. The public ToolBench result (Appendix D) is significant but weak, be-cause no public corpus of organic agent traffic with behavioral recurrence exists. A second organiza-tion’s organic traffic is the strongest open general-ization test. 
+
+Deployment efficacy unmeasured. We validate clustering quality, not downstream outcomes: a generated scenario is a faithful replay that still needs an oracle before it is a test (§6), so a bad 
+
+execution could be enshrined as expected behavior, and we do not report whether scenarios catch real regressions or quantify the drift path’s operational load (flag rate, review burden). A concrete deploy-ment outcome (regressions caught, drift alerts per 
+
+1,000 traces) is what would connect the method to value, and is future work. 
+
+Perceptual validation is LLM-only. Both per-ceptual checks (§4) use LLM judges, so they form a single family that may share blind spots with the encoder upstream, and we claim no human-judgment family. A small blind human audit under the entity-independence rubric (expert judgments on hard within- vs. cross-cluster pairs, comparing DTW against the deployed baseline and the sym-bolic and edit-distance baselines) would give an external anchor for what counts as the same behav-ior, and is the strongest remaining check. We scope it as future work. 
+
+Computational cost. DTW has O(N 2T 2) pair-wise complexity; on our largest corpus the distance matrix is ∼85% of the ∼13-minute recluster (§6). Approximate methods (band constraints, Pruned-DTW) could reduce this beyond ∼50 k traces. 
+
+Homogeneous tool vocabularies. When an agent uses very few tools ( e.g. , 3), per-call em-bedding may not discriminate, as seen in cross-project validation on a software-engineering agent; richer per-call features (sub-argument hashing) are a possible mitigation. The method suits agents with diverse tool vocabularies and order-carrying procedures, and the distance conclusions (§5, Ap-pendix B) should be read with this constraint. 
+
+Learned representations and recalibration. 
+
+The pipeline is deterministic and unsupervised: no ground-truth labels exist, and using the cluster as-signments themselves for fine-tuning would be cir-cular, while the deployed system needs bit-identical reproducibility that a retrained model cannot guar-antee. A labeled behavioral-equivalence dataset would open the door to contrastive fine-tuning of the per-call encoder, with the validation suite here as the yardstick. Separately, the coverage-gate threshold θ needs recalibration (AUC + Youden’s J) when switching encoders; we do not yet automate this. 
+
+Ethical Considerations 
+
+Data provenance and privacy. Both corpora are production tool-use traces accessed within the op-erating organization under its data-governance and access-control policies, and traces reaching the LLM segmenter and judges are processed under the same policy that governs the agents’ own model calls. Clustering consumes only the tool-call chan-nel (names and arguments), never the user’s utter-ance; user text enters only the held-out cross-modal check (§4), read by an automated metric. Scenario generation is the one stage that persists real session content, so its store must redact sensitive arguments before writing (§6). 
+
+Human annotation. The only human labeling in this work is the 19-session gold set used to score the segmenter (§3.5), annotated by members of the research team on traffic they were already au-thorized to access. No external annotators were recruited and no crowd work was commissioned. 
+
+Risks and intended use. ETHOGRAM de-scribes what an agent did, not what it should do. Its catalog mirrors the behavior distribution of observed traffic, so rare behaviors are under-represented and the resulting suite should not be read as a fairness or safety audit. Gating scenarios on at least two distinct users (§6) limits per-user inference, and we see no dual-use concern beyond ordinary production observability. 
+
+Data availability. The production corpora are proprietary and cannot be released. We report metric definitions and methodological detail suffi-cient to reproduce the pipeline on other agent-trace datasets, and we report a fully reproducible result on the public ToolBench corpus (Appendix D). 
+
+References      
+
+> Saeed Aghabozorgi, Ali Seyed Shirkhorshidi, and Teh Ying Wah. 2015. Time-series clustering – a decade review. Information Systems , 53:16–38. Anthony Bagnall, Jason Lines, Aaron Bostrom, James Large, and Eamonn Keogh. 2017. The great time
+
+series classification bake off: A review and exper-imental evaluation of recent algorithmic advances. 
+
+Data Mining and Knowledge Discovery , 31(3):606– 660. R. P. Jagadeesh Chandra Bose and Wil M. P. van der Aalst. 2009. Context aware trace clustering: Towards improving process mining results. In Proceedings of the 2009 SIAM International Conference on Data Mining (SDM) , pages 401–412. Ricardo J. G. B. Campello, Davoud Moulavi, and Jörg Sander. 2013. Density-based clustering based on hierarchical density estimates. In Pacific-Asia Con-ference on Knowledge Discovery and Data Mining (PAKDD) , pages 160–172. Jonathan Chang, Jordan Boyd-Graber, Sean Gerrish, Chong Wang, and David M. Blei. 2009. Reading tea leaves: How humans interpret topic models. In 
+
+Advances in Neural Information Processing Systems (NeurIPS) , volume 22. Jianlv Chen, Shitao Xiao, Peitian Zhang, Kun Luo, Defu Lian, and Zheng Liu. 2024. M3-Embedding: Multi-linguality, multi-functionality, multi-granularity text embeddings through self-knowledge distillation. 
+
+arXiv preprint arXiv:2402.03216 .Marco Cuturi. 2013. Sinkhorn distances: Lightspeed computation of optimal transport distances. In Ad-vances in Neural Information Processing Systems (NeurIPS) , volume 26. Marco Cuturi and Mathieu Blondel. 2017. Soft-dtw: A differentiable loss function for time-series. In Pro-ceedings of the 34th International Conference on Machine Learning (ICML) , pages 894–903. Jochen De Weerdt, Seppe vanden Broucke, Jan Van-thienen, and Bart Baesens. 2013. Active trace clustering for improved process discovery. IEEE Transactions on Knowledge and Data Engineering ,25(12):2708–2720. Salma El Yadouni and Guanyi Li. 2026. TraceCompiler: Skill-guided mining and compilation of LLM agent traces into mostly deterministic workflows. arXiv preprint arXiv:2608.02680 .Rémi Flamary, Nicolas Courty, Alexandre Gramfort, et al. 2021. POT: Python optimal transport. Journal of Machine Learning Research , 22(78):1–8. Thibault Formal, Benjamin Piwowarski, and Stéphane Clinchant. 2021. SPLADE: Sparse lexical and ex-pansion model for first stage ranking. In Proceedings of the 44th International ACM SIGIR Conference .Gordon Fraser and Andrea Arcuri. 2013. Whole test suite generation. IEEE Transactions on Software Engineering , 39(2):276–291. Ana L. N. Fred and Anil K. Jain. 2005. Combining mul-tiple clusterings using evidence accumulation. IEEE Transactions on Pattern Analysis and Machine Intel-ligence , 27(6):835–850. João Gama, Indr˙ e Žliobait˙ e, Albert Bifet, Mykola Pech-enizkiy, and Abdelhamid Bouchachia. 2014. A sur-vey on concept drift adaptation. ACM Computing Surveys , 46(4):1–37. Christian Hennig. 2007. Cluster-wise assessment of cluster stability. Computational Statistics & Data Analysis , 52(1):258–271. Lawrence Hubert and Phipps Arabie. 1985. Comparing partitions. Journal of Classification , 2(1):193–218. Ali Javed, Byung Suk Lee, and Donna M. Rizzo. 2020. A benchmark study on time series clustering. Ma-chine Learning with Applications , 1:100001. Carlos E. Jimenez, John Yang, Alexander Wettig, Shunyu Yao, Kexin Pei, Ofir Press, and Karthik Narasimhan. 2024. SWE-bench: Can language mod-els resolve real-world github issues? In International Conference on Learning Representations (ICLR) .Omar Khattab and Matei Zaharia. 2020. ColBERT: Effi-cient and effective passage search via contextualized late interaction over BERT. In Proceedings of the 43rd International ACM SIGIR Conference .Matt J. Kusner, Yu Sun, Nicholas I. Kolkin, and Kilian Q. Weinberger. 2015. From word embed-dings to document distances. In Proceedings of the 32nd International Conference on Machine Learning (ICML) , volume 37 of PMLR , pages 957–966. Jey Han Lau, David Newman, and Timothy Baldwin. 2014. Machine reading tea leaves: Automatically evaluating topic coherence and topic model quality. In Proceedings of the 14th Conference of the Euro-pean Chapter of the ACL (EACL) .Jiaqian Li, Yanshu Li, Boxuan Zhang, Ruixiang Tang, and Kuan-Hao Huang. 2026. TRACES: Proac-tive safety auditing for multi-turn LLM agents via trajectory-state modeling. In Proceedings of the Con-ference on Empirical Methods in Natural Language Processing (EMNLP) . ArXiv:2605.27690. Ting-En Lin, Hua Xu, and Hanlei Zhang. 2020. Dis-covering new intents via constrained deep adaptive clustering with cluster refinement. In Proceedings of the AAAI Conference on Artificial Intelligence ,volume 34, pages 8360–8367. Xiao Liu, Hao Yu, Hanchen Zhang, Yifan Xu, Xuanyu Lei, Hanyu Lai, Yu Gu, et al. 2024. AgentBench: Evaluating llms as agents. In International Confer-ence on Learning Representations (ICLR) .Yang Liu, Dan Iter, Yichong Xu, Shuohang Wang, Ruochen Xu, and Chenguang Zhu. 2023. G-Eval: NLG evaluation using GPT-4 with better human alignment. In Proceedings of the 2023 Conference on Empirical Methods in Natural Language Processing (EMNLP) .Yufeng Liu, David Neil Hayes, Andrew Nobel, and J. S. Marron. 2008. Statistical significance of clustering for high-dimension, low–sample size data. Journal of the American Statistical Association , 103(483):1281– 1293. Ignacio D. Lopez-Miguel, Andreas Happe, Jürgen Cito, Ezio Bartocci, Bettina Könighofer, and Martin Tap-pler. 2026. ATLAS: Discovering agent strategies through LLM-guided abstraction and automata learn-ing. In ACM/IEEE Int. Conf. on Model Driven Engineering Languages and Systems (MODELS) .ArXiv:2608.14352. Jie Lu, Anjin Liu, Fan Dong, Feng Gu, Joao Gama, and Guangquan Zhang. 2020. Learning under concept drift: A review. arXiv preprint arXiv:2004.05785 .Yi Lu, Wei Yu, and Jing Li. 2026. Using grounded theory for agent behavior analysis at scale. In Find-ings of the Association for Computational Linguistics: EMNLP . ArXiv:2608.30391. Naveen Sai Madiraju, Seid M. Sadat, Dimitry Fisher, and Homa Karimabadi. 2018. Deep temporal clus-tering: Fully unsupervised learning of time-domain features. arXiv preprint arXiv:1802.01059 .Leland McInnes, John Healy, and Steve Astels. 2017. hdbscan: Hierarchical density based clustering. Jour-nal of Open Source Software , 2(11):205. Gonzalo Navarro. 2001. A guided tour to approximate string matching. ACM Computing Surveys , 33(1):31– 88. Pouya Ghiasnezhad Omran, Soujanya Lanka, Qin Zhang, and Tanya Dixit. 2026. Muscle memory for agents: Compile not merely retrieve. arXiv preprint arXiv:2608.08995 .Shishir G. Patil, Tianjun Zhang, Xin Wang, and Joseph E. Gonzalez. 2023. Gorilla: Large language model connected with massive apis. arXiv preprint arXiv:2305.15334 .Hugh Perkins and Yi Yang. 2019. Dialog intent induc-tion with deep multi-view clustering. In Proceedings of the 2019 Conference on Empirical Methods in Nat-ural Language Processing (EMNLP-IJCNLP) , pages 4016–4025. François Petitjean, Alain Ketterlin, and Pierre Gançarski. 2011. A global averaging method for dynamic time warping, with applications to clustering. Pattern Recognition , 44(3):678–693. Gabriel Peyré and Marco Cuturi. 2019. Computational optimal transport. Foundations and Trends in Ma-chine Learning , 11(5–6):355–607. Yujia Qin, Shihao Liang, Yining Ye, Kunlun Zhu, Lan Yan, Yaxi Lu, Yankai Lin, Xin Cong, Xiangru Tang, Bill Qian, et al. 2024. ToolLLM: Facilitating large language models to master 16000+ real-world apis. In International Conference on Learning Representa-tions (ICLR) .Nils Reimers and Iryna Gurevych. 2019. Sentence-BERT: Sentence embeddings using siamese BERT-networks. In Proceedings of the 2019 Conference on Empirical Methods in Natural Language Processing (EMNLP) .Peter J. Rousseeuw. 1987. Silhouettes: A graphical aid to the interpretation and validation of cluster analysis. 
+
+Journal of Computational and Applied Mathematics ,20:53–65. Yossi Rubner, Carlo Tomasi, and Leonidas J. Guibas. 2000. The earth mover’s distance as a metric for image retrieval. International Journal of Computer Vision , 40(2):99–121. Hiroaki Sakoe and Seibi Chiba. 1978. Dynamic programming algorithm optimization for spoken word recognition. IEEE Transactions on Acoustics, Speech, and Signal Processing , 26(1):43–49. Sudhanshu Singh, Ritwik Chaudhuri, Manu Kuchhal, Sarthak Ahuja, and Gyana Parija. 2017. Multi level clustering technique leveraging expert insight. In 
+
+Joint Statistical Meetings .Minseok Song, Christian W. Günther, and Wil M. P. van der Aalst. 2009. Trace clustering in process min-ing. In Business Process Management Workshops (BPM 2008) , volume 17 of LNBIP , pages 109–120. Harsh Trivedi, Tushar Khot, Mareike Hartmann, Ruskin Manku, Vinty Dong, Edward Li, Shashank Gupta, Ashish Sabharwal, and Niranjan Balasubramanian. 2024. AppWorld: A controllable world of apps and people for benchmarking interactive coding agents. In Proceedings of the 62nd Annual Meeting of the Association for Computational Linguistics (ACL) .Wil M. P. van der Aalst, Ton Weijters, and Laura Maruster. 2004. Workflow mining: Discovering pro-cess models from event logs. IEEE Transactions on Knowledge and Data Engineering , 16(9):1128–1142. Hoang Vu, Marc Körner, Adrian Rebmann, Ani Kevorkian, Michael Perscheid, Daniel Berg, and Timotheus Kampik. 2026. Agent behavior mining: Generative AI agent governance in business pro-cesses. In Business Process Management (BPM) .ArXiv:2606.20669. Shitao Xiao, Zheng Liu, Peitian Zhang, Niklas Muen-nighoff, Defu Lian, and Jian-Yun Nie. 2024. C-pack: Packed resources for general chinese embeddings. In 
+
+Proceedings of the 47th International ACM SIGIR Conference .Shunyu Yao, Noah Shinn, Pedram Razavi, and Karthik Narasimhan. 2024. τ -bench: A benchmark for tool-agent-user interaction in real-world domains. arXiv preprint arXiv:2406.12045 .Shunyu Yao, Jeffrey Zhao, Dian Yu, Nan Du, Izhak Shafran, Karthik Narasimhan, and Yuan Cao. 2022. ReAct: Synergizing reasoning and acting in language models. arXiv preprint arXiv:2210.03629 .Shin Yoo and Mark Harman. 2012. Regression testing minimization, selection and prioritization: A survey. 
+
+Software Testing, Verification & Reliability , 22(2):67– 120. Hanlei Zhang, Hua Xu, Ting-En Lin, and Rui Lyu. 2021. Discovering new intents with deep aligned clustering. In Proceedings of the AAAI Conference on Artificial Intelligence , volume 35, pages 14365–14373. Lianmin Zheng, Wei-Lin Chiang, Ying Sheng, Siyuan Zhuang, Zhanghao Wu, et al. 2023. Judging LLM-as-a-judge with MT-bench and chatbot arena. In 
+
+Advances in Neural Information Processing Systems (NeurIPS), Datasets and Benchmarks Track .
+
+A DTW Alignment Illustration 
+
+Figure 3 shows DTW’s free warping on two short traces that run the same procedure but differ in how many times a status call was polled: both of τb’s 
+
+poll calls map onto τa’s single poll at zero added cost, so the retry does not make the traces look different, while a reordering could not be hidden because the alignment must stay monotone.        
+
+> search poll create notify τa
+> search poll poll create notify τb
+> retry warps free
+
+Figure 3: DTW alignment on two traces of the same behavior. τb polls once more; the dashed link maps both of its poll calls onto τa’s single poll at zero cost. A reordering cannot be hidden this way because the alignment must stay monotone. 
+
+B Why DTW: A Controlled Distance Comparison 
+
+The distance function is the most consequential design choice, and one where intuition can mis-lead. A trace is a variable-length sequence of embedding vectors, so the distance must handle variable-length inputs. Two families are plausi-ble: alignment-based distances (DTW, edit dis-tance) that respect order, and transport-based dis-tances (optimal transport, Word Mover’s Distance) that match distributions of vectors. We com-pare them on Extended-Agent (6,800 episodes, Cohere@1536-d embeddings, mcs 3–15 ensemble), holding embedding, corpus, and finalizer fixed and varying only the distance (Figure 4), following the controlled-comparison tradition of time-series clas-sification (Bagnall et al., 2017; Javed et al., 2020). DTW (free warp) EMD (exact OT) edit p=0.1 edit p=0.3 edit p=0.5      
+
+> 0.0 0.1 0.2 0.3 0.4 0.5 0.6 Within  between contrast
+> order-agnostic: seq signal collapses
+> 0.535 0.525 0.515 0.507 0.475 0.499 0.415 0.496 0.489 0.462
+> best
+> Distance comparison: free-warp DTW beats order-agnostic and penalized alternatives
+> Tool-set contrast Sequence contrast
+
+Figure 4: Distance comparison on Extended-Agent. DTW’s free warping gives the best observed qual-ity/coverage balance: it leads on tool-set contrast and is level with edit ( p=0 .1) on sequence contrast (0.499 vs. 0.497, within noise), which sheds more coverage to get there. Exact optimal transport ties on tool-set but its sequence contrast collapses (0.415) because it is order-agnostic—the one clean, cross-corpus separation here. Edit distance degrades monotonically as the indel penalty rises. 
+
+Optimal transport loses because it discards order. Exact Wasserstein-1 distance (POT’s 
+
+ot.emd2 (Flamary et al., 2021; Rubner et al., 2000; Peyré and Cuturi, 2019; Cuturi, 2013)) over the sets of per-call vectors is competitive on tool-set contrast (0.525) but its sequence contrast collapses to 0.415, the worst in the comparison. EMD’s optimal matching is order-agnostic: it may align the first call of one trace with the last of another whenever their embeddings are close, which for agent traces (read-then-write vs. write-then-read) discards the signal the clustering depends on. The Relaxed Word Mover’s Distance (RWMD) (Kusner et al., 2015), a fast lower bound, is equally order-blind, so order-agnosticism is intrinsic to unregu-larized transport, not an approximation artifact. 
+
+Edit distance loses because it penalizes valid warps. Levenshtein-style alignment (Navarro, 2001) respects order but charges a penalty p per insertion/deletion. Sweeping p ∈ { 0.1, 0.3, 0.5}
+
+yields tool-set contrast 0.515 / 0.507 / 0.476, mono-tonically worse as p rises. Retries and polling loops are pervasive in agent traces, and two traces that differ only in retry count should count as identical; DTW’s free warping aligns them at zero cost while the indel penalty punishes them. The monotone degradation shows any nonzero warp penalty hurts this data. 
+
+The second corpus. On IT-Agent (496 traces, identical embedding and finalizer, Table 2), exact EMD is again the weakest sequence-aware distance on both axes (0.482 / 0.368) while shedding the least coverage (7.9% noise vs. DTW’s 15.3%): it loses even though it declines the fewest traces, so its loss is real structure. DTW’s dominance does not fully replicate: penalized edit distance edges DTW on raw tool-set contrast (0.522 at p=0 .3
+
+vs. 0.501) but only by shedding far more cover-age (23.6% vs. 15.3%), the coverage-for-contrast trade our matched-coverage discipline discounts. The clean way to settle such a raw-score gap is a matched-coverage ∆ on the traces both distances cluster, exactly as in §5; computing it across the full distance family (rather than only for DTW vs. the deployed baseline) is future work, so the IT-Agent claim is stated as best coverage-preserving distance rather than outright winner. DTW remains the best coverage-preserving sequence-aware distance on both corpora. 
+
+Table 2: Distance comparison on IT-Agent (496 traces); 
+
+k is the cluster count. EMD is worst on both axes at the least noise and the fewest clusters ( k=19 vs. DTW’s 
+
+32 )—a real loss, not a coverage trade, and a signature of over-merging. Edit distance’s raw tool-set edge comes with heavy coverage-shedding at a comparable k.
+
+Distance T-set Seq Noise % k
+
+DTW (free warp) 0.501 0.394 15.3 32 Exact EMD 0.482 0.368 7.9 19 edit p=0 .1 0.511 0.380 17.7 32 edit p=0 .3 0.522 0.413 23.6 31 edit p=0 .5 0.515 0.451 27.2 39 
+
+The robust, cross-corpus finding is that order-agnostic transport is the worst sequence-aware dis-tance on both corpora, so the OT family is the wrong tool when execution order carries behav-ioral signal; DTW is the best or tied-best distance on both axes on Extended-Agent, and the best coverage-preserving distance on IT-Agent. 
+
+C Full Elastic-Distance Comparison 
+
+We extended the comparison to the full elastic-distance family the time-series literature treats as DTW’s natural competitors, on the identical Extended-Agent setup. Each competitor was tuned on a held-out 1,500-episode subsample and run at full scale with its best configuration (Table 3). TWED approaches DTW on sequence contrast (0.490 vs. 0.499) but sheds seven more points of coverage and trails on tool-set contrast, not gen-uine parity. OPW settles the order-aware-transport question: it ties DTW on tool-set contrast (0.533 vs. 
+
+Table 3: Elastic-distance comparison on Extended-Agent (6,800 episodes, Cohere@1536-d, mcs 3–15), each at its best subsample-tuned configuration; k is the cluster count (not recorded for the EMD run). DTW is best or tied-best on both axes at a mid-range k; OPW ties on tool-set but its sequence contrast falls to the order-agnostic EMD level. Reading contrast together with k guards against rewarding over-merging: LCSS scores worst at the fewest clusters, while MSM’s higher 
+
+k comes with lower contrast. 
+
+Distance T-set Seq Noise % k
+
+DTW (free warp) 0.535 0.499 51.5 245 TWED ( ν=0 .001 , λ =0 .5) 0.514 0.490 58.3 276 OPW ( λ1=1 , λ 2=0 .1) 0.533 0.432 53.8 271 MSM ( c=0 .5) 0.475 0.464 48.5 323 EDR ( ϵ=0 .3) 0.458 0.431 61.4 294 LCSS ( ϵ=0 .3) 0.409 0.327 54.0 222 Exact EMD 0.525 0.415 52.5 —
+
+0.535) but its sequence contrast collapses to 0.432, back at the order-agnostic EMD level. An explicit order-preserving prior recovers set-level structure yet still misses execution order in a way free-warp alignment does not, so the negative transport find-ing survives the transport family’s best attempt to reintroduce order. The sweep is single-corpus (Extended-Agent); replicating it on IT-Agent re-mains open (Limitations). 
+
+D Additional Experiments RAG-Agent IT-Agent 0.0 0.1 0.2 0.3 0.4 0.5 0.6 Tool-set contrast  0.454 0.214 0.487 0.234         
+
+> ARI(intent, behavior) = 0.07 0.19
+> (a) Intent behavior
+> Behavioral clustering Intent-only clustering
+> 0.0 0.1 0.2 0.3 0.4 0.5 0.6 Observed contrast (all far above 1,000-perm null, p<0.001)
+> Tool-set (A) Seq (A) Tool-set (B) Seq (B) Held-out intent (A)
+> 0.454 0.360 0.487 0.351 0.197
+> label-permutation null ~ 0
+> (b) All metrics chance
+
+Figure 5: (a) Behavioral clustering achieves far higher tool-set contrast than clustering on intent text alone; the two partitions barely agree (ARI 0.07 –0.19 ), con-firming intent and behavior are near-orthogonal axes (§2). (b) Every deterministic metric on both agents lands far above a 1,000 -permutation null ( p < 0.001 ;bars show the observed contrast against the near-zero label-permutation null, not a z-score); the held-out in-tent contrast, a modality never shown to the clusterer, is an independent cross-modal sanity check. 
+
+Serializer ablations. Every ablation produces flat contrast on both corpora (Table 4), so the pipeline sits on a robust plateau; the one excep-tion is dropping read-calls on RAG-Agent, which is catastrophic (ARI 0.06, 85% to noise), because a RAG assistant’s reads are its behavioral signal (§5). 
+
+Table 4: Serializer ablations: tool-set / sequence con-trast (higher is better). Both structural axes move to-gether across variants. ∗Coverage-shed (noise +2 .5pp); 
+
+> †
+
+catastrophic (ARI 0.06). 
+
+RAG-Agent IT-Agent Variant T-set Seq T-set Seq 
+
+Deployed-Baseline 0.454 0.360 0.487 0.351 dw=0.5 0.488 0.388 0.480 0.353 dw=0.9 0.442 0.356 0.472 0.353 No read-results 0.462 0.375 0.483 0.363 Truncate-20 0.524 ∗ 0.412 0.491 0.364 No read-calls 0.415 † 0.299 † 0.487 0.375 0.10 0.05 0.00 0.05 0.10 0.15 tool-set contrast vs deployed baseline      
+
+> RAG-Agent · DTW real structure
+> RAG-Agent · RWMD real structure
+> IT-Agent · DTW real structure
+> Sparse channel (rejected)
+> coverage artifact rejected
+> Matched-coverage disentangling separates real structure from coverage artifacts
+> Raw (full corpus)
+> on shared-clustered traces
+
+Figure 6: Matched-coverage disentangling (§5). Cir-cle: raw ∆ contrast over the full corpus; diamond: ∆
+
+recomputed on only the traces both methods clustered. A diamond that stays positive means real structure; one collapsing toward zero means a coverage artifact. DTW and RWMD keep a positive shared-set ∆; the rejected sparse channel’s gain vanishes. 
+
+Noise decomposition and second-pass recovery. 
+
+Both corpora carry substantial noise, of different character. On RAG-Agent, 94.9% of noise traces share their tool set with at least three other noise traces (structured noise, a large low-purity pool of knowledge-base searches differing only in query arguments), so its high noise is a coverage/recall gap, not a purity failure. On IT-Agent only 30.3% of noise is so shared. An additive second pass that re-clusters only the noise submatrix recovers 1,485 of 4,901 RAG-Agent noise traces (into 198 new clusters, dropping noise 64.8% →45.2%) and 54 of 66 on IT-Agent (13.3% →2.4%); recovered clusters have lower but positive contrast (0.381 / 0.438). The pass never touches the primary clusters, preserving determinism. 10 15 20 25 30 Ensemble ceiling (max min-cluster-size) 0.505 0.510 0.515 0.520 0.525 0.530 0.535 0.540 Tool-set contrast 
+
+> prior fixed (mcs 3 7)
+> chosen ceiling (mcs 3 15)
+> plateau (K = 12 15)
+> Ensemble ceiling: gains start at mcs 9, plateau by 12 15
+
+Figure 7: Ensemble-ceiling sweep on Extended-Agent (§5). Tool-set contrast is inert below mcs 9 (the prior fixed ceiling was 3–7, orange), rises through 9–12, and plateaus at 12–15. The coverage-guarded knee selects 15 here; its location is corpus-size-dependent, so the deployed system recomputes it per run. 
+
+Cross-encoder validation. Cohere embed-v4 and BGE-M3 reach statistical parity under per-call + DTW: matched-coverage ∆ < 0.005 , parti-tion ARI 0.86 on shared-clustered traces, and Co-here dimension is quality-free (256-d to 1536-d all give contrast 0.521–0.525). Cohere provides 
+
++6 points of coverage on RAG-Agent at identical quality, a legitimate operational advantage. 
+
+Blind LLM-panel audit. Eight independent judges evaluated 16 disagreement regions be-tween DTW and the deployed baseline under the locked entity-independent rubric (labels hidden). Mean absolute coherence was DTW 4.71 ±0.55 vs. deployed-baseline 4.57 ±0.59 (1–5 scale); head-to-head DTW 9, deployed-baseline 6, tie 1. At n=16 
+
+neither is significant (exact binomial p=0 .61 two-sided; coherence p≈0.34 , Cohen’s d=0 .25 ; both ceiling-loaded). The audit corroborates that DTW does not degrade judge-assessed coherence and il-lustrates the deployed baseline’s characteristic fail-ure mode (entity-level over-splits, separating “reset mailbox for user A” from “for user B”), but does not establish a significant member-level preference. Each region was rated by one judge (disjoint assign-ment), so no inter-rater coefficient is computable. 
+
+Does the embedding earn its cost? A sym-bolic baseline. Agent tool names form a small closed alphabet, so one could cluster directly on symbolic tool-name structure with no embedding. On IT-Agent, under the identical mcs 3–15 final-izer (Table 5), symbolic clustering inflates tool-set contrast (0.659 vs. 0.501) because that met-ric is computed on the very tool-name features the symbolic distance optimizes, a real hazard: the structural metrics, taken alone, can be gamed by construction. Two properties contain it. Acombined set+sequence symbolic distance beats the embedding on both structural axes only by collapsing to k=6 clusters (one 432-trace mega-cluster); at healthy granularity ( k≥25 ) it falls short on sequence contrast, so no symbolic configuration games both axes while preserving granularity. Cov-erage alone would not catch this over-merge, since the k=6 partition has lower noise (3%) than the embedding; the cluster count and largest-cluster size are what expose it, so we report k and noise together in Table 5. 
+
+Table 5: Symbolic (no-embedding) baselines on IT-Agent vs. per-call embedding + DTW. Symbolic inflates the tool-name-derived metrics by construction but col-lapses on the held-out intent axis it cannot optimize. 
+
+Method k Noise T-set Seq Intent 
+
+Per-call + DTW 32 15% 0.501 0.394 0.076 
+
+Symbolic set-Jaccard 28 8% 0.659 0.391 0.019 Symbolic seq-edit 6 3% 0.624 0.658 −0.003 
+
+An LLM upper bound: what a frontier model recovers unaided. A sharper challenge than the symbolic baseline is whether the clustering ma-chinery is needed at all: given a capable model, why not read every trace with an LLM and ask what the agent is doing? We build this pure-LLM upper bound (a “skyline”) on 6,806 organic Extended-Agent episodes with Opus-class infer-ence in two stages—an entity-agnostic behavior la-bel per episode, then a single LLM call that consoli-dates the distinct labels into a canonical taxonomy— holding ETHOGRAM’s segmentation fixed so only grouping and naming vary. As a direct answer to 
+
+what is the agent doing the skyline is strong: it recovers a compact repertoire (47–66 behaviors) covering 98.5–99.7% of episodes, dominated by knowledge-base search (57–58% of all episodes), and the behavior frequency ordering is highly sta-ble (Spearman 0.912 ). Its tool-set contrast is posi-tive and well beyond a size-preserving permutation null ( 0.251 vs. null mean 0.004 , z ≈ 12 ), but lower 
+
+than the tool-based clustering above ( 0.535 ): the LLM groups coarsely by semantic purpose (one 
+
+57% mega-cluster, ∼1% noise), so it is a semantic 
+
+ceiling, not a tool-structural one, and it is near-orthogonal to the deployed partition (ARI 0.048 ). 
+
+Why the ceiling does not replace the pipeline. 
+
+Three properties disqualify the pure-LLM ap-proach as the production mechanism, and each 0 1000 2000 3000 4000   
+
+> episodes
+> check hardware order status search knowledge base then escalate look up vending machine inventory provision shared mailbox troubleshoot then escalate search knowledge base and past cases look up service locations research issue resolution mail-enable group research issue then escalate escalate to human agent search knowledge base
+> (a) recovered behavioral repertoire
+> ARI AMI name Jaccard freq-rank Spearman
+> 0.0 0.2 0.4 0.6 0.8 1.0
+> agreement across 3 runs  0.84 0.75 0.26 0.91
+> (b) run-to-run reliability (Opus-4.8)
+
+Figure 8: Pure-LLM upper bound on Extended-Agent (6,806 organic episodes, three independent runs). (a) The recovered behavioral repertoire, ranked by episode volume—a legible answer to “what is my agent doing.” (b) Run-to-run agreement: episode grouping is stable (ARI 0.84 , AMI 0.75 ) and the frequency profile is sta-ble (Spearman 0.91 ), but the taxonomy’s names are not (name Jaccard 0.26 , orange), because the single con-solidation call resolves the same groups to different granularities (47–66 behaviors) on different runs. 
+
+is exactly what the ETHOGRAM design answers. 
+
+Cost : ∼20 ,400 model calls per full pass. Non-determinism : across three runs, grouping agree-ment is only ARI 0.84 and name agreement 0.26 ,so the same corpus yields a different taxonomy each run—incompatible with a regression gate and cross-batch reconciliation that require bit-identical reruns (the deterministic pipeline is ARI 1.0 by con-struction). The LLM is the right tool for naming 
+
+a discovered cluster, not for defining the partition. 
+
+Unreliable novelty : using real timestamps recov-ered by joining episodes to session traces (a narrow 
+
+∼5-day window, 2026-07-09 to 07-13, split at the median), the behavior distribution is essentially unchanged across halves and this is stable across runs (Jensen–Shannon divergence 0.019 ±0.005 ), a reliable answer to is my agent still behaving the same ; but novel behaviors flagged in the later win-dow agree poorly across runs (novel-set Jaccard 
+
+0.24 , <0.5% of volume), so has my agent done something new is precisely where the ceiling is least trustworthy—the candidates sit at the labeling noise floor and the short window carries little real drift. A cheap, deterministic coverage gate over a longer horizon is the appropriate mechanism, not per-trace LLM re-labeling. The skyline nonethe-less confirms the paper’s premise top-down: an unconstrained frontier model recovers a small, sta-ble behavioral repertoire from organic traffic, so the structure is real; the contribution is recovering it cheaply, reproducibly, and with a trustworthy novelty signal. Cross-agent: a read-only agent. Repeating the protocol on Ops-Agent, a read-only moni-toring/diagnostics agent (3,284 organic episodes), yields a narrow read-dominated repertoire ( ∼9
+
+behaviors, ∼100% coverage: investigate system alarms 41% , investigate system health metrics 
+
+38% , then order-rate and diagnostic analytics). The ceiling is markedly less reliable here: pairwise ARI 
+
+0.550 (vs. 0.840 ), name Jaccard 0.072 , and the kept-behavior count swings 5–9 across runs (one run collapses 9 → 5), with tool-set contrast 0.164 .When behaviors are few and semantically adjacent, the consolidation step has more discretion and exer-cises it differently each run—so the pure-LLM ap-proach’s reliability is agent-dependent (Figure 9), reinforcing that it cannot be trusted as a determin-istic partition definer. ARI AMI name Jaccard 
+
+> 0.0 0.2 0.4 0.6 0.8 1.0
+> agreement across 3 runs  0.84 0.55 0.75 0.51 0.26 0.07
+> LLM-ceiling reliability is agent-dependent
+> Extended-Agent (broad, ~54 behaviors) Ops-Agent (narrow, read-only, ~9 behaviors)
+
+Figure 9: Run-to-run agreement of the pure-LLM ceil-ing on two agents ( ±1 s.d. over the three run-pairs). Episode grouping is far more reliable on the broad Extended-Agent (ARI 0.84 ) than on the narrow read-only Ops-Agent (ARI 0.55 ), whose few semantically-adjacent behaviors the taxonomy step resolves differ-ently each run; taxonomy names are unstable on both (Jaccard 0.26 / 0.07 ). Reliability is agent-dependent, so the LLM cannot serve as a deterministic partition definer regardless of corpus. 
+
+Moving-window drift. Sorting episodes by real time into eight equal-count windows and track-ing the behavior distribution window-to-window (cached labels + timestamps, no extra LLM calls, aggregated over the three runs; Figure 10): on Extended-Agent the adjacent-window Jensen– Shannon divergence is low and stable (mean 0.039 )while the cumulative repertoire grows 24 → 49 
+
+with new behaviors per window decelerating, con-sistent with the saturation result; on Ops-Agent it is higher with occasional spikes (mean 0.081 ,peaks 0.19 ) at a fixed repertoire, so the method detects a shift in the behavior mix , not only new behaviors. Neither corpus affords a dense long win-dow (Extended-Agent ∼5 days; Ops-Agent ∼87% 
+
+within a final ∼3-day burst), so this establishes the drift mechanism and its run-to-run reliability rather than longitudinal drift; a longer dense collection window remains future work. 1 2 3 4 5 6 7         
+
+> window (time →)
+> 0.00 0.01 0.02 0.03 0.04 0.05
+> JS divergence vs prev window
+> (a) window-to-window behavior shift
+> 12345678
+> window (time →)
+> 25 30 35 40 45 50 55
+> cumulative # behaviors
+> (b) repertoire growth over time
+
+Figure 10: Moving-window drift on Extended-Agent (eight equal-count time-ordered windows, three runs, band ±1 s.d.). (a) Window-to-window Jensen–Shannon divergence of the behavior distribution stays low ( ≈
+
+0.04 ): the behavior mix is stable over the observed window. (b) The cumulative repertoire keeps growing (24 → 49 ) as the tail extends. Both corpora are short-horizon bursts, so this demonstrates the mechanism, not longitudinal drift. 
+
+Public-corpus reproducibility. On ToolBench (2,000 traces, BGE-M3 dense embeddings), the full pipeline gives a reproducible result: tool-set contrast 0.219 (bootstrap 95% CI [0 .182 , 0.240] ;
+
+p < 0.001 against a 1,000 -permutation null). The absolute contrast is far below our production cor-pora (RAG-Agent 0.562 ) and noise is high (74%), because ToolBench is a task-diversity benchmark: 95% of traces have a unique tool set and only 16 tool sets recur three or more times. A benchmark built to maximize task diversity is structurally the wrong setting for a method that exploits behavioral 
+
+redundancy , so the public number is a significant-but-weak signal in exactly the regime our premise predicts is hard. 
+
+How much traffic is enough? A saturation view. Subsampling Extended-Agent at increasing 
+
+N (four seeds per point, fixed finalizer) shows the repertoire does not plateau: recovered behaviors grow from ∼14 at N =500 to 245 at the full ∼6,800 
+
+episodes and are still rising, while coverage and contrast level off by N ≈2,000 (Figure 11). Quality stabilizes early, so the method is usable well be-fore the full traffic history accumulates, while new behaviors keep appearing as the sampled volume 
+
+grows. We are careful about what this does and does not show: the subsampling is random, so it speaks to repertoire size versus sample size, not to behavior changing over time. It is consistent with an open-ended behavior space but is not tem-poral evidence; a past-versus-future split on the same corpus is the test that would establish drift chronologically, and it remains open. 0 2000 4000 6000 Corpus size N (episodes) 050 100 150 200 250 Repertoire size  k (clusters)         
+
+> still rising at full corpus
+> (a) Behaviors keep appearing 02000 4000 6000 Corpus size N(episodes) 020 40 60 80 100 Value
+> (b) Quality holds as Ngrows
+> coverage (\%) tool-set contrast (×100)
+
+Figure 11: Behavioral saturation on Extended-Agent (cached-data subsampling, four seeds per point; error bars ±1 s.d.). (a) Repertoire size k grows near-linearly and is still rising at the full corpus. (b) Coverage and tool-set contrast (rescaled ×100 ) level off by N ≈2,000 :clustering quality saturates early even though the reper-toire does not. 
+
+E LLM-Judge Protocol 
+
+Both LLM-based checks in §4 use the same judge model and are run method-blind: cluster prove-nance and method labels are stripped before the judge sees any trace. The panel audit uses eight independent judge instances; each region is scored once (disjoint assignment), so no inter-rater coef-ficient is computed. Traces are presented as their serialized tool-call sequences (tool names, kept arguments, truncated results), with entity-specific arguments visible so the judge can apply the entity-independence rubric. 
+
+Judge model. Both LLM checks use Claude Son-net, accessed through a hosted API and queried at temperature 0 with a fixed system prompt; the panel audit runs eight independent judge instances. 
+
+Entity-independence rubric (locked). The rubric shown to every judge: 
+
+Two tool-use traces execute the same behavioral procedure if they call the same tools, with the same argument roles , in a compatible order, even when the specific entities differ (different users, groups, resources, or IDs). Judge the identity of the task , not the similarity of the goal wording or the specific entity names. Resetting the mail-box quota for user A and for user B is the same 
+
+scenario. 
+
+Intrusion prompt. The judge is shown N =3 
+
+traces drawn from one cluster and one intruder drawn from a different-behavior cluster, in random-ized order: 
+
+Below are four tool-use traces. Three execute the same behavioral procedure; one is different. Applying the rubric above, identify the trace that does not belong and give a one-sentence reason. Output only the index of the odd trace. 
+
+Panel-audit prompts. Each judge performs two tasks on method-blind material. Absolute coher-ence, per cluster: 
+
+Rate how coherent this cluster of tool-use traces is as a single behavioral scenario, on a 1–5 scale (1 = unrelated procedures grouped together; 5 = all traces execute the same procedure, differing only in entities). Apply the entity-independence rubric. Output an integer 1–5 and a one-sentence justification. 
+
+Head-to-head preference, on a disagreement region (the set of traces the two methods partition differ-ently): 
+
+Here are two alternative groupings, A and B, of the same set of tool-use traces. Under the entity-independence rubric, which grouping better re-flects distinct behavioral procedures? Answer A, B, or tie, with a one-sentence reason.

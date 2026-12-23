@@ -1,0 +1,777 @@
+Title: Efficient On-Device Vector Retrieval with Matryoshka Adaptive Dimension
+
+URL Source: https://arxiv.org/pdf/2612.36185v1
+
+Published Time: Wed, 23 Dec 2026 02:04:46 GMT
+
+Number of Pages: 14
+
+Markdown Content:
+# Efficient On-Device Vector Retrieval with Matryoshka Adaptive Dimension 
+
+## Maoliang Li 1,∗, Zimo Guo 2,∗, Jiayu Chen 1, Hailong Zou 1, Zihao Zheng 1, Chenren Xu 1, Xiang Chen 1,†
+
+1School of Computer Science, Peking University, Beijing, China 
+
+2School of Electronics Engineering and Computer Science, Peking University, Beijing, China 
+
+Abstract 
+
+Personal on-device agents continuously accumulate embeddings that outgrow mobile DRAM, forcing approximate nearest neighbor search (ANNS) onto flash storage. Storage I/O dominates latency and exposes a fundamental tension between online adaptivity and flash efficiency: prior systems either lock reads to full vectors and static budgets, or use fine-grained pruning that fails to yield flash speedups. We observe that Matryoshka Representation Learning bridges this gap through progressive nested levels aligned with flash blocks. We present MAD-ANNS, an on-device ANNS engine co-designing prefix-guided progressive search—combining prefix-only navigation, calibrated cross-level early stopping and staged rerank-ing, and decoupled residual refinement—with a flash-aligned run-time featuring graph-ordered tiered storage, stage-aware prefetch-ing, and shared caching with cross-query reuse. Across mobile and desktop platforms, MAD-ANNS reduces latency by up to 7 .36 ×
+
+over widely-adopted systems at matched recall and DRAM budgets. 
+
+CCS Concepts 
+
+• Computer systems organization → Embedded and cyber-physical systems ; • Information systems → Retrieval models and rank-ing .
+
+Keywords 
+
+ANNS, Embedding, Vector Search Acceleration, Matryoshka Repre-sentation, Mobile Computing 
+
+1 Introduction 
+
+Personal agents are evolving from stateless cloud chatbots into long-lived, on-device companions with persistent memory [23, 24, 34, 45]. To build searchable personal memory , these agents encode calendars, messages, screenshots, and interaction traces into high-dimensional vector embeddings. Since multi-step reasoning triggers repeated, contextually correlated memory lookups [7], approximate nearest neighbor search (ANNS) over this embedding pool has become a high-frequency mobile primitive. As personal memory accumu-lates over long-term use, however, its footprint rapidly outgrows mobile DRAM budgets. Even a single long-horizon trajectory in LongMemEval-V2 [48, 49] spans up to 115M tokens (nearly 1M 128-token chunks), and multi-year histories readily reach multi-million scales: at 8.84M 1024-dimensional embeddings, even after 
+
+int8 quantization, the vectors occupy 8.4 GiB alongside 1.07 GiB for a proximity graph index. Under tight per-app DRAM limits [39], large-scale vector memory must therefore be offloaded to flash storage [36] and fetched on demand, leaving DRAM for co-running models and system components.  
+
+> ∗
+
+Both authors contributed equally to this research.  
+
+> †
+
+Corresponding author Personal Agent                    
+
+> Multi-turn Loop
+> Scaling Personal Data
+> Calendar Messages Photos Docs Logs
+> Vector DB (on-device)
+> Vectors
+> (N
+> ×D)
+> ANN Index
+> (Graph)
+> 8M ×1024-D INT8 8.4 GiB (Vec) + 1.07 GiB (Idx) t“Summarize this trip …”
+> t+1 “Find related photos …”
+> t+2 “What did I book …”
+> DRAM
+> (app budget ≤ 4GiB)
+> Flash Disk
+> (high cap, block I/O)
+> Recall Search cost (#nodes)
+> Easy q Medium q Hard q Method Memory Recall@k Latency Compression ↓ 4 ×−8.9%
+> Offloading ↑ 3.6 ×
+> Logical
+> (access pattern)
+> Physical
+> (flash I/O) Read (e.g., 128 KiB) Wasted
+> Our Solution: M RL with Progressive Adaptive Search Query Adpative
+> qeasy
+> qmed
+> qhard
+> Agent-loop locality
+> tt+1
+> Reuse search context
+> Flash I/O Friendly
+> Progressive, aligned reads
+> (a) On-Device Agent Memory (b) Dual Redundancy of Vector Retrieval
+> On-device resource constraint
+> Reason Plan Act Retrieve
+> ……Embedding
+> =
+
+## + 
+
+> Memory lookup Key Challenge: Runtime Adaptivity vs. Offloading Efficienty
+> ………
+> Inflexible Retrieval Budget I/O Inefficiency on Disk Quality-Efficiency Trade-off
+
+Figure 1: Vector Retrieval for Mobile Agents 
+
+Once vector data resides on flash, retrieval latency is dominated primarily by per-query storage I/O. Yet per-query data demand is heavily skewed: most queries identify their top-𝑘 over limited candi-date sets and partial dimensions, whereas a small tail of hard queries requires broad search and full vectors, causing static, tail-sized bud-gets to incur substantial redundant I/O. Eliminating this redundancy exposes a fundamental tension between online algorithmic flexibil-ity and flash hardware-friendliness (Figure 1): adapting search scope and per-candidate dimensionality online trims logical bytes, yet block-addressed mobile flash penalizes small, scattered, and sequen-tially dependent transfers. Existing designs occupy opposite poles of this trade-off. Flash-backed graph indexes [13, 17, 46] and static multi-stage pipelines [42] preserve regular block I/O, yet rely on lossy side-codes or offline budgets that lock accesses to full vectors or fixed scopes. Conversely, adaptive stopping controllers [1, 4] curtail graph search dynamically while leaving per-vector transfers fixed, whereas in-DRAM dimension-pruning schemes [11, 41] de-pend on offline rotations and fine-grained reads that fail to translate into latency savings on mobile flash. Overcoming this trade-off requires a vector representation that enables online dimension adaptation without fine-grained scattered storage reads. Our key insight is that Matryoshka Representation Learning (MRL) [21, 22, 33, 55], natively supported by modern embedding models, naturally provides this capability through its 
+
+progressive nested hierarchy . Without lossy side-codes or offline rotations, MRL organizes each vector into a few coarse, incremental dimension levels. Compact leading prefixes serve as standalone embeddings for low-I/O graph search, while trailing coordinates form suffix slices that can be fetched and accumulated on demand rather than fixed at deployment time. Realizing adaptive MRL retrieval on mobile flash, however, in-troduces two core challenges. Prefix-to-full rank divergence. 
+
+Compact MRL prefixes do not strictly preserve full-dimensional ordering, and this discrepancy is compounded by unvisited graph frontiers during search and int8 quantization noise near the top-𝑘 arXiv:2612.36185v1 [cs.AR] 22 Dec 2026 Li et al. 
+
+boundary. Without reading full vectors, deciding online when to stop graph search, how many candidates to refine, and which suffix levels each requires is therefore non-trivial. Flash I/O overhead and cache contention. Splitting vectors into incremental levels does not automatically translate logical byte savings into latency reductions on block-addressed mobile flash. On-demand multi-level fetches turn contiguous vector reads into smaller, scattered, and dependent transfers that inflate physical block reads and expose sequential round-trips on the critical path. Meanwhile, serving graph traversal, prefix lookups, and incremental suffix reads creates heterogeneous working sets that compete for tight mobile DRAM, where naive caching causes thrashing, repeated cold fetches, and missed reuse across correlated agent queries. To address these challenges, we design MAD–ANNS, an on-device vector search engine that co-designs progressive cross-level MRL search with a flash-aligned runtime. First, exploiting tightly concentrated cross-level score gaps on high-scoring candidates, MAD–ANNS navigates solely over compact prefixes and applies unified, calibrated score bounds to terminate search early via light-weight checkpointed probes and to prune candidates progressively across reranking stages and suffix levels. A decoupled residual pass over only the leading candidates then reduces int8 quantization rank inversions without widening suffix reads. Second, to translate logical byte savings into real speedups on mobile flash, MAD–ANNS reorders all storage regions along a unified graph locality order into level-partitioned, chunk-aligned blocks, and overlaps multi-level reads via stage-aware asynchronous prefetching and request coalescing. Under tight mobile DRAM, it sizes memory tiers by ob-served working sets, shares tiered caches globally across phases and queries, and accelerates correlated agent queries through bounded neighborhood reuse. We implement and evaluate MAD–ANNS across three platforms spanning ARM64 Android smartphones and an x86 desktop on three large-scale datasets with up to 8.84M vectors. At matched DRAM budgets and recall, MAD–ANNS achieves up to a 7 .36 ×
+
+query-latency speedup over DiskANN, advancing the quality and efficiency Pareto frontier of on-device ANNS. In summary, this paper makes three contributions. 
+
+(a) Characterizing offloaded MRL search. We profile flash-backed retrieval on mobile devices, quantifying skewed per-query data demand and prefix rank divergence alongside the block amplifi-cation and serialized I/O bottlenecks that separate logical dimension pruning from real flash speedups. 
+
+(b) Progressive cross-level search. We introduce a unified, cali-brated cross-level bound framework over nested MRL hierarchies that drives checkpointed early search termination, progressive multi-level reranking, and decoupled residual refinement. 
+
+(c) Flash-aligned runtime and evaluation. We build a cross-platform engine combining graph-ordered, level-partitioned stor-age, stage-aware asynchronous prefetching, working-set-aware shared caching, and bounded cross-query reuse, demonstrating substantial latency and memory efficiency gains across mobile and desktop hardware. DRAM                                                     
+
+> Candidate Queue (min-heap) x, 0.21 u, 0.24 v, 0.26 …aExpand x
+> 58624
+> 1310 11
+> x
+> 793Query q entry
+> Flash (UFS)
+> Page i (4 KiB) id x
+> vec x[0:D]
+> adj [3, 7, 9]
+> pad …
+> Pg i+1 (4 KiB) id y
+> vec y[0:D]
+> adj [2, 6, 10]
+> pad …
+> Pg i+2 (4 KiB) id z
+> vec z[0:D]
+> adj [4, 8]
+> pad …
+> …
+> Rerank top-k with full vectors
+> Adaptive
+> Navigation
+> Early stop at tif rt≥ τ
+> v(0) …v(t) v(t+1) …v(T)
+> Adaptive
+> Dimension x : …
+> y : …
+> dPartial distance test
+> sd(q,y) > s d(q,x) + θ d
+> ⇒Prune yearly
+> (c) Matryoshka Representation
+> dP= D d2
+> d1
+> x(d1) :x(d2) :x(dP) :
+> ⋮
+> d1< ··· < d P= D x(d) = x[0 : d]
+> sp−1 (q,x) add suffix (d p−1 , d p]sp(q,x) = s p−1 (q,x) + g p
+> (a) Disk-Backed Graph ANNS (b) Adaptive ANNS 4 KiB Page Read bPQ-score Node {3, 7, 9} Push
+> ⇒Q
+> c
+> neighbors of x
+> Navigation Stage Reranking Stage
+> Prod Quant
+> v(1)
+> ++
+
+Figure 2: Graph ANNS and MRL 
+
+2 Background 2.1 On-Device Vector Search for Agents 
+
+On-device retrieval-augmented generation (RAG) [24] and agent memory systems [23, 34, 45] retrieve the 𝑘 records most similar to a 𝐷 -dimensional query embedding 𝑞 [55]. Because exact linear scan scales linearly with corpus size, practical engines rely on approximate nearest neighbor search (ANNS), evaluating accuracy via Recall@ 𝑘 = |𝑅 𝑘 (𝑞 ) ∩ 𝐺 𝑘 (𝑞 )|/ 𝑘 , where 𝐺 𝑘 (𝑞 ) and 𝑅 𝑘 (𝑞 ) denote the exact and returned top-𝑘 sets for query 𝑞 . Most ANNS pipelines decouple execution into two stages: an index—typically an inverted file (IVF) [9] or a proximity graph [17, 30]—first narrows the corpus to a compact candidate pool, and a reranking stage rescores those candidates at higher precision to emit the final top-𝑘 .
+
+2.2 Offloaded Graph Indexes 
+
+When multi-million-scale memory pools and their indexes outgrow mobile per-app DRAM limits (§1, [39]), retrieval engines must of-fload vector data to flash storage, shifting the primary bottleneck to per-query storage I/O. Proximity graphs are widely preferred for flash-backed ANNS because they visit far fewer candidates than partition-based indexes at high recall. DiskANN [17] established the canonical disk-resident architecture by keeping compact prod-uct quantization (PQ) codes [18] in DRAM while co-locating each node’s adjacency list and complete vector in 4 KiB flash pages (Fig-ure 2): in-memory PQ distances guide graph traversal, while full vectors fetched from storage support accurate reranking. Follow-up systems [13, 36, 46] further optimize on-disk graph layout, node access ordering, I/O pipelining, and on-device partition loading. Because PQ codes are lossy side-codes that cannot be incremen-tally refined into exact scores, every vector access in this paradigm remains locked to a complete, fixed-dimensional transfer unit. 
+
+2.3 Adaptive ANNS Methods 
+
+To avoid uniform search effort across queries and candidates, prior adaptive ANNS methods adjust execution along two axes (detailed in §6). (1) Adaptive navigation: rather than fixing search parameters (e.g., nprobe or efSearch ) statically at deployment time, adaptive stopping controllers [1, 4] use learned or statistical distance fea-tures observed during traversal to halt search dynamically, while Quake [31] adapts partition scans to workload dynamics. (2) Adap-tive dimensionality: per-comparison dimension-pruning schemes such as ADSampling [11] and Panorama [41] shorten individual Efficient On-Device Vector Retrieval with Matryoshka Adaptive Dimension (a) Min Navigation Dim of Exact Top-10 (b) Navigation Steps util All Top-10 in Pool (Full-Dim) Cumulative Number of Queries Cumulative         
+
+> 32 64 128 256 1024 Dimension UnResolved 8 16 48 88 >120 Step(bin=8) 16 32 64 160 >350 Prefix Position
+> (c) Navigation Steps util All Top-10 in Pool (Prefix)
+
+Figure 3: Non-Uniform Dimension across Queries. 
+
+distance evaluations over DRAM-resident vectors by accumulat-ing partial coordinates incrementally and rejecting unpromising candidates early. Both families reduce visited nodes or in-DRAM compute while leaving the underlying per-vector flash transfer layout unchanged. 
+
+2.4 Matryoshka Embedding Models 
+
+Matryoshka Representation Learning (MRL) [21], standard across modern embedding models [22, 26, 33, 55], encodes multiple re-trieval resolutions directly into a single vector by applying joint retrieval losses across nested prefix lengths during training. De-noting the similarity between query 𝑞 and vector 𝑥 over the first 
+
+𝑑 dimensions as 𝑠 𝑑 (𝑞, 𝑥 ) (𝑑 ≤ 𝐷 ), MRL provides two properties directly usable for flash-backed search: (1) Independently effective prefixes: any compact prefix 𝑥 (𝑑 ) = 𝑥 [0: 𝑑 ] acts as a standalone embedding, though prefix rankings do not strictly preserve full-dimensional order; (2) Strictly incremental refinement: extending a candidate from 𝑑 to 𝑑 ′ > 𝑑 requires reading only the trailing slice (𝑑, 𝑑 ′] and accumulating its partial dot product onto 𝑠 𝑑 (𝑞, 𝑥 ),reusing leading coordinates of the same physical vector without auxiliary side-codes. Organizing vector dimensions into a strictly increasing nested hierarchy 0 = 𝑑 0 < 𝑑 1 < · · · < 𝑑 𝑃 = 𝐷 (𝑃 ≥ 2) with level-𝑝 score 𝑠 𝑝 (𝑞, 𝑥 ) := 𝑠 𝑑 𝑝 (𝑞, 𝑥 ) (𝑠 𝑃 = 𝑠 𝐷 ), we define the level-
+
+𝑝 prefix gap as 𝑔 𝑝 (𝑞, 𝑥 ) = 𝑠 𝑃 (𝑞, 𝑥 ) − 𝑠 𝑝 (𝑞, 𝑥 ), measuring how much a candidate’s full-dimensional score shifts once unread trailing di-mensions (𝑑 𝑝 , 𝐷 ] are accumulated. Although Cauchy–Schwarz over per-level partial norms yields a deterministic upper bound on 𝑠 𝑃 , it assumes worst-case alignment across all unread coordinates and is loose in high dimensions. Prior MRL retrieval pipelines [42] apply these nested prefixes statically at deployment time by assigning preset prefix lengths to distinct index stages. 
+
+2.5 Limitation of Previous Works 
+
+To understand why existing offloaded and adaptive designs struggle under mobile DRAM and flash constraints, we profile a represen-tative static two-stage MRL baseline—navigating with the short-est prefix ( 𝑑 1=256) and reranking with full-dimensional ( 𝐷 =1024) vectors—on a OnePlus 13 smartphone (UFS storage) over an 8.84M-vector agent-memory workload, using exact full-dimensional top-10 results as ground truth. Serial w/o Span w/ Span Row Block Block w/ Layout  
+
+> (a) Min Navigation Dim of Exact Top-10 (b) Latency Breakdown Segments Read / Query  Adjacent Runs / Query
+> Queries (Sorted) Runs 325→167 (-49%) Chunks 330→246 I/O 10.5→4.8 Chunks 164→134 Navigation Top-K Finish I/O wait Other
+> Mean Latency(ms)
+
+Figure 4: Disk Overhead on Mobile Platform. 
+
+2.5.1 Inter-Query Dimension Heterogeneity. Figure 3 reveals severe per-query variance across all three axes of retrieval effort. First, Figure 3(a) plots the minimum MRL dimension 𝑑 required on a fixed candidate pool to recover the exact full-dimensional top-10: although a peak emerges at 𝑑 =256, queries still vary widely in the minimum dimension needed to resolve boundary candidates. Second, Figure 3(b) tracks the earliest graph-expansion step 𝑡 ∗ at which all ten gold neighbors enter the candidate pool: half of the queries finish collecting the gold set within 20 expansions, yet guarding tail queries forces static navigation budgets out to 80 expansions to cover 80% of queries. Third, Figure 3(c) measures the deepest rank ℎ∗ = max 𝑥 ∈𝐺 10 (𝑞 ) rank 𝑑 1 (𝑥 ) needed in the 𝑑 1-sorted candidate pool (under fixed navigation) to cover all ten gold neighbors: although the median ℎ∗ is only 24, the tail extends beyond 128 candidates. These distributions directly expose two algorithmic bottlenecks. First, static read budgets severely over-provision common queries (L1) : fixing dimensionality, navigation steps, or rerank-ing width offline forces easy queries to pay worst-case tail costs. Second, single-resolution signals cannot reliably bound full-dimensional top-𝑘 quality (L2) : the long tail of ℎ∗ in Figure 3(c) confirms that prefix-to-full rank divergence frequently shifts order-ing near the top-𝑘 boundary, explaining why stopping controllers driven solely by navigation-resolution distances [1, 4] are ill-suited to MRL search. Consequently, an effective engine must adapt navi-gation depth, reranking width, and per-candidate dimensionality online using cross-level evidence —anchoring decisions on a handful of full-dimensional evaluations paired with calibrated prefix-gap bounds (§3.2). 
+
+2.5.2 Adaptive Disk-Access Overhead. Even with online algorith-mic pruning, mobile flash storage transfers data in fixed pages or chunks, preventing naive fine-grained reads from translating into end-to-end speedups. Figure 4(a) quantifies this layout effect by comparing physical UFS block reads per query under unorganized per-candidate placement versus graph-ordered, chunk-aggregated batch reads. When accessed neighbors and reranking candidates remain scattered across arbitrary IDs, nearly every candidate trig-gers an isolated block fetch, inflating per-query block reads with low intra-block utilization. Reordering records along graph locality and coalescing accesses into chunk-level batches packs co-accessed neighbors into shared or adjacent blocks, cutting physical block reads. Li et al. 
+
+Reducing block count alone, however, leaves latency bound by sequential dependencies across navigation and multi-level rerank-ing. Figure 4(b) breaks down end-to-end query latency into scor-ing/graph compute, exposed navigation I/O wait, exposed rerank-ing I/O wait, and scheduling overhead. Under synchronous Serial I/O , compute takes only 3 ms while exposed UFS stalls dominate total latency; replacing synchronous fetches with asynchronous 
+
+Overlapped I/O pipelines storage reads behind scoring and pruning, shrinking exposed I/O wait and reducing total latency. Together, these results expose a third systems bottleneck: amplified and serialized flash I/O erodes logical dimension savings (L3) .Turning adaptive dimensionality into mobile latency gains there-fore requires co-designing our online search layer (§3.2) with a level-partitioned, graph-ordered layout and stage-aware prefetch-ing runtime (§3.3). 
+
+3 System Design 
+
+Our empirical analysis (§2.5) shows that low-latency on-device vec-tor search under tight DRAM budgets requires jointly addressing static per-query over-provisioning and prefix-to-full rank diver-gence (L1–L2), amplified and serialized flash I/O (L3), and multi-tier cache contention across heterogeneous index regions and correlated agent queries. MAD–ANNS co-designs a progressive cross-level search framework (§3.2) with a flash-aligned retrieval runtime (§3.3) around a unified 𝑃 -level Matryoshka dimension hierarchy. 
+
+3.1 System Overview 
+
+Figure 5 illustrates the overall framework of MAD–ANNS over a nested 𝑃 -level dimension hierarchy 0 = 𝑑 0 < 𝑑 1 < · · · < 𝑑 𝑃 = 𝐷 
+
+(𝑃 ≥ 2). Offline, MAD–ANNS builds a full-dimensional Vamana graph following [17], reorders all index structures along a unified graph order, stores prefixes and incremental suffix segments in com-pact int8 format alongside a decoupled 4-bit residual stream, and calibrates its pruning and early-termination parameters (§4). Online, each query navigates on 𝑑 1 prefixes with checkpointed Probes for early termination, progressively escalates head candidates across candidate stages and suffix levels, and fetches residuals only for the top-𝑀 fully scored candidates before emitting the top-𝑘 .This pipeline is guided by a single design principle: fetch higher-dimensional segments from flash only when they can still alter the final top-𝑘 . Our progressive cross-level search layer (§3.2) enforces this principle online across navigation depth, reranking stages, and per-candidate dimensionality, while our flash-aligned runtime (§3.3) converts the resulting fine-grained, asynchronously deter-mined reads into real latency gains via tiered layout, stage-aware prefetching, globally shared working-set-aware caches, and Session Cascade for correlated agent queries (§3.3.3). Full searches run with checkpointed early termination enabled, whereas bounded local searches from Session Cascade bypass checkpoints and enter the same progressive reranker directly. 
+
+3.2 Prefix-Guided Progressive Graph Search 
+
+Because graph navigation visits the largest and most scattered set of nodes during a query, MAD–ANNS keeps traversal on compact 
+
+𝑑 1-dimensional prefixes to avoid fragmented multi-level flash I/O on the hot path. Suffix dimensions (𝑑 1, 𝐷 ] are fetched only for the far smaller candidate sets selected by a navigation Probe or progressive reranking, with all pruning decisions governed by one unified cross-level bounding mechanism. 
+
+3.2.1 Prefix-Based Score Bounds. To skip trailing flash reads for candidates that can no longer enter the top-𝑘 , we bound each par-tially evaluated candidate’s full dimensional score using only resi-dent state. Let ℓ (𝑥 ) ∈ { 1, . . . , 𝑃 } denote the highest dimension level currently loaded for candidate 𝑥 , yielding prefix length 𝑑 ℓ (𝑥 ) and accumulated score 𝑠 ℓ (𝑥 ) (𝑥 ). Let 𝐹 contain the fully scored Probe queue anchors and the candidates retained through the final di-mension level of a reranking stage, and let 𝜃 𝑘 be the 𝑘 -th largest full-dimensional score in 𝐹 (𝜃 𝑘 = −∞ when |𝐹 | < 𝑘 ). For each level 
+
+𝑝 ∈ { 1, . . . , 𝑃 }, MAD–ANNS maintains an upper bound Δ𝑝 on the prefix gap 𝑔 𝑝 = 𝑠 𝑃 − 𝑠 𝑝 (§ 2.4, with Δ𝑃 = 0) and skips all remaining segments for candidate 𝑥 whenever 
+
+𝑠 ℓ (𝑥 ) (𝑥 ) + Δℓ (𝑥 ) + 𝜇 < 𝜃 𝑘 , (1) where 𝜇 ≥ 0 is a small safety margin. Evaluating Eq. (1) touches only in-memory scores and incurs zero I/O. To remain robust across out-of-distribution queries, we set each runtime bound Δ𝑝 <𝑃 to the maximum of an offline high quantile fit-ted on held-out calibration queries and the online max 𝑥 ∈𝐹 (𝑠 𝑃 (𝑥 ) − 
+
+𝑠 𝑝 (𝑥 )) observed within the current query. Both offline calibration and online scoring run on the same quantized int8 path to keep gap estimates strictly aligned. For deployments requiring deter-ministic guarantees, MAD–ANNS also exposes a conservative fall-back replacing 𝑠 𝑝 (𝑥 ) + Δ𝑝 with the Cauchy–Schwarz upper bound 
+
+𝑢 CS (𝑥 ) = 𝛼 𝑝 𝑠 𝑝 (𝑥 ) + 𝛽 𝑝 . However, Eq. (1) achieves substantially higher pruning rates in that MRL training concentrates 𝑔 𝑝 more tightly on high-scoring candidates. We applies these cross-level bounds across the navigation frontier, reranking stages termination, and intermediate levels pruning. 
+
+3.2.2 Early Termination. Many queries admit their full dimension top-𝑘 early in traversal, but 𝑑 1 prefixes alone cannot determine when further expansions become redundant. At expansion check-point 𝑡 probe , a cross-level Probe is triggered over the best-first search queue 𝑄 and the remaining unexpanded pool frontier F outside 
+
+𝑄 (distinct from 𝐹 ), bypassing it whenever 𝑠 head = max 𝑥 ∈𝑄 𝑠 1 (𝑥 ) <
+
+𝜏 conf to avoid wasted I/O on low-confidence queries. Probing is asymmetric to minimize flash reads, where we fetch the top-𝑁 𝑞 ≥ 𝑘 
+
+candidates of 𝑄 to full dimension 𝐷 —yielding their 𝑘 -th full score 
+
+𝑠 𝑄,𝑘 and inserting them into 𝐹 —while fetching the top-𝑁 𝑇 candi-dates of F (set 𝑇 , floor 𝜏 𝑇 = min 𝑥 ∈𝑇 𝑠 1 (𝑥 )) only to an intermediate level 𝑝 probe ∈ { 2, . . . , 𝑃 } to tighten the frontier bound cheaply. Ap-plying the calibrated bounds Δ𝑝 to 𝑇 and F \ 𝑇 upper-bounds the frontier’s full dimension potential: 
+
+𝑈 F = max {︂ max  
+
+> 𝑥 ∈𝑇
+
+(︁ 𝑠 𝑝 probe (𝑥 ) + Δ𝑝 probe )︁ , 𝜏 𝑇 + Δ1}︂ . (2) Because 𝑠 𝑄,𝑘 > 𝑈 F alone does not preclude higher-scoring neigh-bors beyond the frontier, MAD–ANNS halts navigation immediately if 𝐺 > 0 under the linear gate 
+
+𝐺 = (𝑠 𝑄,𝑘 − 𝑈 F ) + 𝑤 𝑞 𝑠 head + 𝑤 𝑠 𝑠 𝑄,𝑘 − 𝑏, (3) where (𝑤 𝑞 , 𝑤 𝑠 , 𝑏 ) are fitted offline on held-out trajectories to max-imize net I/O savings within recall-loss budget 𝜖 (tuning in §4). Efficient On-Device Vector Retrieval with Matryoshka Adaptive Dimension OFFLINE PREPARATION 
+
+Matryoshka Hierarchy 
+
+d₁ d₂ dₚ Navigation prefix   
+
+> d₁ < d₂ < ⋯< dₚ = D
+
+Vamana Graph (full D) 
+
+> DiskANN Index Construction
+
+Reordering/Calibration  
+
+> Graph Node Clustering Calibrate Δₚ, μ, early-stop gate
+> Flash Storage
+> (Graph/Embedding/Meta)
+
+ONLINE QUERY EXECUTION (per query) 
+
+> Query
+> …
+
+Probe with Early Termination 
+
+> d₁ dprobe
+> D
+> Frontier Score Bound
+> Stop if G > 0 Cache Q& T
+
+Progressive Reranking    
+
+> Stage (rerank head) d₂ d₃ dₚ
+> h₁ h₂
+> ⋮
+> hⱼ
+> Fully scored
+> Prune if sₚ(x) + Δₚ + μ < θₖ
+
+Residual Correction      
+
+> RUNTIME SUPPORT  A. Graph-Ordered Tiered Layout
+> Graph (Vam ana) Prefix d₁ Suffix L₂–Lₚ Residual M etadata
+> ⋯Graph-near nodes co-located in chunks
+> B. Stage-Aware Prefetch & Coalescing
+> req (d₁) req (probe) req (D)
+> ⋯
+> Async Prefetch
+> Coalesced Flash Read
+> C. Shared Caches between Queries
+> Graph Cache Prefix Cache Suffix Cache
+> qₜ qₜ₊₁ Bounded local search warm start
+> Cross-query reuse (consecutive queries)
+
+Prefix Navigation 
+
+> Vector Permutation
+
+Nav w/ prefix             
+
+> Nav Queue ( Q)
+> a) Top-Nqof Q→full D
+> b) Frontier Tail T→P probe
+> Selective Suffix Load Probe Ckpt: t probe
+> 1011
+> 4b Residual Code
+> 0010
+> …
+> Top-k
+> x₁ x₂
+> ⋮
+> xₖ x3
+> Reranked List
+> 0110
+> Adaptive Queue Depth
+> 1x₁
+> 2x6
+> 3x4
+> ………
+> 4x₁₁
+> 5x3
+> 6x5
+> …
+> Top-M
+> +
+> Round Reorder
+
+Figure 5: Overview of MAD–ANNS. Algorithm 1 MAD–ANNS End-to-End Query Execution 
+
+Input: Query 𝑞 ; target 𝑘 ; hierarchy 𝑑 1 < · · · < 𝑑 𝑃 = 𝐷 ; probe level 𝑝 probe ; head 𝐻 ;stages ℎ1 < · · · < ℎ𝐽 ; checkpoint 𝑡 probe 
+
+Output: Top-𝑘 approximate nearest neighbors 1: 𝐹 ← ∅ ; 𝜃 𝑘 ← −∞ 
+
+2: while navigating graph on 𝑑 1-dim prefixes do 
+
+3: Expand next unexpanded node in 𝑄 ; score neighbors on 𝑑 1
+
+4: if at checkpoint 𝑡 probe and 𝑠 head ≥ 𝜏 conf then ⊲ §3.2.2 5: Fetch top-𝑁 𝑞 of 𝑄 to 𝑑 𝑃 ; 𝐹 ← top-𝑁 𝑞 ; update 𝜃 𝑘 
+
+6: Fetch top-𝑁 𝑇 of F to 𝑑 𝑝 probe → 𝑈 F ⊲ Eq. (2) 7: if 𝐺 > 0 then break ⊲ Eq. (3) 8: end if 
+
+9: end while 
+
+10: H ← top-𝐻 pool candidates by 𝑠 1; streak ← 0
+
+11: for 𝑗 = 1 . . . 𝐽 do ⊲ §3.2.3 12: 𝐴 ← { 𝑥 ℎ 𝑗 −1+1, . . . , 𝑥 ℎ 𝑗 } \ 𝐹 
+
+13: for 𝑝 = 2 . . . 𝑃 do 
+
+14: Fetch (𝑑 𝑝 −1, 𝑑 𝑝 ] for {𝑥 ∈ 𝐴 : ℓ (𝑥 ) < 𝑝 } → 𝑠 𝑝 (𝑥 )
+
+15: if 𝑝 < 𝑃 ∧ | 𝐹 | ≥ 𝑘 then 𝐴 ← { 𝑥 ∈ 𝐴 : 𝑠 𝑝 (𝑥 ) + Δ𝑝 + 𝜇 ≥ 𝜃 𝑘 }
+
+16: end for 
+
+17: 𝐹 ← 𝐹 ∪ 𝐴 ; update 𝜃 𝑘 and online Δ1, . . . , Δ𝑃 −1
+
+18: if 𝑗 <𝐽 ∧ | 𝐹 | ≥ 𝑘 ∧𝜃 𝑘 > 𝑠 1 (𝑥 ℎ 𝑗 +1 ) + Δ1 +𝜇 then streak += 1 else streak ← 0
+
+19: if streak > 𝑐 then break 
+
+20: end for 
+
+21: R ← top-𝑀 of 𝐹 by int8 score; fetch residuals and refine 22: return top-𝑘 of R
+
+Probe reads are never wasted: queue anchors immediately popu-late 𝐹 and bootstrap 𝜃 𝑘 for stage-1 pruning, while tail scores and loaded chunks stay resident in the shared suffix cache (§3.3.3) for reranking. 
+
+3.2.3 Progressive Reranking and Residual Correction. Algorithm 1 summarizes end-to-end query execution. Once navigation finishes, MAD–ANNS extracts the top-𝐻 pool candidates sorted by 𝑑 1 pre-fix score into the head H = (𝑥 1, . . . , 𝑥 𝐻 ) and partitions H into 𝐽 
+
+monotonically increasing candidate stages 0 < ℎ1 < · · · < ℎ𝐽 = 𝐻 .Staged execution balances flash batching against early pruning: fetching all 𝐻 candidates at once wastes bandwidth on easy queries, whereas evaluating candidates one by one serializes flash round-trips. Within each stage 𝑗 , candidates not yet in 𝐹 escalate sequen-tially across suffix levels 𝑝 = 2, . . . , 𝑃 (lines 11–20): after accumu-lating segment (𝑑 𝑝 −1, 𝑑 𝑝 ] (skipping segments already fetched by a Probe), any candidate satisfying Eq. (1) at an intermediate level 
+
+𝑝 < 𝑃 halts immediately without reading higher segments (𝑑 𝑝 , 𝐷 ].Survivors reach full dimension 𝐷 , join 𝐹 , and tighten both 𝜃 𝑘 and the online gap bounds Δ1, . . . , Δ𝑃 −1. Because all candidates beyond stage 𝑗 have prefix score at most 𝑠 1 (𝑥 ℎ𝑗 +1), reranking terminates early once |𝐹 | ≥ 𝑘 ∧ 𝜃 𝑘 > 𝑠 1 (𝑥 ℎ𝑗 +1) + Δ1 + 𝜇 holds for 𝑐 + 1 con-secutive stages (line 18), where consecutive confirmation guards against premature truncation while online Δ1 estimates stabilize in early stages. 
+
+Decoupled residual correction. Even when progressive rerank-ing brings all true top-𝑘 candidates into 𝐹 , closely spaced full-dimensional scores near rank 𝑘 allow int8 suffix quantization noise to invert boundary ordering. Rather than widening all suffix reads to FP16, MAD–ANNS stores compact 4-bit quantization residuals ˆ 𝑒 𝑥 
+
+over (𝑑 1, 𝐷 ] in an independent stream. Once reranking terminates, MAD–ANNS selects only the top-𝑀 candidates R ⊂ 𝐹 by int8 full score, fetches their residual codes, adds ⟨𝑞 (𝑑 1:𝐷 ) , ˆ𝑒 𝑥 ⟩/(∥ 𝑞 ∥∥ 𝑥 ∥) , and re-sorts R to emit the final top-𝑘 (line 21). 
+
+3.3 Matryoshka-Dimension Aligned Retrieval Runtime 
+
+While §3.2 optimizes the logical bytes per query, its adaptive reads are small (a few KiB per prefix or suffix segment), scattered in logical ID space, and determined asynchronously across execution phases. Without storage-layer co-design, flash read amplification, serialized I/O round-trips, and multi-tier cache contention would erode these algorithmic gains. 
+
+3.3.1 Graph-Ordered Tiered Layout. Offline, MAD–ANNS estab-lishes a unified physical ordering across the entire index by clus-tering the Vamana graph via modularity-based 𝑘 -means—grouping densely connected neighborhoods into contiguous ID ranges—and ordering nodes within each cluster along a metric-space Z-order Li et al. Cache first sync read                     
+
+> Graph order
+> Same for all regions
+> row i row i+1 row i+7
+> ⋮
+> B rows / chunk
+> Flash P=3 | d₁<d₂<D (e.g., 256, 512, 1024)
+> Graph adjacency
+> chunk i chunk i+1
+> ⋮
+> chunk i+7
+> Residual codes
+> chunk i chunk i+1
+> ⋮
+> chunk i+7
+> RAM (resident)
+> Metadata/Offset Tab
+> ID → (chunk, region) v₁ → (i, Prefix) v₂ → (i + 3, Suffix 2)
+> Candi-date IDs Graph cache Prefix cache Suffix cache
+> Navigation
+> uv
+> ₁
+> v
+> ₂
+> v
+> ₃
+> qPrefix chunks (adj. + d ₁)
+> v₁: [adj | d ₁]v₂: [adj | d ₁]v₃: [adj | d ₁]
+> Suffix
+> Visited Current New
+> Probe
+> Queue anchors Q (top-N q)Frontier tail T (volatile)
+> v₇ v₂ v₁ …v₈ v₉ …
+> Dedup & merge
+> Batch read
+> Pfx S2 S3
+> Prefix
+> (≤ p-probe)
+> Rerank
+> H(by prefix score) Stage j Stage j+1
+> v₁ Seg. 2 Seg. 3 … D
+> v₂ Seg. 2 Seg. 3 … D
+> v₇ Seg. 2 Seg. 3 … D
+> v₃ Seg. 2
+> v₅ Seg. 2 …
+> Seg. 2 Prefetch (j & j+1)
+> Speculative lookahead only for seg. 2
+> Residual
+> Top-M (after stages)
+> v₁ v₂ v₇
+> …
+> Residual batch read (seg. ≥ Sᵣ) Top-k (final)
+> v₁ v₂ …vₖ
+
+(a) Graph Ordered On-Disk Layout (b) Stage-Aware Prefetch 
+
+> Aligned by chunk
+> Suffix 2 (d₁, d₂]
+> chunk i chunk i+1
+> ⋮
+> chunk i+7
+> Prefix (0, d₁)
+> chunk i chunk i+1
+> ⋮
+> chunk i+7
+> Suffix 3 (d₂, D]
+> chunk i chunk i+1
+> ⋮
+> chunk i+7
+> Prefetch adjacency with prefix chunks
+> Prune
+> Seg. 3+ (after pruning at j)
+
+Figure 6: Matryoshka Aligned Layout and Prefetch 
+
+curve to preserve fine-grained locality inside each physical chunk. Index structures, including graph adjacency records, prefix and in-cremental suffix segments, residual codes, and per-vector metadata, are permuted to share this single graph-oriented physical ID space. Because graph neighbors map to identical or adjacent chunks across every region, fetching one chunk during navigation or reranking naturally co-loads neighboring candidates likely to be referenced shortly thereafter. MAD–ANNS organizes storage into five hierarchy-aligned physical regions (Figure 6(a)): compressed graph adjacency records, the 𝑑 1-dimensional prefix region, 𝑃 −1 incremental suffix regions, a decoupled 4-bit residual region, and always-resident metadata (per-level norms, quantization parameters, and offsets). Three layout choices translate the algorithmic pruning in §3.2 into real flash savings: (1) Segment-level physical separation. Each suffix level 
+
+(𝑑 𝑝 −1, 𝑑 𝑝 ] resides in its own independently 512 B-aligned region packed at 𝐵 rows per chunk, ensuring that a candidate pruned at an intermediate level 𝑝 < 𝑃 never pulls bytes from higher segments 
+
+(𝑑 𝑝 , 𝐷 ]. (2) Decoupled residual stream. Quantization residuals are isolated from suffix segments so ordinary reranking reads never carry residual overhead for candidates outside the final top-𝑀 .(3) Direct chunk-offset mapping. A compact resident offset table resolves any candidate ID directly to its (chunk_id, region_id) 
+
+location, allowing the runtime to batch arbitrary candidate sets from Algorithm 1 into deduplicated flash reads. 
+
+3.3.2 Stage-Aware Prefetching and I/O Scheduling. Because each read class reveals its target candidates at a different execution point, uniform readahead either wastes flash bandwidth on early stops or stalls when access sets shift. MAD–ANNS instead tailors I/O dispatch to the exact visibility horizon of all six read classes (Fig-ure 6(b)). During navigation , decoding a node’s adjacency list immediately exposes all next-hop neighbors; MAD–ANNS batch-prefetches their 
+
+neighbor prefix chunks and norms before scoring while strictly for-bidding suffix I/O. At a Probe checkpoint, the 𝑁 𝑞 queue anchors are dispatched as a single deduplicated multi-segment batch. By con-trast, because the frontier tail 𝑇 mutates on every expansion, MAD– ANNS skips speculative prefetching and synchronously reads only cache misses up to 𝑝 probe . During progressive reranking , the order (a) Search Working Set Overlap (b) In-Batch Similarity (c) Batch Query Locality               
+
+> Per-Bacth Mean Similarity
+> Chunk Jaccard Expansion Overlap 0.40 0.45 0.50 0.55 0.60 0.65 In-Batch Mean Jaccard  Density
+> 0.20 0.30 0.40 0.50 0.60 0.70 0.80 0.90 Pair-wise Query Similarity 0.200 0.175 0.150 0.125 0.100 0.075 0.050 0.025 0.000 65432100.18 0.16 0.14 0.12 0.10 0.08 0.06 0.04 0.02
+
+Figure 7: Cross-query reuse opportunity. 
+
+of H is fixed, but the stopping stage remains unknown until con-secutive confirmation triggers (Algorithm 1, line 18). Rather than over-fetching the entire head or serializing stages behind UFS round-trips, MAD–ANNS applies bounded lookahead : while processing stage 𝑗 , it prefetches only the first suffix segment (segment 2) for stages 𝑗 and 𝑗 +1 plus a small chunk-alignment margin, ensuring candidates pruned at intermediate levels never trigger speculative high-segment I/O. Higher suffix segments (𝑝 ≥ 3) are dispatched as one stage-wide batch once level-(𝑝 −1) pruning completes, over-lapped with the next stage’s segment-2 lookahead. Finally, residual codes are fetched in one isolated batch once the top-𝑀 set R is final-ized. Across all read classes, MAD–ANNS coalesces duplicate and in-flight chunk requests so only cold chunks reach flash, and dy-namically scales its I/O queue depth with observed query-tail stalls to saturate UFS/NVMe pipelines without inducing warm-cache queuing (§4). 
+
+3.3.3 Cross-Query Reuse. Personal agent workflows routinely is-sue multi-step queries within a coherent context, creating strong cross-query locality while forcing heterogeneous index regions to compete for tight mobile DRAM. Figure 7(a) shows that real query batches have 2 .46 × the chunk Jaccard similarity and 4 .65 ×
+
+the graph expansion overlap of random query batches. We exploit these two forms of temporal locality at two complementary levels. 
+
+Working-set-aware Cache Sharing. Under tight DRAM budgets, MAD–ANNS proportions capacity across its graph cache, 8-way set-associative prefix chunk cache, and global FIFO suffix ring according to trace-measured working sets and hit-rate knees, prioritizing hot graph and prefix coverage before assigning remaining DRAM to suffixes. Rather than partitioning caches per session or query group, every tier is shared globally across all execution phases and queries. Pairing a set-associative prefix cache (which retains frequently revisited graph neighborhoods) with a low-overhead FIFO suffix ring at segment-chunk granularity allows a single fetched suffix chunk to seamlessly serve a Probe, subsequent reranking within the same query, and follow-up queries in related sessions. 
+
+Session Cascade. Beyond passive cache hits, consecutive in-context queries can be accelerated by reusing prior traversal neighborhoods. Each active context maintains a compact visited-ID cache recording only node IDs actually visited by earlier queries alongside their 
+
+𝑑 1-bit prefix sign codes, keeping memory overhead negligible and preventing early-terminated queries from misrepresenting partial Efficient On-Device Vector Retrieval with Matryoshka Adaptive Dimension 
+
+exploration as exhaustive coverage. The first query in a context runs a full search to populate cache. Subsequent queries prefilter cached nodes via fast Hamming distance over the 𝑑 1-bit sign codes, select top seeds by exact 𝑑 1 prefix score, and launch a bounded local graph search (with reduced queue budget 𝐿 loc and expansion cap 𝑡 loc ) that bypasses Probe checkpoints and enters progressive reranking directly . If the resulting 𝑘 -th full-dim score satisfies a calibrated confidence threshold ( 𝜃 𝑘 ≥ 𝜏 acc ), it is accepted. Other-wise, we transparently fall back to full search, still benefiting from chunks warmed in the shared caches. Warm-starting a full-budget traversal with prior candidates bypasses only the few initial routing hops, as best-first search still exhausts its full queue budget. Session Cascade realizes its speedup by coupling warm seeds with a tight local budget, using the full-dimensional acceptance gate to preserve recall when query context shifts. 
+
+4 Implementation 
+
+We implement MAD–ANNS in C/C++, reusing DiskANN 0.7.0 [17] for offline Vamana construction in 𝐷 dimensions and replacing its online query and storage engine. A single codebase uses AVX2/FMA on x86 servers and NEON sdot on arm64 Android devices for vectorized scoring. On Android, the index resides on UFS, and we pin the query thread to performance cores to reduce scheduling jitter. 
+
+Index Format, Quantization, and SIMD Kernels. The graph-ordered index (§3.3.1) omits the raw FP32 matrix and stores com-pressed adjacency records, a physical-ID permutation, tiered vec-tors, and a separate residual stream. It supports arbitrary 𝑃 -rung ladders ( 𝑃 ≥ 2) aligned to nested MRL dimensions and flash sec-tors. Each row uses symmetric INT8 for the prefix (0, 𝑑 1], affine SQ8 with 4 𝜎 clipping for each on-flash suffix segment (𝑑 𝑝 −1, 𝑑 𝑝 ]
+
+(2 ≤ 𝑝 ≤ 𝑃 ), and symmetric 4-bit (optionally 8-bit) codes for residu-als over (𝑑 1, 𝐷 ]. Quantizing each query once to INT8 enables integer inner products throughout, with per-candidate scalar dequantiza-tion. Both Δ𝑝 and 𝜃 𝑘 use this scoring path for consistency. Relative to FP32, 8-bit codes reduce resident prefix footprint and suffix flash traffic by 4 ×, while 4-bit residual codes use 8 × less space. Scor-ing remains memory-bound. Appendix A.1 gives the quantization equations, centered SQ8 SDOT arithmetic, and kernel details. 
+
+Flash I/O and Access Management. A unified interface serves requests up to 𝑑 1 from the prefix region or cache and maps higher rungs to suffix chunks and segments. Chunk deduplication and in-flight tracking coalesce repeated requests into a single read. Asynchronous reads use batched libaio on x86 and a persistent 
+
+pread thread pool on Android, with adaptive queue depth from 2 to 16. 
+
+Query Execution Optimizations. Alongside 8-bit SIMD scoring, we reuse query-local scratch buffers, streamline norm handling and top-𝑘 updates, and consolidate chunk-cache hit checks. Stage-aware prefetching (§3.3.2) fetches neighbor prefix chunks and norms be-fore navigation scores them, and the first suffix segment for candi-dates in the current and next reranking stages. We also eliminate redundant flag checks, skip unnecessary runtime work, and enable link-time optimization. 
+
+Offline Calibration and Cache Sizing. For each rung 𝑝 < 𝑃 ,we initialize Δ𝑝 to the 99th percentile of 𝑔 𝑝 among calibration 
+
+Table 1: Evaluation platforms.             
+
+> Device Processor Arch DRAM
+> Desktop Intel Core i3-12100 x86 32 GB OnePlus 13 Snapdragon 8 Elite(Gen 4) arm64 24 GB OnePlus Ace 5 Snapdragon 8 Gen 3 arm64 12 GB
+
+queries’ head candidates and update it online using the running maximum over 𝐹 (§3.2.1). A constrained grid search on held-out queries fits (𝑤 𝑞 , 𝑤 𝑠 , 𝑏 ) in Eq. (3) to maximize net early-stop savings within recall-loss budget 𝜖 . Under tight DRAM budgets, MAD– ANNS automatically sizes its graph, prefix, and suffix caches using trace-measured working sets and empirical hit-rate knees. Appen-dix A.2 details calibration, cache allocation, and the low-memory configuration. 
+
+5 Evaluation 
+
+We evaluate MAD–ANNS across three hardware platforms, three large-scale corpora, and both independent and multi-step agent workloads. Our evaluation answers three questions: (1) How does MAD–ANNS advance the memory–latency–recall frontier rela-tive to disk-resident and adaptive ANNS baselines (§5.2)? (2) How much does each runtime optimization and search mechanism con-tribute to end-to-end latency and recall (§5.3)? (3) How do individual mechanisms behave across candidate coverage, early termination, multi-level reranking, residual precision, and cross-query reuse (§5.4)? 
+
+5.1 Experimental Setup 
+
+Datasets and workloads. We evaluate three corpora encoded with Qwen3-Embedding-0.6B into 1,024-dimensional ℓ2-normalized FP32 embeddings: MS MARCO [2] at full scale (8.84M passages) and as a 1M-passage subset, C4 [40] (1M), and Wiki18 [37] (5M). Ground truth for every corpus and query set is the exact top-10 set under full-dimensional inner-product search, aligned with physical IDs via the graph-reorder permutation prior to scoring. We evaluate two query workloads across devices and corpora: (1) Held replays 1,024 held-out MS MARCO development queries representing independent lookups; (2) Batch (multi-step agent re-trieval) comprises 64 batches of 16 correlated queries generated by prompting DeepSeek-Flash with full conversations from Lo-CoMo [29] and MSC [51] (constrained to 3–15 words per query, at least six distinct aspects per batch, and at most two queries per aspect, verified for length, deduplication, and aspect coverage while preserving batch membership during replay). 
+
+5.2 End-to-End Performance 
+
+Platforms and execution. Table 1 lists our x86 desktop and two ARM64 Android smartphones. All experiments execute on a single search thread pinned to performance cores via taskset (CPU mask 
+
+0xc0 on mobile), using ARM NEON sdot kernels on smartphones and scalar/AVX2 int8 kernels on the desktop. Measurements reflect warm steady-state execution after touching the active working set; unless noted otherwise, tabular results report the median of three runs and memory sweeps report the second of two runs. Li et al. Latency (ms)                                                 
+
+> MS Marco + Batch @ 8Gen4
+> Latency (ms)
+> MS Marco + Held @ 8Gen4
+> Latency (ms)
+> Wiki18 5M + Batch @ 8Gen4
+> Latency (ms)
+> Wiki18 5M + Held @ 8Gen4
+> IVF-PQ HNSW-PQ DiskANN Ours AdANNS RaBitQ-SSD LEANN
+> 0.5 12510 20 310 30 100 300 0.5 12510 20 310 30 100 300 0.5 1233510 20 0.5 1233510 20
+> Latency (ms)
+> MS Marco + Batch @ 8Gen3
+> Latency (ms)
+> MS Marco + Held @ 8Gen3
+> 12310 20 30 12310 20 30
+> Memory(GiB) Memory(GiB) Memory(GiB) Memory(GiB)
+> Latency (ms)
+> MS Marco + Batch @ Desktop
+> Latency (ms)
+> MS Marco + Held @ Desktop
+> 0.5 12510 20 310 30 100 300 0.5 12510 20 310 30 100 300
+> Latency (ms)
+> Wiki18 5M + Batch @ Desktop
+> Latency (ms)
+> Wiki18 5M + Held @ Desktop
+> 0.5 1233510 20 0.5 1233510 20
+> Latency (ms)
+> Wiki18 5M + Held @ 8Gen3
+> 0.5 1233510 20
+> Latency (ms)
+> Wiki18 5M + Batch @ 8Gen3
+> 0.5 1233510 20
+
+Figure 8: Memory–latency trade-offs (p50) across three platforms and two datasets. Baselines and metrics. We compare MAD–ANNS against DiskANN [17], RaBitQ-SSD [52], LEANN [47], AdANNS [42], and Faiss [9] in-dexes (IVF-PQ, and in selected sweeps HNSW-PQ, HNSW-Flat, and IVF-Flat). To trace memory–latency Pareto curves, we vary prefix-cache capacity (up to resident prefixes) for MAD–ANNS, search-list size and cached-node count for DiskANN, and the corresponding search-effort knob ( 𝐶 , efSearch , or nprobe ) for other baselines. We report Recall@10, per-query median wall-clock latency (p50), and post-search process RSS read from /proc . For matched-recall comparisons, paired configurations differ in Recall@10 by at most 0.30 percentage points, and speedups are computed as baseline p50 divided by MAD–ANNS p50. Fig. 8 plots the memory–latency trade-off across six platform– workload settings; for MS MARCO 8.84M baselines, we include all configurations reporting memory at ≥ 98 .6% Recall@10. Fig. 9 fur-ther compares MAD–ANNS against DiskANN at matched memory and Recall@10 (within 0.30 percentage points) across six mobile settings spanning MS MARCO 1M, C4-1M, and Wiki18-5M. 
+
+MS MARCO 8.84M on OnePlus 13. On Held , MAD–ANNS scales smoothly with available DRAM, cutting p50 latency from 9.31 ms at 0.70 GiB to 5.32 ms at 1.80 GiB and 2.88 ms at 4.28 GiB. Even the 1.80 GiB operating point outperforms the fastest plotted DiskANN configuration (13.37 ms at 4.45 GiB); at 4.28 GiB, MAD–ANNS achieves a 4 .64 × speedup over DiskANN while running roughly 2 × faster than HNSW-PQ. On Batch , the advantage persists into sub-GiB footprints: at 0.69 GiB, MAD–ANNS serves queries in 8.70 ms ver-sus 22.34 ms for RaBitQ-SSD (2 .57 × faster), and at 1.29 GiB reaches 6.71 ms versus 14.29 ms for RaBitQ-SSD (2 .13 × faster). At its lowest-latency operating point, MAD–ANNS reaches 4.02 ms compared to 6.72 ms for DiskANN (1 .67 ×). 
+
+Wiki18 5M on OnePlus 13. On Batch , MAD–ANNS operates within just 0.45 GiB at 11.67 ms—matching RaBitQ-SSD at the same footprint—and drops to 3.49 ms at 2.57 GiB, a 3 .34 × reduction from its low-memory setting and 2 .15 × faster than DiskANN (7.50 ms) under the same budget. 
+
+MS MARCO 8.84M on Desktop. On x86, our method achieves 4.50 ms p50 latency on Held at 4.45 GiB (nearly 2 × faster than DiskANN at the same footprint). On Batch , MAD–ANNS lowers latency from 13.21 ms (RaBitQ-SSD) to 10.12 ms at 0.80 GiB (1 .31 ×), and reaches under 4 ms at 4.36 GiB. More results on additional device and dataset appear in Fig. 8. 
+
+Matched-budget mobile speedups over DiskANN. As shown in Fig. 9, MAD–ANNS outperforms DiskANN across all six mobile settings. On OnePlus 13, it lowers C4-1M latency from 4.82 to 3.11 ms on Held (1 .55 ×) and from 3.21 to 2.80 ms on Batch (1 .15 ×); on OnePlus Ace 5, it lowers Wiki18-5M latency from 7.35 to 6.50 ms on Held (1 .13 ×) and from 9.35 to 6.41 ms on Batch (1 .46 ×). The largest gains appear on MS MARCO 1M on OnePlus 13, where MAD–ANNS reduces latency from 4.35 to 0.94 ms on Held (4 .63 ×)and from 4.86 to 0.66 ms on Batch (7 .36 ×). 
+
+5.3 Ablation Study 
+
+Fig. 10 decomposes end-to-end latency into incremental runtime optimizations (left, evaluated on a 128-query held-out subset at fixed recall) and algorithmic search mechanisms (right, evaluated on all 1,024 held-out queries starting from a fixed 𝐻 =350 reranking Efficient On-Device Vector Retrieval with Matryoshka Adaptive Dimension 0 2 4 6 8 10 MSMarco-1M+Batch 
+
+> Oneplus 13
+> MSMarco-1M
+> Oneplus 13
+> Wiki18-5M+Batch
+> Oneplus Ace 5
+> Wiki18 5M
+> Oneplus Ace 5
+> C4-1M+Batch
+> Oneplus 13
+> C4-1M
+> Oneplus 13
+> Latency(ms)
+> Ours DiskANN
+
+Figure 9: Per-query p50 latency of MAD–ANNS and DiskANN at matched memory and Recall@10. Serial w/o Span w/ Span 
+
+> (a) Min Navigation Dim of Exact Top-10 Baseline +Layout Opt. Fixed Rerank +Progressive Rerank Residual Correction Early Termination +Prefetch +Kernel Optimization +8bit scoring
+
+Figure 10: Overall ablation on MS MARCO 1M. 
+
+baseline); points mark p50 latency, floating bars indicate per-step deltas, and the right panel annotates Recall@10. The difference be-tween the left figure and the right figure is caused by the difference of query subsets. 
+
+Runtime optimizations. Layering the four runtime optimizations from §4—candidate handling, int8 scoring, stage-aware prefetch-ing, and SIMD kernel tuning—cuts p50 latency by 2 .14 ×, from 1.737 to 0.813 ms without altering recall. In particular, overlapping neighbor-prefix fetches during navigation and bounded segment-2 lookahead during progressive reranking (§3.3.2) contributes 0.281 ms of that reduction. 
+
+Search mechanisms. Relative to fixed-head reranking ( 𝐻 =350, 0.650 ms, Recall@10 = 0.9803), enabling progressive reranking (§3.2.3) saves 0.048 ms at identical recall. Adding decoupled top-𝑀 residual correction costs 0.044 ms while lifting Recall@10 by +0.50 percent-age points to 0.9853. Finally, enabling checkpointed early termi-nation (§3.2.2) trims another 0.151 ms, yielding a net 24% latency reduction (0.650 to 0.495 ms) at 0.9809 Recall@10. 
+
+5.4 Mechanism Ablation 
+
+We quantify the contribution of individual mechanisms in MAD– ANNS through graph expansions, candidate refinement volume, ranking accuracy, and storage accesses. Unless otherwise specified, experiments use 1,024 held-out queries from MS MARCO and re-port Recall@10 against exact full-dimensional ground truth. We distinguish logical vector bytes required by the search algorithm from physical read bytes incurred by the storage runtime. 
+
+Table 2: Navigation work under different stopping policies on MS MARCO 1M. Exp. denotes the average number of ex-panded nodes per query. 
+
+Policy Exp. ↓ Stop Rate Recall@10 ↑
+
+Full Search ( 𝐿 = 210) 212.5 0.0% 0.9853 
+
+Fixed@64 64.0 100.0% 0.9515 
+
+Probe@64 130.1 55.4% 0.9809 
+
+Table 3: Reranking work on MS MARCO 8.84M. Rows denotes full-dimensional evaluations per query, and kB/q measures logical suffix volume. 
+
+Policy Rows ↓ kB/q ↓ Recall@10 ↑
+
+Fixed Head 350.0 268.8 0.9838 Staged Finish 264.3 203.0 0.9838 
+
+512-D Pruning 81.2 131.2 0.9833 
+
+5.4.1 Early Termination in Graph Navigation. Each graph expan-sion incurs adjacency traversal and additional neighbor-prefix eval-uations. To quantify the navigation work eliminated by check-pointed Probes, we compare three stopping policies on OnePlus 13 with 𝐿 = 210, a 256-dimensional navigation prefix, and identical progressive reranking and residual correction configurations. As shown in Table 2, unconditionally terminating navigation at expansion 64 reduces Recall@10 by 3.38 percentage points relative to full search. At the same checkpoint, the Probe terminates 55.4% of queries and allows the remaining queries to continue exploring the graph. This selective termination reduces average expansions from 212.5 to 130.1 (38.8%), while limiting recall loss to 0.44 percentage points. By incorporating full-dimensional evidence from the candidate queue and the remaining frontier, the Probe recovers 2.94 percent-age points of Recall@10 over the fixed expansion cap. The resulting allocation concentrates additional graph traversal on queries whose candidate pools remain insufficiently separated, avoiding redundant adjacency accesses and prefix evaluations for queries that converge earlier. 
+
+5.4.2 Progressive Reranking and Dimension Pruning. Progressive reranking reduces suffix accesses along two complementary axes: the number of candidates admitted for refinement and the number of dimensions evaluated per candidate. For a dimension hierarchy 
+
+𝑑 1 < · · · < 𝑑 𝑃 = 𝐷 , the logical suffix volume under INT8 storage is 
+
+𝐵 suf =
+
+> 𝑃
+
+∑︁ 
+
+> 𝑝 =2
+
+𝑁 𝑝 (𝑑 𝑝 − 𝑑 𝑝 −1), (4) where 𝑁 𝑝 denotes the number of candidates requiring segment 
+
+(𝑑 𝑝 −1, 𝑑 𝑝 ]. Table 3 evaluates both pruning mechanisms against a fixed prefix-ranked head of 𝐻 = 350 candidates on MS MARCO 8.84M. 
+
+Stage-level stopping. As fully evaluated candidates establish a tighter top-𝑘 threshold, the cross-dimensional bound excludes the remaining prefix-ranked tail collectively. Staged Finish reduces the average number of evaluated candidates from 350 to 264.3, Li et al. 
+
+Table 4: Recall recovery and additional read volume on MS MARCO 1M. Recovered and displaced counts refer to ex-act top-10 neighbors relative to INT8 scoring across 1,024 queries.                
+
+> Scoring Recall@10 Rec./Disp. Extra kB/q
+> INT8 0.9812 —0.0 INT8 + RC-4 0.9861 58/7 43.0
+> INT8 + RC-8 0.9865 61/6 86.0 FP16 0.9865 62/7 268.8
+
+eliminating 24.5% of logical suffix traffic while maintaining identical Recall@10 of 0.9838. This allows MAD–ANNS to retain a wide initial candidate head while avoiding unnecessary refinement of its lower-ranked candidates. 
+
+Intermediate dimension pruning. With a pruning margin of 0.05, all 350 candidates receive the first suffix segment up to 512 dimensions, while only 81.2 candidates (23.2%) require refinement to 1,024 dimensions. The remaining 76.8% terminate after consuming just one-third of their suffix dimensions. Consequently, logical suffix volume falls to 131.2 kB/query, a reduction of 51.2% relative to fixed-head reranking and 35.4% relative to Staged Finish, at a Recall@10 cost of 0.05 percentage points. These dimension-level savings also translate into physical stor-age savings. With eight-row chunks and 512-byte alignment, phys-ical suffix traffic decreases from 999.5 to 412.7 kB/query (58.7%) relative to fixed-head reranking, despite a slight increase in chunk requests from 162.7 to 169.3 per query. The independently stored suffix segments allow intermediate pruning decisions to suppress high-dimensional transfers at chunk granularity, preserving the benefit of progressive refinement across the storage hierarchy. 
+
+5.4.3 Residual Correction. Quantization errors can alter the order-ing of candidates with closely spaced scores near the top-𝑘 bound-ary. We evaluate selective residual refinement on MS MARCO 1M using a fixed head of 𝐻 = 350 and 𝐿 = 210 on the host. Both residual configurations refine the top-𝑀 = 16 candidates over the 768-dimensional suffix through a separate chunk-aligned residual stream. As shown in Table 4, FP16 suffix scoring improves Recall@10 from 0.9812 to 0.9865, recovering a net 55 exact neighbors across the query set. Applying 4-bit residual correction to only 16 finalists recovers 58 neighbors while displacing seven, yielding a net gain of 51 and restoring approximately 92% of the FP16 recall improvement. Increasing residual precision to eight bits recovers the full 55-neighbor net gain and matches FP16 Recall@10. Although the se-lected finalists span an average of 14 residual chunks per query, RC-8 requires only 86.0 kB of additional reads, 32.0% of the ex-tra volume required by FP16 scoring. RC-4 further reduces this overhead to 43.0 kB. These results indicate that a small finalist set retains sufficient candidate coverage to recover most quantization-induced ranking errors. Decoupling residuals from the primary suffix representation concentrates additional precision on 4.6% of the candidate head while preserving compact INT8 scoring throughout reranking. 
+
+Table 5: Storage access on MS MARCO 8.84M with resident prefixes. Reads and volume denote issued I/O requests and kB per query. Wait denotes exposed I/O time in milliseconds per query.                            
+
+> Layout Prefetch Reads ↓kB/q ↓Wait ↓
+> Fixed 𝐻 =350 , without RC
+> Row-major Off 350.0 358.4 18.91 Segment-first Off 357.0 1,096.9 11.98 Segment-first On 218.4 1,341.8 1.68
+> Staged Finish with RC-4
+> Segment-first Off 267.3 821.1 8.57 Segment-first On 217.4 1,335.4 1.38
+
+5.4.4 Segment-First Layout and Stage-Aware Prefetching. We isolate suffix storage behavior on OnePlus 13 using MS MARCO 8.84M with resident prefixes, a 141 MiB suffix cache, and a cold suffix page cache. Table 5 reports the median of three runs under fixed-head reranking and progressive execution. 
+
+Storage layout. With a fixed head of 350 candidates, row-major storage issues 350 individual reads per query. The 512-byte align-ment granularity expands each 768-byte suffix access to 1,024 bytes, yielding 358.4 kB of issued reads. Segment-first storage groups neighboring candidates into eight-row chunks, increasing the trans-ferred volume to 1,096.9 kB. Despite comparable request counts, the average synchronous I/O cost per request falls from 54.0 to 33.6 𝜇 s, reducing exposed I/O time by 36.6%. The result highlights the cost of fine-grained random accesses on mobile flash and the benefit of organizing vector segments into larger contiguous reads. 
+
+Stage-aware prefetching. Combining asynchronous prefetching with span merging reduces the number of issued requests from 357.0 to 218.4 per query (38.8%). The runtime coalesces adjacent segment accesses and overlaps outstanding reads with candidate scoring. This increases transferred bytes by 22.3% while reducing exposed I/O time from 11.98 to 1.68 ms (86.0%). Such coalescing exploits the available transfer bandwidth to reduce request overhead and synchronous waiting. Under Staged Finish with 4-bit residual correction, prefetching reduces request count by 18.7% and exposed I/O time by 83.9%, with identical Recall@10 of 0.9834. The additional transfer volume reflects speculative accesses to candidates subsequently eliminated by progressive pruning. Together, these measurements expose the trade-off between minimizing transferred bytes and maintaining sufficient I/O concurrency to hide storage access costs. 
+
+5.4.5 Cross-Query Reuse via Session Cascade. Session Cascade ex-ploits candidate overlap across related queries to reduce repeated graph traversal. We evaluate its contribution on OnePlus 13 using 64 × 16 retrieval batches from MS MARCO 8.84M, with 𝐿 = 500, 
+
+𝐻 = 350, and 4-bit residual correction over the top 16 candidates. The measurements include the initial full search of each batch and subsequent fallback searches. As shown in Table 6, Session Cascade reduces average graph expansions from 502.2 to 228.5 per query (54.5%), at a Recall@10 cost of 0.20 percentage points. With a 256 MiB prefix cache, the cor-responding number of prefix-cache misses decreases from 4,043.5 to Efficient On-Device Vector Retrieval with Matryoshka Adaptive Dimension 
+
+Table 6: Cross-query reuse on MS MARCO 8.84M retrieval batches. Exp. denotes graph expansions per query, and Read denotes physical prefix read volume in MB/query.                
+
+> Policy Exp. ↓Read ↓Recall@10 ↑
+> 256 MiB prefix cache
+> Independent Search 502.2 8.41 0.9895
+> Session Cascade 228.5 4.01 0.9875
+> Resident prefixes
+> Independent Search 502.2 00.9896
+> Session Cascade 228.5 00.9876
+
+1,926.2 blocks per query. Accounting for the eight-row prefix blocks and their normalization metadata, physical prefix traffic decreases from 8.41 to 4.01 MB/query (52.4%). Both memory configurations exhibit the same reduction in graph expansions, demonstrating that candidate reuse reduces search work independently of prefix residency. With resident prefixes, both policies incur zero prefix storage accesses, leaving candidate filtering and session-cache management to compete with the com-putational savings from fewer expansions. The additional reduction in physical reads under bounded caches explains why Session Cas-cade is particularly effective for memory-constrained retrieval. 
+
+6 Related Work 
+
+Agent Memory and On-Device Retrieval. Agent memory frame-works [23, 34, 35, 45] and benchmarks [48, 49, 54] manage memory policies over off-the-shelf vector stores. On-device engines load flash partitions on demand [36], support updatable disk storage [38], or recompute embeddings to save space [47], while server-side sys-tems cache clusters across queries [14, 15, 19]. Closest in spirit, Reminisce [3] early-exits along model depth without an ANN index or flash I/O. All fetch fixed-dimensional candidates and complement MAD–ANNS, which adapts MRL dimensions inside flash-backed graph search and caches at chunk granularity. 
+
+Disk-Resident ANNS. Building on DiskANN [6, 17], follow-up SSD indexes improve page locality [8, 32, 46], offload PQ codes [43], or overlap I/O with compute [13, 25]. Even recent block- and precision-tiered designs—GPS [53] (replicated adjacency lists) and VeloANN [56] (tiered 1-/4-bit RaBitQ)—still fetch full-dimensional vectors from storage. MAD–ANNS instead makes incremental MRL dimension levels the unit of flash I/O, packing multiple low-level slices per block with graph reordering and pipelining. 
+
+Adaptive Search, Dimension Pruning, and Quantization. Adap-tive controllers [1, 4, 31, 44] adjust traversal breadth or stopping using single-resolution distances while leaving per-node flash trans-fers fixed. Coordinate-pruning schemes—ADSampling [11] (random rotation), PDX [20] (dimension-major SIMD blocks), and Panorama [41] (PCA with Cauchy–Schwarz bounds)—alongside projection short-cuts [5, 27, 28] and quantization [10, 12, 18], assume DRAM-resident vectors and synchronous per-comparison checks that cannot elimi-nate UFS block amplification. MAD–ANNS leverages native MRL prefixes with calibrated cross-level bounds for asynchronous, chunk-aligned flash pruning, composing orthogonally with quantization via its decoupled residual stream. 
+
+Elastic Representations. MRL funnel retrieval [21] recomputes scores across fixed shortlists, while AdANNS [42] assigns MRL dimensions per stage offline in DRAM without incremental score reuse; other work learns nested hash codes [16] or masks query dimensions for accuracy [50]. MAD–ANNS instead adapts MRL resolution online per query and candidate directly over flash I/O. 
+
+7 Discussion 
+
+Nested representation granularity. Non-MRL embeddings can still be supported via an offline PCA rotation, at the cost of per-query transforms. Choosing the hierarchy depth 𝑃 balances pruning against flash efficiency: too few levels forego intermediate savings, whereas overly fine levels add serialized I/O rounds and shrink slices below flash-efficient chunk boundaries ( ≥2 KiB). 
+
+Dynamic memory updates. Because the graph-ordered tiered layout (§3.3.1) depends on offline clustering and unified physical-ID permutation, our current prototype treats the flash-resident index as a read-mostly snapshot refreshed via periodic background rebuilds (e.g., while charging overnight). Supporting continuous, high-frequency insertions and deletions—for instance, by absorbing recent agent memories in a small in-memory delta buffer and com-pacting them periodically without fragmenting multi-level chunk locality—remains an important direction for future work. 
+
+Cross-query scheduling. MAD–ANNS executes queries in arrival order for predictable latency; context- or similarity-aware batch scheduling over correlated agent query bursts is orthogonal and can further amplify tiered cache reuse under tight DRAM budgets. 
+
+Downstream agent quality. Following standard ANNS practice, we optimize exact full-dimensional Recall@ 𝑘 . Because downstream language models are often resilient to near-boundary substitutions across semantically redundant memories, small recall-loss budgets 𝜖 
+
+likely incur even smaller end-to-end task impact—a coupling worth quantifying across mobile agent benchmarks. 
+
+8 Conclusion 
+
+We presented MAD-ANNS, an on-device vector search engine that turns Matryoshka embeddings’ nested hierarchy into a cross-stack contract bridging online adaptivity and flash efficiency. By pairing calibrated cross-level early stopping, progressive reranking, and residual refinement with graph-ordered tiered storage, stage-aware prefetching, and shared caching with Session Cascade, MAD-ANNS translates logical dimension pruning into I/O bound speedups under tight DRAM budgets. Across smartphones and a desktop up to 8.84M vectors, it achieves up to 7 .36 × speedup over baselines. Li et al. 
+
+References 
+
+[1] Yousef Al-Jazzazi, Haya Diwan, Jinrui Gou, Cameron Musco, Christopher Musco, and Torsten Suel. 2026. Distance adaptive beam search for provably accurate graph-based nearest neighbor search. In Advances in Neural Information Process-ing Systems . 100119–100148. [2] Payal Bajaj, Daniel Campos, Nick Craswell, Li Deng, Jianfeng Gao, Xiaodong Liu, Rangan Majumder, Andrew McNamara, Bhaskar Mitra, Tri Nguyen, Mir Rosenberg, Xia Song, Alina Stoica, Saurabh Tiwary, and Tong Wang. 2018. MS MARCO: A Human Generated MAchine Reading COmprehension Dataset. arXiv:1611.09268 [3] Dongqi Cai, Shangguang Wang, Chen Peng, Zeling Zhang, Zhenyan Lu, Tao Qi, Nicholas D Lane, and Mengwei Xu. 2025. Ubiquitous memory augmentation via mobile multimodal embedding system. Nature Communications 16, 1 (2025), 5339. [4] Manos Chatzakis, Yannis Papakonstantinou, and Themis Palpanas. 2025. Darth: Declarative recall through early termination for approximate nearest neighbor search. Proceedings of the ACM on Management of Data 3, 4 (2025), 1–26. [5] Patrick Chen, Wei-Cheng Chang, Jyun-Yu Jiang, Hsiang-Fu Yu, Inderjit Dhillon, and Cho-Jui Hsieh. 2023. Finger: Fast inference for graph-based approximate nearest neighbor search. In Proceedings of the ACM Web Conference 2023 . 3225– 3235. [6] Qi Chen, Bing Zhao, Haidong Wang, Mingqin Li, Chuanjie Liu, Zengzhong Li, Mao Yang, and Jingdong Wang. 2021. Spann: Highly-efficient billion-scale approximate nearest neighborhood search. In Advances in Neural Information Processing Systems . 5199–5212. [7] Prateek Chhikara, Dev Khant, Saket Aryan, Taranjeet Singh, and Deshraj Yadav. 2025. Mem0: Building Production-Ready AI Agents with Scalable Long-Term Memory. arXiv:2504.19413 [8] Benjamin Coleman, Santiago Segarra, Alexander Smola, and Anshumali Shrivas-tava. 2022. Graph reordering for cache-efficient near neighbor search. Advances in Neural Information Processing Systems 35 (2022), 38488–38500. [9] Matthijs Douze, Alexandr Guzhva, Chengqi Deng, Jeff Johnson, Gergely Szilvasy, Pierre-Emmanuel Mazaré, Maria Lomeli, Lucas Hosseini, and Hervé Jégou. 2025. The faiss library. IEEE Transactions on Big Data (2025). [10] Jianyang Gao, Yutong Gou, Yuexuan Xu, Yongyi Yang, Cheng Long, and Raymond Chi-Wing Wong. 2025. Practical and asymptotically optimal quantization of high-dimensional vectors in euclidean space for approximate nearest neighbor search. In Proceedings of the ACM on Management of Data . 1–26. [11] Jianyang Gao and Cheng Long. 2023. High-dimensional approximate nearest neighbor search: with reliable and efficient distance comparison operations. In 
+
+Proceedings of the ACM on Management of Data . 1–27. [12] Jianyang Gao and Cheng Long. 2024. Rabitq: Quantizing high-dimensional vectors with a theoretical error bound for approximate nearest neighbor search. In Proceedings of the ACM on Management of Data . 1–27. [13] Hao Guo and Youyou Lu. 2025. Achieving Low-Latency Graph-Based Vector Search via Aligning Best-First Search Algorithm with SSD. In 19th USENIX Symposium on Operating Systems Design and Implementation (OSDI 25) . 171–186. [14] Zhengding Hu, Vibha Murthy, Zaifeng Pan, Wanlu Li, Xiaoyi Fang, Yufei Ding, and Yuke Wang. 2025. HedraRAG: Co-Optimizing Generation and Retrieval for Heterogeneous RAG Workflows. In Proceedings of the ACM SIGOPS 31st Symposium on Operating Systems Principles (SOSP ’25) . 623–638. [15] Zhengding Hu, Zaifeng Pan, Prabhleen Kaur, Vibha Murthy, Zhongkai Yu, Yue Guan, Zhen Wang, Steven Swanson, and Yufei Ding. 2026. Pancake: Hierarchical Memory System for Multi-Agent LLM Serving. arXiv:2602.21477 [16] Peichun Hua and Yunming Xiao. 2026. Matryoshka Hash Representations for Model-Aware Compact Semantic Retrieval. arXiv:2609.07276 [17] Suhas Jayaram Subramanya, Fnu Devvrit, Harsha Vardhan Simhadri, Ravishankar Krishnawamy, and Rohan Kadekodi. 2019. Diskann: Fast accurate billion-point nearest neighbor search on a single node. In Advances in neural information processing Systems , Vol. 32. [18] Herve Jegou, Matthijs Douze, and Cordelia Schmid. 2010. Product quantization for nearest neighbor search. IEEE transactions on pattern analysis and machine intelligence 33, 1 (2010), 117–128. [19] Yeonwoo Jeong, Hyunji Cho, Kyuli Park, Youngjae Kim, and Sungyong Park. 2025. CALL: Context-Aware Low-Latency Retrieval in Disk-Based Vector Databases. In 2025 IEEE 32nd International Conference on High Performance Computing, Data, and Analytics (HiPC) . IEEE, 172–182. [20] Leonardo Kuffo, Elena Krippner, and Peter Boncz. 2025. PDX: A data layout for vector similarity search. Proceedings of the ACM on Management of Data 3, 3 (2025), 1–26. [21] Aditya Kusupati, Gantavya Bhatt, Aniket Rege, Matthew Wallingford, Aditya Sinha, Vivek Ramanujan, William Howard-Snyder, Kaifeng Chen, Sham Kakade, Prateek Jain, et al. 2022. Matryoshka representation learning. In Advances in Neural Information Processing Systems (NeurIPS 2022) . 30233–30249. [22] Jinhyuk Lee, Feiyang Chen, Sahil Dua, Daniel Cer, Madhuri Shanbhogue, Iftekhar Naim, et al. 2025. Gemini Embedding: Generalizable Embeddings from Gemini. arXiv:2503.07891 [23] Sunjae Lee, Junyoung Choi, Jungjae Lee, Munim Hasan Wasi, Hojun Choi, Steve Ko, Sangeun Oh, and Insik Shin. 2024. Mobilegpt: Augmenting llm with human-like app memory for mobile task automation. In Proceedings of the 30th Annual International Conference on Mobile Computing and Networking . 1119–1133. [24] Patrick Lewis, Ethan Perez, Aleksandra Piktus, Fabio Petroni, Vladimir Karpukhin, Naman Goyal, Heinrich Küttler, Mike Lewis, Wen-tau Yih, Tim Rock-täschel, et al. 2020. Retrieval-augmented generation for knowledge-intensive nlp tasks. Advances in neural information processing systems 33 (2020), 9459–9474. [25] Liang Li, Shufeng Gong, Yanan Yang, Yiduo Wang, and Jie Wu. 2026. I/O Opti-mizations for Graph-Based Disk-Resident Approximate Nearest Neighbor Search: A Design Space Exploration. Proceedings of the VLDB Endowment 19, 7 (2026), 1484–1498. [26] Mingxin Li, Yanzhao Zhang, Dingkun Long, Keqin Chen, Sibo Song, Shuai Bai, Zhibo Yang, Pengjun Xie, An Yang, Dayiheng Liu, Jingren Zhou, and Junyang Lin. 2026. Qwen3-VL-Embedding and Qwen3-VL-Reranker: A Unified Framework for State-of-the-Art Multimodal Retrieval and Ranking. arXiv:2601.04720 [27] Kejing Lu, Zhenpeng Pan, Yoshiharu Ishikawa, Chuan Xiao, and Jianbin Qin. 2026. Approximate Nearest Neighbor Search for Modern AI: A Projection-Augmented Graph Approach. In Proceedings of the 43rd International Conference on Machine Learning (Proceedings of Machine Learning Research) . 81405–81430. [28] Kejing Lu, Chuan Xiao, and Yoshiharu Ishikawa. 2024. Probabilistic Routing for Graph-Based Approximate Nearest Neighbor Search. In Proceedings of the 41st International Conference on Machine Learning (Proceedings of Machine Learning Research, Vol. 235) . 33177–33195. [29] Adyasha Maharana, Dong-Ho Lee, Sergey Tulyakov, Mohit Bansal, Francesco Barbieri, and Yuwei Fang. 2024. Evaluating Very Long-Term Conversational Memory of LLM Agents. arXiv:2402.17753 [30] Yu A Malkov and Dmitry A Yashunin. 2018. Efficient and robust approximate nearest neighbor search using hierarchical navigable small world graphs. IEEE transactions on pattern analysis and machine intelligence 42, 4 (2018), 824–836. [31] Jason Mohoney, Devesh Sarda, Mengze Tang, Shihabur Rahman Chowdhury, Anil Pacaci, Ihab F Ilyas, Theodoros Rekatsinas, and Shivaram Venkataraman. 2025. Quake: adaptive indexing for vector search. In 19th USENIX Symposium on Operating Systems Design and Implementation (OSDI 25) . 153–169. [32] Jiongkang Ni, Xiaoliang Xu, Yuxiang Wang, Can Li, Jiajie Yao, Shihai Xiao, and Xuecang Zhang. 2023. DiskANN++: Efficient Page-based Search over Isomorphic Mapped Graph Index using Query-sensitivity Entry Vertex. arXiv:2310.00402 [33] OpenAI. 2024. New embedding models and API updates. https://openai.com/index/new-embedding-models-and-api-updates/. In-troduces text-embedding-3-small and text-embedding-3-large, which support a dimensions parameter for Matryoshka-style truncation. [34] Charles Packer, Sarah Wooders, Kevin Lin, Vivian Fang, Shishir G. Patil, Ion Stoica, and Joseph E. Gonzalez. 2024. MemGPT: Towards LLMs as Operating Systems. arXiv:2310.08560 [35] Joon Sung Park, Joseph O’Brien, Carrie Jun Cai, Meredith Ringel Morris, Percy Liang, and Michael S Bernstein. 2023. Generative agents: Interactive simulacra of human behavior. In Proceedings of the 36th annual acm symposium on user interface software and technology . 1–22. [36] Taehwan Park, Geonho Lee, and Min-Soo Kim. 2025. MobileRAG: A Fast, Memory-Efficient, and Energy-Efficient Method for On-Device RAG. arXiv:2507.01079 [37] PeterJinGo. [n. d.]. wiki-18-corpus. Hugging Face Datasets. https://huggingface. co/datasets/PeterJinGo/wiki-18-corpus [38] Jeffrey Pound, Floris Chabert, Arjun Bhushan, Ankur Goswami, Anil Pacaci, and Shihabur Rahman Chowdhury. 2025. Micronn: An on-device disk-resident updatable vector database. In Companion of the 2025 International Conference on Management of Data . 608–621. [39] Android Open Source Project. 2025. Low Memory Killer Daemon (lmkd). https://source.android.com/docs/core/perf/lmkd. Android’s low-memory-killer daemon that reclaims memory by killing processes under memory pressure. [40] Colin Raffel, Noam Shazeer, Adam Roberts, Katherine Lee, Sharan Narang, Michael Matena, Yanqi Zhou, Wei Li, and Peter J. Liu. 2020. Exploring the Limits of Transfer Learning with a Unified Text-to-Text Transformer. Journal of Machine Learning Research 21, 140 (2020), 1–67. http://jmlr.org/papers/v21/20-074.html [41] Vansh Ramani, Alexis Schlomer, Akash Nayar, Sayan Ranu, Jignesh M. Pa-tel, and Panagiotis Karras. 2026. Panorama: Fast-Track Nearest Neighbors. arXiv:2510.00566 [42] Aniket Rege, Aditya Kusupati, Sharan Ranjit S, Alan Fan, Qingqing Cao, Sham Kakade, Prateek Jain, and Ali Farhadi. 2023. AdANNS: A Framework for Adaptive Semantic Search. In Advances in Neural Information Processing Systems (NeurIPS 2023) . 76311–76335. [43] Kento Tatsuno, Daisuke Miyashita, Taiga Ikeda, Kiyoshi Ishiyama, Kazunari Sumiyoshi, and Jun Deguchi. 2025. AiSAQ: All-in-Storage ANNS with Product Quantization for DRAM-free Information Retrieval. arXiv:2404.06004 [44] Farhana Akter Tumpa and Rajiv Gupta. 2026. BOA: Beamwidth Online Adapta-tion for Filtered-ANNS on a GPU. arXiv:2609.16175 [45] Junyang Wang, Haiyang Xu, Haitao Jia, Xi Zhang, Ming Yan, Weizhou Shen, Ji Zhang, Fei Huang, and Jitao Sang. 2024. Mobile-agent-v2: Mobile device Efficient On-Device Vector Retrieval with Matryoshka Adaptive Dimension 
+
+operation assistant with effective navigation via multi-agent collaboration. In 
+
+Advances in Neural Information Processing Systems . 2686–2710. [46] Mengzhao Wang, Weizhi Xu, Xiaomeng Yi, Songlin Wu, Zhangyang Peng, Xi-angyu Ke, Yunjun Gao, Xiaoliang Xu, Rentong Guo, and Charles Xie. 2024. Star-ling: An i/o-efficient disk-resident graph index framework for high-dimensional vector similarity search on data segment. Proceedings of the ACM on Management of Data 2, 1 (2024), 1–27. [47] Yichuan Wang, Zhifei Li, Shu Liu, Yongji Wu, Ziming Mao, Yilong Zhao, Xiao Yan, Zhiying Xu, Yang Zhou, Ion Stoica, et al. 2026. LEANN: A Low-Storage Overhead Vector Index. Proceedings of Machine Learning and Systems 8 (2026), 944–961. [48] Di Wu, Zixiang Ji, Asmi Kawatkar, Bryan Kwan, Jia-Chen Gu, Nanyun Peng, and Kai-Wei Chang. 2026. LongMemEval-V2: Evaluating Long-Term Agent Memory Toward Experienced Colleagues. arXiv:2605.12493 [49] Di Wu, Hongwei Wang, Wenhao Yu, Yuwei Zhang, Kai-Wei Chang, and Dong Yu. 2025. LongMemEval: Benchmarking Chat Assistants on Long-Term Interactive Memory. arXiv:2410.10813 [50] Zhanyu Wu, Richong Zhang, and Zhijie Nie. 2026. Learning to Select: Query-Aware Adaptive Dimension Selection for Dense Retrieval. In Proceedings of the 64th Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers) . 18666–18677. [51] Jing Xu, Arthur Szlam, and Jason Weston. 2022. Beyond Goldfish Memory: Long-Term Open-Domain Conversation. In Proceedings of the 60th Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers) . Association for Computational Linguistics, Dublin, Ireland, 5180–5197. [52] Yuexuan Xu, Jianyang Gao, Michael Norris, Alibek Zhakubayev, Pankaj Singh, Junjie Qi, Matthijs Douze, and Cheng Long. 2026. RaBitQ-SSD: Split Codes and Pipelined I/O for SSD-Resident Vector Search. arXiv:2610.02652 [53] Peiqi Yin, Xiao Yan, Qihui Zhou, Hui Li, Xiaolu Li, Meiling Wang, Lin Zhang, Xin Yao, and James Cheng. 2026. GPS: Revisiting the Data Layout for Disk-based High-Dimensional Vector Search. Proceedings of the ACM on Management of Data 4, 3 (2026), 1–29. arXiv version titled "Gorgeous: Revisiting the Data Layout for Disk-Resident High-Dimensional Vector Search", arXiv:2508.15290. [54] Liyu Zhang, Huanqi Yang, and Xiaomin Ouyang. 2026. Benchmarking Memory Architectures for Mobile Agents in Short-Term and Long-Term Applications. In Proceedings of the 24th Annual International Conference on Mobile Systems, Applications and Services Workshops . 175–181. [55] Yanzhao Zhang, Mingxin Li, Dingkun Long, Xin Zhang, Huan Lin, Baosong Yang, Pengjun Xie, An Yang, Dayiheng Liu, Junyang Lin, Fei Huang, and Jingren Zhou. 2025. Qwen3 Embedding: Advancing Text Embedding and Reranking Through Foundation Models. arXiv:2506.05176 [56] Weichen Zhao, Yuncheng Lu, Yao Tian, Hao Zhang, Jiehui Li, Minghao Zhao, Yakun Li, and Weining Qian. 2026. Optimizing SSD-Resident Graph Indexing for High-Throughput Vector Search. arXiv:2602.22805 Li et al. 
+
+A Appendix A.1 Quantization Encoding and SIMD Scoring Kernels 
+
+This appendix details the two-level quantization formats and integer SIMD scoring kernels summarized in §4. 
+
+Quantization Formats. Loaded from raw FP32 embeddings, lead-ing prefixes over (0, 𝑑 1] are encoded as symmetric per-row INT8 values with scaling factor scale 𝑥 = max 𝑗 |𝑥 𝑗 |/ 127. On-flash suf-fix segments over (𝑑 𝑝 −1, 𝑑 𝑝 ] (𝑝 = 2, . . . , 𝑃 ) use per-row affine SQ8 quantization with 4 𝜎 outlier clipping, reconstructing coordinate 𝑗 
+
+as 
+
+𝑥 𝑗 ≈ 𝜇 𝑗 + offset 𝑥 + scale 𝑥 · code 𝑗 , (5) where 𝜇 𝑗 denotes the per-dimension corpus mean and code 𝑗 ∈{0, . . . , 255 }. The independent residual stream stores per-row sym-metric 4-bit (optionally 8-bit) codes over (𝑑 1, 𝐷 ] and is read only for the top-𝑀 candidates during final refinement. 
+
+Integer Scoring and Scalar Dequantization Folding. Each in-coming query 𝑞 is quantized once to INT8 (with scale scale 𝑞 ) so that all distance evaluations remain purely in integer arithmetic, eliminating element-wise dequantization on the hot path: 
+
+• Prefix and 4-bit residual paths: Prefix inner products accumu-late directly via INT8 ×INT8 SDOT and recover floating-point scores via a single scalar multiplication by scale 𝑥 ·scale 𝑞 . For 4-bit residuals, two nibbles are unpacked in SIMD registers before reusing the same SDOT kernel. 
+
+• Centered SQ8 suffix path: To evaluate unsigned SQ8 suf-fix codes with signed SDOT instructions, codes are centered in-register to [− 128 , 127 ] via bitwise XOR 0x80 prior to accu-mulation. After integer accumulation, the score is restored strictly in the scalar domain by folding in the per-query precomputed term 128 ∑︁ 𝑞 alongside the 𝜇 and offset 𝑥 bias terms, followed by multiplication with scale 𝑥 · scale 𝑞 .Because Δ𝑝 and 𝜃 𝑘 are evaluated along this identical INT8 path, offline calibration and online pruning maintain exact score consis-tency. 
+
+Cross-Platform SIMD Dispatch and Microbenchmark Char-acteristics. On arm64 Android devices, MAD–ANNS queries HWCAP 
+
+at startup to detect FEAT_DotProd : when supported, it dispatches to NEON vdotq_s32 (16 INT8 MACs per instruction), batching up to 𝐵 = 8 rows per evaluation to align with our chunk layout; on legacy cores without dot-product support, it falls back to a widening multiply-accumulate kernel. On x86 servers, AVX2/FMA kernels maintain 8 independent accumulators across ladder rungs to saturate execution ports and hide instruction latency. On mo-bile hardware, enabling the centered SQ8 SDOT path alone reduces p50 query latency by 2 .5%, and prefix dot-product evaluation takes 
+
+∼29 ns per candidate, confirming that scoring is memory-bound rather than compute-bound. 
+
+A.2 Offline Calibration and Working-Set Cache Sizing 
+
+This appendix specifies the offline parameter calibration and working-set-driven cache allocation summarized in §4. 
+
+Score-Gap Bounds and Early-Termination Calibration. For each intermediate rung 𝑝 ∈ { 1, . . . , 𝑃 −1}, MAD–ANNS computes the offline baseline Δoff  
+
+> 𝑝
+
+as the 99th percentile (p99) of 𝑔 𝑝 (𝑥 ) =
+
+𝑠 𝑃 (𝑥 ) − 𝑠 𝑝 (𝑥 ) over head candidates of calibration queries. Dur-ing online execution, the engine tracks the running maximum 
+
+Δon  
+
+> 𝑝
+
+= max 𝑥 ∈𝐹 (𝑠 𝑃 (𝑥 ) − 𝑠 𝑝 (𝑥 )) over candidates in 𝐹 and sets Δ𝑝 =
+
+max (Δoff  
+
+> 𝑝
+
+, Δon  
+
+> 𝑝
+
+), with Δ𝑃 = 0 and safety margin 𝜇 (§3.2.1). To fit the early-termination gate in Eq. (3), MAD–ANNS replays navigation traces on a held-out calibration set and performs con-strained grid search over (𝑤 𝑞 , 𝑤 𝑠 , 𝑏 ): subject to keeping the average recall loss of early-stopped queries within budget 𝜖 , the search maximizes early-stop coverage net of Probe read cost. Here, 𝑏 sets the base margin, while 𝑤 𝑞 and 𝑤 𝑠 weight query-level confidence from the leading prefix score 𝑞 head and the 𝑘 -th full-dimensional anchor score 𝑠 𝑘 , respectively; low-confidence queries whose 𝑞 head 
+
+falls below threshold bypass early stopping altogether. 
+
+Working-Set-Driven Cache Allocation. Under tight DRAM bud-gets, MAD–ANNS sizes caches in units of measured working sets rather than fixed absolute byte limits. From offline traces over a representative query window, MAD–ANNS counts unique 𝐵 -row prefix chunks 𝑈 𝑝 , expanded graph nodes 𝑁 𝑒 , and unique suffix chunks 𝑈 𝑠 , deriving working-set footprints 
+
+𝑊 𝑝 = 𝑈 𝑝 𝑆 𝑝 , 𝑊 𝑔 = 𝑁 𝑒 𝑆 rec , 𝑊 𝑠 = 𝑈 𝑠 𝑆 𝑠 , (6) where 𝑆 𝑝 , 𝑆 rec , and 𝑆 𝑠 denote the physical byte sizes of a prefix chunk, graph adjacency record, and suffix chunk, respectively. Given a total cache memory budget 𝑀 mem , MAD–ANNS priori-tizes covering the graph and prefix working sets using empirically measured hit-rate knee multipliers 𝛼 𝑔 and 𝛼 𝑝 :
+
+𝑀 𝑔 = 𝛼 𝑔 𝑊 𝑔 , 𝑀 𝑝 = 𝛼 𝑝 𝑊 𝑝 , 𝑀 𝑠 = 𝑀 mem − 𝑀 𝑝 − 𝑀 𝑔 , (7) assigning the remaining budget 𝑀 𝑠 to the global suffix ring. On our 8.84M-vector deployment ( 𝐵 = 8, 𝑆 𝑝 = 2 KiB), the low-memory configuration uses 𝛼 𝑝 ≈ 3.0 and 𝛼 𝑔 ≈ 2.8, yielding a 512 MiB prefix cache and a 64 MiB graph cache. The remaining 141 MiB is allocated to the suffix ring (48k chunks).

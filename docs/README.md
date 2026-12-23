@@ -48,7 +48,7 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-10 ~ 2026-12-21</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-23</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
     <strong class="dpr-home-dashboard-count">共 24 篇</strong>
@@ -58,7 +58,7 @@
     <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>10</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>14</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-21 05:55:29 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-23 23:44:06 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,7 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>本期共筛选 24 篇论文，精读 10 篇，重点聚焦长程智能体的记忆与评估，以及高效检索基础设施。最值得关注的是 ActiViM 提出的“视觉压缩到主动记忆”长程智能体方案，以及 Clearline 在非一致性 CXL 内存上的多主机动态向量检索（两篇均为 9.0/10）；RoMem 的角色记忆与 EvidenceQuest 的可复现评测基准也值得参考。普通读者可先读 ActiViM，理解智能体如何管理记忆，再结合 Clearline，了解支撑这类应用的底层检索效率；有余力再查阅其余速读论文。</p>
+<p>今天共处理 24 篇论文，其中精读 10 篇、速读 14 篇，重点放在向量检索评估与长程智能体轨迹扩展这两个方向。最值得看的是 10.0 分的《Supernova: Scaling Vector Search Evaluation to 10 Billion Vectors》和 9.0 分的《Web2LongTraj: Scaling Long-Horizon Agent Trajectories from Natural Web Corpora for Mid-Training》；此外，多智能体交互、Agent 生命周期决策和生物医学 Agent 效率这三个基准也值得快速浏览。普通读者可以先读 Supernova，了解十亿级向量检索评估的规模化做法；再根据兴趣选读 Web2LongTraj 或上述速读基准，了解智能体能力边界的评测思路。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -81,9 +81,9 @@
     <strong class="dpr-home-dashboard-count">10 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="ActiViM: From Visual Compression to Active Memory for Long-Horizon Agents">ActiViM: From Visual Compression to Active Memory for Long-Horizon Agents</span></li><li><span class="dpr-home-dashboard-paper-title" title="Clearline: Multi-Host Dynamic Vector Search on Non-Coherent CXL Memory">Clearline: Multi-Host Dynamic Vector Search on Non-Coherent CXL Memory</span></li><li><span class="dpr-home-dashboard-paper-title" title="Return of the Graph: Cost-Effective Large-k ANNS for Production Search and Recommendation">Return of the Graph: Cost-Effective Large-k ANNS for Production Search and Recommendation</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Supernova: Scaling Vector Search Evaluation to 10 Billion Vectors">Supernova: Scaling Vector Search Evaluation to 10 Billion Vectors</span></li><li><span class="dpr-home-dashboard-paper-title" title="Web2LongTraj: Scaling Long-Horizon Agent Trajectories from Natural Web Corpora for Mid-Training">Web2LongTraj: Scaling Long-Horizon Agent Trajectories from Natural Web Corpora for Mid-Training</span></li><li><span class="dpr-home-dashboard-paper-title" title="From Search Knobs to Workload Depth: Workload-Calibrated ANNS Evaluation for Cross-Modal Retrieval">From Search Knobs to Workload Depth: Workload-Calibrated ANNS Evaluation for Cross-Modal Retrieval</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent <strong>4</strong></span><span class="dpr-home-dashboard-tag">ann-graph <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>1</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>1</strong></span><span class="dpr-home-dashboard-tag">vq-ann <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vector-ann <strong>4</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent <strong>2</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>1</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -94,9 +94,9 @@
     <strong class="dpr-home-dashboard-count">14 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="EvidenceQuest: A Woven, Deterministically Graded Benchmark for Reproducible Evaluations of Web Agents">EvidenceQuest: A Woven, Deterministically Graded Benchmark for Reproducible Evaluations of Web Agents</span></li><li><span class="dpr-home-dashboard-paper-title" title="Can Coding Agents Build Search Engines?">Can Coding Agents Build Search Engines?</span></li><li><span class="dpr-home-dashboard-paper-title" title="RoMem: Role-Owned Memory with Collaboration Traces for Multi-Agent Systems">RoMem: Role-Owned Memory with Collaboration Traces for Multi-Agent Systems</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="A$τ$A: A Benchmark for Multi-Agent Interaction in Agentic Economies">A$τ$A: A Benchmark for Multi-Agent Interaction in Agentic Economies</span></li><li><span class="dpr-home-dashboard-paper-title" title="AS1Bench: Evaluating System-One Decisions Across the Agent Lifecycle">AS1Bench: Evaluating System-One Decisions Across the Agent Lifecycle</span></li><li><span class="dpr-home-dashboard-paper-title" title="Biomedical AI Agent Efficiency: Benchmarking and Improvement with TraceCoach">Biomedical AI Agent Efficiency: Benchmarking and Improvement with TraceCoach</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-bench <strong>5</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>5</strong></span><span class="dpr-home-dashboard-tag">agent <strong>4</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-bench <strong>8</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>4</strong></span><span class="dpr-home-dashboard-tag">agent <strong>2</strong></span></div>
 </section>
 </div>
 
