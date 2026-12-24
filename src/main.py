@@ -740,6 +740,13 @@ def main() -> None:
         ],
         env=resolve_summary_step_env(),
     )
+    # Pass the exact UTC token used by Step 6, even across midnight. Interval
+    # reviews (including the manual 10-day default) never publish daily feeds.
+    if re.fullmatch(r"[0-9]{8}", run_date_token) and os.getenv("GITHUB_REPOSITORY"):
+        run_step(
+            "Step 7 - Publish daily JSON feeds",
+            [python, os.path.join(SRC_DIR, "daily_feeds.py"), "--date", run_date_token],
+        )
 
 
 if __name__ == "__main__":

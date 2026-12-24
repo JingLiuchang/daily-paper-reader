@@ -60,18 +60,32 @@ class EmptyArchiveWorkflowTest(unittest.TestCase):
             'git() { if [ "$1" = commit ]; then exit 0; fi; command git "$@"; }\n'
             + step["run"]
         )
-        for days in ("1", "90", "365"):
-            with self.subTest(days=days), tempfile.TemporaryDirectory() as directory:
-                self.check_daily_staging(directory, staging, days)
+        # The scheduled workflow gets the window step's fallback value of 10.
+        # Only a manual request with that value is an interval review.
+        for event, days, stage_feeds in (
+            ("schedule", "10", True),
+            ("workflow_dispatch", "1", True),
+            ("workflow_dispatch", "9", True),
+            ("workflow_dispatch", "10", False),
+            ("workflow_dispatch", "12", False),
+            ("workflow_dispatch", "90", False),
+            ("workflow_dispatch", "365", False),
+        ):
+            with self.subTest(event=event, days=days), tempfile.TemporaryDirectory() as directory:
+                self.check_daily_staging(directory, staging, event, days, stage_feeds)
 
-    def check_daily_staging(self, directory, staging, days):
+    def check_daily_staging(self, directory, staging, event, days, stage_feeds):
         root = Path(directory)
         subprocess.run(["git", "init", "-q"], cwd=root, check=True)
         (root / "docs/long-range").mkdir(parents=True)
         (root / "docs/long-range/result.json").write_text("{}")
         (root / "config.yaml").write_text("subscriptions: {}")
+        (root / "feeds").mkdir()
+        (root / "feeds/latest.json").write_text("{}")
+        (root / "feeds/agent.json").write_text("{}")
         env = dict(
             os.environ,
+            GITHUB_EVENT_NAME=event,
             GITHUB_REPOSITORY_OWNER="test",
             GITHUB_REPOSITORY="test/example",
             REQUESTED_DAYS=days,
@@ -88,7 +102,9 @@ class EmptyArchiveWorkflowTest(unittest.TestCase):
             ["git", "diff", "--cached", "--name-only"], cwd=root, text=True
         )
         self.assertIn("docs/long-range/result.json", staged)
-        self.assertEqual("config.yaml" in staged.splitlines(), days == "1")
+        self.assertEqual("config.yaml" in staged.splitlines(), days not in ("90", "365"))
+        self.assertEqual("feeds/latest.json" in staged.splitlines(), stage_feeds)
+        self.assertEqual("feeds/agent.json" in staged.splitlines(), stage_feeds)
 
 
 if __name__ == "__main__":
