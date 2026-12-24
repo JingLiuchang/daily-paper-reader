@@ -48,17 +48,17 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-23</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-24</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">共 24 篇</strong>
+    <strong class="dpr-home-dashboard-count">共 23 篇</strong>
   </div>
   <dl class="dpr-home-dashboard-stats">
     <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>1 次</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>10</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>9</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>14</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-23 23:44:06 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-24 23:28:21 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,7 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今天共处理 24 篇论文，其中精读 10 篇、速读 14 篇，重点放在向量检索评估与长程智能体轨迹扩展这两个方向。最值得看的是 10.0 分的《Supernova: Scaling Vector Search Evaluation to 10 Billion Vectors》和 9.0 分的《Web2LongTraj: Scaling Long-Horizon Agent Trajectories from Natural Web Corpora for Mid-Training》；此外，多智能体交互、Agent 生命周期决策和生物医学 Agent 效率这三个基准也值得快速浏览。普通读者可以先读 Supernova，了解十亿级向量检索评估的规模化做法；再根据兴趣选读 Web2LongTraj 或上述速读基准，了解智能体能力边界的评测思路。</p>
+<p>今日完成 23 篇论文处理，其中精读 9 篇、速读 14 篇，重点关注智能体评测与多智能体系统故障归因；最值得看的是 Codar-Bio-Bench 用证据支撑的多模态评分来评估生物信息学自主智能体（8.0/10），以及 ModCue 为 LLM 多智能体系统做故障归因（8.0/10）；建议普通读者先浏览这两篇的摘要与评测设计，再按需查看 RAG 路由、长期对话记忆等速读条目。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -78,12 +78,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">精读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">10 篇</strong>
+    <strong class="dpr-home-dashboard-count">9 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Supernova: Scaling Vector Search Evaluation to 10 Billion Vectors">Supernova: Scaling Vector Search Evaluation to 10 Billion Vectors</span></li><li><span class="dpr-home-dashboard-paper-title" title="Web2LongTraj: Scaling Long-Horizon Agent Trajectories from Natural Web Corpora for Mid-Training">Web2LongTraj: Scaling Long-Horizon Agent Trajectories from Natural Web Corpora for Mid-Training</span></li><li><span class="dpr-home-dashboard-paper-title" title="From Search Knobs to Workload Depth: Workload-Calibrated ANNS Evaluation for Cross-Modal Retrieval">From Search Knobs to Workload Depth: Workload-Calibrated ANNS Evaluation for Cross-Modal Retrieval</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Codar-Bio-Bench: Evaluating Autonomous Agents on Open-Ended Bioinformatics Studies with Evidence-Grounded Multimodal Scoring">Codar-Bio-Bench: Evaluating Autonomous Agents on Open-Ended Bioinformatics Studies with Evidence-Grounded Multimodal Scoring</span></li><li><span class="dpr-home-dashboard-paper-title" title="ModCue: Model-Based Failure Attribution for LLM-Based Multi-Agent Systems">ModCue: Model-Based Failure Attribution for LLM-Based Multi-Agent Systems</span></li><li><span class="dpr-home-dashboard-paper-title" title="Ageval: Composable and Durable Framework for Evaluating Long-Running Agents">Ageval: Composable and Durable Framework for Evaluating Long-Running Agents</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vector-ann <strong>4</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent <strong>2</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-bench <strong>4</strong></span><span class="dpr-home-dashboard-tag">agent <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>2</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -94,9 +94,9 @@
     <strong class="dpr-home-dashboard-count">14 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="A$τ$A: A Benchmark for Multi-Agent Interaction in Agentic Economies">A$τ$A: A Benchmark for Multi-Agent Interaction in Agentic Economies</span></li><li><span class="dpr-home-dashboard-paper-title" title="AS1Bench: Evaluating System-One Decisions Across the Agent Lifecycle">AS1Bench: Evaluating System-One Decisions Across the Agent Lifecycle</span></li><li><span class="dpr-home-dashboard-paper-title" title="Biomedical AI Agent Efficiency: Benchmarking and Improvement with TraceCoach">Biomedical AI Agent Efficiency: Benchmarking and Improvement with TraceCoach</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="What Did You Retrieve? Recovering Query Routing from Shared RAG Vector Indices">What Did You Retrieve? Recovering Query Routing from Shared RAG Vector Indices</span></li><li><span class="dpr-home-dashboard-paper-title" title="IMPRINT: Rethinking Retrieval for Long-Term Conversational Agent Memory">IMPRINT: Rethinking Retrieval for Long-Term Conversational Agent Memory</span></li><li><span class="dpr-home-dashboard-paper-title" title="Benchmarking and Developing Optimized Agentic AI Workflows for Enterprise Customer Service in Dual-Control Environments">Benchmarking and Developing Optimized Agentic AI Workflows for Enterprise Customer Service in Dual-Control Environments</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-bench <strong>8</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>4</strong></span><span class="dpr-home-dashboard-tag">agent <strong>2</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent <strong>5</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>5</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>2</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>2</strong></span></div>
 </section>
 </div>
 

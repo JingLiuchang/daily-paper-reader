@@ -1,0 +1,972 @@
+Title: ModCue: Model-Based Failure Attribution for LLM-Based Multi-Agent Systems
+
+URL Source: https://arxiv.org/pdf/2612.26013v1
+
+Published Time: Sun, 20 Dec 2026 16:35:19 GMT
+
+Number of Pages: 28
+
+Markdown Content:
+# ModCue: Model-Based Failure Attribution for LLM-Based Multi-Agent Systems 
+
+RANJUN PENG, School of Computer Science and Engineering, Macau University of Science and Technology, China 
+
+XUAN XIE ∗, School of Computer Science and Engineering, Macau University of Science and Technology, China 
+
+ZHIJIE WANG, Department of Computer Science and Software Engineering, Concordia University, Canada In large language model (LLM)-based multi-agent systems, early errors propagate across turns before task failure. Failure attribution identifies the responsible agent (WHO) for the earliest decisive error and its fault step (WHEN). However, existing methods require repeated LLM queries, ground-truth task answers, task re-execution, LLM fine-tuning, or internal access without modeling observable step transitions. In this work, we propose ModCue, a model-based method that extracts ⟨Agent , Action , State ⟩ triples in one LLM call per trace. From annotated failure traces, ModCue learns term suspiciousness scores for field and Action–State interaction terms, groups steps into abstract states, and estimates a discrete-time Markov chain (DTMC). For a new trace, it sums normalized content scores by agent for WHO and weights that agent’s scores with DTMC transition surprisal to locate WHEN without further LLM queries. On Who&When across three LLM backbones, ModCue outperformed CHIEF, FALAT, and FAMAS in overall WHO and exact WHEN accuracy, reaching 68.37% WHO and 37.77% exact WHEN with DeepSeek-V4-Flash. It also reduced token consumption by 84.3%–85.2% over CHIEF and 48.8%–53.2% over FALAT, whereas FAMAS used 241–289 times as many tokens. CCS Concepts: • Software and its engineering → Software testing and debugging ; • Computing methodologies → Multi-agent systems .Additional Key Words and Phrases: LLM-based multi-agent systems, failure attribution, fault localization, model-based debugging, discrete-time Markov chains 
+
+ACM Reference Format: 
+
+Ranjun Peng, Xuan Xie, and Zhijie Wang. 2026. ModCue: Model-Based Failure Attribution for LLM-Based Multi-Agent Systems. 1, 1 (December 2026), 28 pages. 
+
+1 Introduction 
+
+Multi-agent systems (MAS) built on large language models (LLMs) assign subtasks to agents with different roles, such as planners, domain solvers, code executors, and reviewers [23, 54]. Such systems are used in software development, web navigation, and multi-step problem solving with 
+
+> ∗
+
+Corresponding author. Authors’ Contact Information: Ranjun Peng, 1230024861@student.must.edu.mo, School of Computer Science and En-gineering, Macau University of Science and Technology, Macao SAR, China; Xuan Xie, xiexuan@must.edu.mo, School of Computer Science and Engineering, Macau University of Science and Technology, Macao SAR, China; Zhijie Wang, zhijie.wang@concordia.ca, Department of Computer Science and Software Engineering, Concordia University, Montreal, Quebec, Canada. Permission to make digital or hard copies of all or part of this work for personal or classroom use is granted without fee provided that copies are not made or distributed for profit or commercial advantage and that copies bear this notice and the full citation on the first page. Copyrights for components of this work owned by others than the author(s) must be honored. Abstracting with credit is permitted. To copy otherwise, or republish, to post on servers or to redistribute to lists, requires prior specific permission and/or a fee. Request permissions from permissions@acm.org. © 2026 Copyright held by the owner/author(s). Publication rights licensed to ACM. ACM XXXX-XXXX/2026/12-ART https://doi.org/ , Vol. 1, No. 1, Article . Publication date: December 2026. arXiv:2612.26013v1 [cs.AI] 16 Dec 2026 2 Ranjun Peng, Xuan Xie, and Zhijie Wang 
+
+external tools [23, 38, 54]. During execution, messages, reasoning text, and tool outputs are passed from one agent to another turn by turn, so each step builds on outputs from earlier turns. In software development, for example, code written by a programmer agent is checked by a reviewer agent, run in a terminal, and edited based on the returned execution output [38]. In web navigation, pages or files are inspected by a browsing agent, and the extracted observations are sent to a solver agent to produce an answer [54]. Through this handoff of outputs, tasks that exceed the context window or tool access of a single agent are completed by a group of agents. Because outputs are handed off across turns, an error introduced early in a multi-agent workflow can propagate through the rest of the run [10, 13, 32]. For example, a plan with missing steps, an incorrect deduction, or a tool call with invalid arguments may be accepted by a reviewer agent instead of being corrected, and may then trigger tool exceptions in later turns before the task ends in failure [10, 13, 19]. As a result, the execution log mixes dialogue, code, and tool error messages across many steps, allowing downstream symptoms to hide the step where the error began [13, 62]. Locating that source by hand requires reading the full interaction history to separate the originating error from its downstream effects. To support automated debugging, failure attribution is defined as identifying the agent that introduced the earliest decisive error (WHO) and the step where that error occurred (WHEN), where an error is decisive if correcting it would change the task outcome from failure to success [62]. Research on failure attribution for LLM-based MAS has been pursued along two main directions. First, trace-level diagnostic methods analyze each failure trace on its own, either by querying an LLM across turns to check causal graphs and counterfactual edits [40, 46, 62], or by re-executing the task to compare passing and failing runs [21]. However, when an LLM is queried across turns, the execution history is fed into prompts multiple times, increasing API calls and token usage, and causal checking can require ground-truth task answers that are unavailable during debugging; similarly, when a task is re-executed, extra cost is incurred in tool-using environments and log entries are treated as an unordered set rather than a sequence. Second, learning-based methods extract attribution patterns from past traces by training neural networks, fine-tuning LLMs, or inspecting internal model states [39, 61, 63, 67]. Nevertheless, model training or internal access unavailable through API-only LLMs is required, and no explicit model is constructed to capture how observable agent steps follow one another. The gap therefore lies in combining term-level evidence from past failure logs with an explicit probabilistic model of observable step transitions so that WHO and WHEN can be located from a single trace with one LLM call, without ground-truth task answers, task re-execution, or LLM fine-tuning. To bridge this gap, we propose ModCue, a model-based failure attribution method that operates in two phases—model construction and failure attribution—by combining step-content evidence with a discrete-time Markov chain (DTMC), a probabilistic model whose edges record transition probabilities between abstract execution states. First, in the model construction phase, ModCue extracts reusable fault and workflow patterns from annotated failure traces. Specifically, it queries an LLM once per trace to convert each log entry into a structured ⟨Agent , Action , State ⟩ triple, keeping the acting agent from the log while summarizing the step’s operations and recorded outcomes. From these triples, ModCue learns two complementary components: (1) term suspiciousness scores for field terms and same-step operation–attribute pairs, computed by comparing how often they appear at annotated fault steps and at other steps; and (2) a DTMC built by encoding each step’s actions and outcomes into a fixed-dimension feature vector, assigning probabilities over a finite set of abstract states, and estimating transition probabilities between those states. Second, in the 
+
+failure attribution phase, ModCue diagnoses a new failure trace with only one LLM call for triple extraction and performs all remaining scoring without further LLM queries, ground-truth task answers, task re-execution, or LLM fine-tuning. Attribution proceeds in two stages: to identify  
+
+> , Vol. 1, No. 1, Article . Publication date: December 2026. ModCue: Model-Based Failure Attribution for LLM-Based Multi-Agent Systems 3
+
+WHO, ModCue computes step content scores from the learned term scores, normalizes them within the trace into positive values summing to one, and sums them by agent; then, because propagated errors can repeat fault-associated terms in later turns, ModCue locates WHEN by ranking the selected agent’s steps with greater weight on steps whose incoming DTMC transitions are less likely. We evaluated ModCue against three representative baselines—CHIEF [46], FALAT [40], and FAMAS [21]—across three LLM backbones (DeepSeek-V4-Flash, GPT-4o-mini, and Qwen3.6-35B-A3B) on Who&When [62]. Across every backbone, ModCue delivered both the highest overall attribution accuracy and the lowest LLM cost. In terms of accuracy, with DeepSeek-V4-Flash, ModCue achieved 68.37% WHO accuracy and 37.77% exact WHEN accuracy—outperforming the baselines by 11.23–21.00 percentage points on WHO and 8.82–18.71 percentage points on exact WHEN—and localized 89.31% of faults in algorithm-generated workflows and 49.02% in hand-crafted workflows within five steps, ahead of all three baselines on both subsets. In terms of efficiency, because ModCue issues a single LLM call per trace, it reduced total token consumption by 84.3%– 85.2% compared with CHIEF and by 48.8%–53.2% compared with FALAT across all three backbones, while avoiding the 241–289 × token overhead incurred by FAMAS’s task re-execution. In summary, this paper makes the following contributions: 
+
+• A model-based failure attribution method. We present ModCue, which extracts step representations in one LLM call per trace and performs WHO and WHEN attribution by combining learned term suspiciousness scores with a DTMC over abstract execution states, without further LLM queries, ground-truth task answers, task re-execution, or LLM fine-tuning. 
+
+• An empirical evaluation of effectiveness and efficiency. We compare ModCue against causal (CHIEF), counterfactual (FALAT), and spectrum-based (FAMAS) baselines across three LLM backbones, demonstrating consistent improvements in WHO and WHEN accuracy alongside substantial reductions in API calls and token consumption. 
+
+• Insights into state abstraction and multi-agent execution behavior. We characterize the recurring planning, tool-execution, and coordination behaviors captured by the learned abstract states across tasks, and reveal how state granularity shapes the transition model and fault-step localization. In particular, our analysis shows that higher transition coverage (the fraction of model-construction transitions also exercised by test traces) did not yield higher WHEN accuracy, indicating that transition coverage alone is insufficient for selecting the number of abstract states. The rest of the paper is structured as follows. Section 2 introduces LLM-based MAS, failure attribution, and DTMCs. Section 3 details the model construction and failure attribution phases of ModCue. Section 4 presents the experimental setup and answers four research questions. Section 5 discusses threats to validity, Section 6 reviews related work, and Section 7 concludes the paper. 
+
+2 Preliminaries 
+
+This section introduces LLM-based multi-agent systems, formulates execution traces and the failure attribution task, and defines the discrete-time Markov chain (DTMC) model used to represent sequential execution dynamics. 
+
+2.1 LLM-Based Multi-Agent Systems 
+
+An LLM-based multi-agent system (MAS) coordinates multiple specialized agents—such as planners, domain solvers, code executors, and verifiers—to solve a task [23, 38, 54]. At each turn, an active agent invokes an LLM or an external tool to interpret prior context, carry out subtasks, and emit  
+
+> , Vol. 1, No. 1, Article . Publication date: December 2026. 4Ranjun Peng, Xuan Xie, and Zhijie Wang
+
+messages or execution outputs that condition subsequent agents’ decisions. Because downstream steps build directly on upstream claims and intermediate artifacts, a mistake introduced by one agent can propagate across later turns—being endorsed by peer agents or triggering secondary tool failures—before the overall task terminates unsuccessfully. As an example, the Who&When benchmark [62] provides execution logs collected from failed runs of LLM-based multi-agent systems. Each log lists inter-agent messages and tool outputs in chronological order and identifies who produced each entry. To attribute a failure, a developer examines the log to distinguish the decisive error from its downstream effects and identify the responsible agent and fault step, as illustrated in Example 1. 
+
+Example 1. Trace Algorithm-Generated/37 (AG/37 ) from the Who&When benchmark [62] records six chronological steps across four agents tasked with identifying the two colors of a missing Rubik’s cube edge piece (reference answer: “green, white”). Cubing_Expert specializes in cube layouts and color positions, while Verification_Expert checks reasoning and proposed solutions. Computer_terminal executes code supplied by the other agents and returns execution results. Geometry_Expert is a geometry specialist tasked with spatial reasoning and solution validation. 
+
+Step 1. Cubing_Expert receives the task specification and initial plan. 
+
+Step 2. Cubing_Expert mistakenly rules out green and proposes “red, white”. 
+
+Step 3. Verification_Expert reviews that deduction and confirms “red, white”. 
+
+Step 4. Computer_terminal attempts code execution on the message block and reports an “un-known language” error ( exitcode=1 ). 
+
+Step 5. Verification_Expert attributes the failure to formatting and repeats “Red, White”. 
+
+Step 6. Geometry_Expert terminates the session. 
+
+2.2 The Failure Attribution Task 
+
+We formalize an execution trace of 𝑛 chronological log records as an ordered sequence 𝑅 =
+
+(𝑟 1, . . . , 𝑟 𝑛 ). Each step 𝑟 𝑡 records the acting agent and the text logged at that turn, such as reasoning, action calls, inter-agent messages, or tool feedback. Given a task specification, 𝑅 is a failure trace if its final outcome violates the task requirements. Following Who&When [62], a step is a decisive error if rectifying that step’s mistake—while keeping all preceding steps unchanged and allowing subsequent steps to adapt—converts the execution outcome from failure to success; when multiple decisive errors exist, the earliest one is selected. Given a failure trace 𝑅 , failure attribution predicts two targets: 
+
+• WHO (Responsible Agent): The agent 𝑎 ∗ that introduced the earliest decisive error. 
+
+• WHEN (Fault Step): The index 𝑡 ∗ of the step at which that agent introduced the error. Let ( ˆ𝑎, ˆ𝑡 ) denote the pair predicted by an attribution method for ground-truth annotation (𝑎 ∗, 𝑡 ∗).Exact WHO and WHEN predictions satisfy ˆ 𝑎 = 𝑎 ∗ and ˆ 𝑡 = 𝑡 ∗, respectively. With a tolerance of 𝑘 
+
+steps, a WHEN prediction is correct if |ˆ𝑡 − 𝑡 ∗ | ≤ 𝑘 [64, 67]. Example 2 gives the WHO and WHEN annotations for AG/37 , the trace used to illustrate failure attribution in Section 3.3 and Figure 5. 
+
+Example 2. Trace AG/37 in Example 1 has six steps and four agents. Cubing_Expert acts at steps 1 and 2, Verification_Expert at steps 3 and 5, Computer_terminal at step 4, and 
+
+Geometry_Expert at step 6. The log records several issues across the trajectory, including the wrong color deduction at step 2, its endorsement at step 3, an “unknown language” execution error at step 4, and a reformatted repetition of the wrong colors at step 5.  
+
+> , Vol. 1, No. 1, Article . Publication date: December 2026. ModCue: Model-Based Failure Attribution for LLM-Based Multi-Agent Systems 5
+
+Among these records, the benchmark annotates Cubing_Expert ’s incorrect deduction at step 2 as the decisive error, giving (𝑎 ∗, 𝑡 ∗) = (Cubing_Expert , 2).
+
+2.3 Discrete-Time Markov Chains 
+
+A discrete-time Markov chain (DTMC) is a probabilistic model that describes how a system moves across a finite set of states over sequential steps [4, 36]. In a DTMC, the probability distribution of the next state depends only on the current state. Because outgoing transitions from each state form a probability distribution, a DTMC captures sequential systems in which the same state can be followed by several next states with different frequencies. We represent a finite DTMC by the tuple ({ 𝑆 1, . . . , 𝑆 𝐾 }, 𝜋,𝑇 ), where 𝐾 is the number of states, 𝜋 
+
+is the initial state distribution, and 𝑇 is the transition matrix. The entry 𝜋 𝑘 gives the probability of starting in state 𝑆 𝑘 , and 𝑇 𝑗𝑘 gives the probability of moving from state 𝑆 𝑗 to state 𝑆 𝑘 in one step. All entries of 𝜋 and 𝑇 are nonnegative; the entries of 𝜋 sum to one, as do the entries of each row of 
+
+𝑇 . In previous work, DTMCs have been used to represent operational usage profiles in statistical testing [52] and to summarize stateful execution traces obtained through state abstraction [17, 44]. 
+
+3 Methodology 
+
+An LLM-based MAS advances as agents build on earlier claims and tool results. A faulty claim can therefore appear both where it is introduced and where later agents accept or reuse it. Failure attribution draws evidence from the content of these steps and from the progression of activities around them. ModCue learns term suspiciousness to quantify the association between step content and annotated faults. It complements this evidence with Markov state transition dynamics , which describe how likely one execution activity is to follow another. To estimate these transition probabilities, ModCue groups steps with similar actions and recorded outcomes into a finite set of abstract states, following state- and transition-abstraction meth-ods [16, 17, 44]. This abstraction lets differently worded logs contribute observations of the same transitions [17, 44]. The DTMC models transitions between adjacent steps, allowing local interac-tion patterns to be estimated across traces with different lengths and earlier histories. For each preceding state, it estimates a distribution over next states that captures the possible continuations of an activity and their relative frequencies. These transition probabilities provide context for the content evidence: an activity can be common overall yet uncommon after a particular predecessor. In Example 1, steps 2 and 3 both report “red, white”, but step 2 follows planning whereas step 3 follows an existing answer during verification. Their content provides evidence about the faulty claim, while their incoming transitions distinguish its emergence after planning from its subsequent confirmation. For fault-step localization, ModCue weights the selected agent’s normalized content scores by transition surprisal, which increases as a transition becomes less likely under the learned DTMC. This gives greater weight to steps where fault-associated content coincides with an uncommon transition. 
+
+3.1 Overview 
+
+Given a failure trace 𝑅 = (𝑟 1, . . . , 𝑟 𝑛 ) and its task description, ModCue predicts the responsible agent ˆ𝑎 (WHO ) and the fault step ˆ 𝑡 (WHEN ). In both phases, ModCue invokes an LLM once per trace to represent each log step as an ⟨Agent , Action , State ⟩ triple and performs all subsequent modeling and scoring without further LLM queries. Figure 1 illustrates the two phases, which are detailed in Algorithms 1 and 2: (1) Model construction phase (Algorithm 1). From annotated failure traces, ModCue learns term suspiciousness scores by comparing each term’s relative frequency at annotated fault  
+
+> , Vol. 1, No. 1, Article . Publication date: December 2026. 6Ranjun Peng, Xuan Xie, and Zhijie Wang
+
+(a) Model construction phase         
+
+> Annotated traces
+> 𝑅 𝑖 , 𝑡 ∗
+> 𝑖
+> LLM extraction
+> ⟨Agent ,Action ,State ⟩
+> Compute term scores Term suspiciousness
+> scores Λ𝑐 ,Λ𝐼
+> Fit state abstraction 𝜙 Estimate DTMC
+> (𝜋, 𝑇 )
+> Λ𝑐 ,Λ𝐼
+> 𝜙, 𝜋, 𝑇
+
+(b) Failure attribution phase              
+
+> Failure trace
+> 𝑅
+> LLM extraction
+> ⟨Agent ,Action ,State ⟩
+> Content scoring
+> Normalized content score 𝑝 𝑡
+> Transition scoring
+> Transition surprisal ℎ𝑡
+> Stage 1: WHO
+> Sum 𝑝 𝑡 by agent Largest total →ˆ𝑎
+> Stage 2: WHEN
+> 𝑒 𝑡 =𝑝 𝑡 ℎ𝑡
+> Rank ˆ 𝑎 ’s steps only →ˆ𝑡
+> 𝑝 𝑡
+> ℎ𝑡
+> ˆ𝑎
+
+Fig. 1. Overview of ModCue. During model construction, ModCue computes term suspiciousness scores using step content and fault-step annotations. It fits the state abstraction and estimates DTMC parameters from the execution traces. Failure attribution combines the term scores into step content scores and normalizes them to obtain 𝑝 𝑡 . It sums 𝑝 𝑡 by agent to identify WHO, then weights that agent’s normalized content scores by transition surprisal ℎ𝑡 to identify WHEN. Solid arrows show the processing flow and dashed arrows carry learned parameters to the scoring blocks. 
+
+steps with its frequency at other steps. It also groups steps with similar actions and recorded outcomes into abstract states and estimates the DTMC’s initial and transition probabilities (Section 3.2). (2) Failure attribution phase (Algorithm 2). For a new failure trace, ModCue combines the learned term scores into a content score for each step. It normalizes these scores and sums them by agent to identify WHO . It then uses the DTMC to weight the selected agent’s normalized content scores, assigning larger weights to steps reached through less common transitions. The highest-scoring step of that agent is returned as WHEN (Section 3.3). 
+
+3.2 Model Construction 
+
+ModCue constructs a DTMC model from failure traces with annotated fault steps. Each trace is accompanied by its task description. ModCue extracts an ⟨Agent , Action , State ⟩ triple for each log step (Section 3.2.1). These triples provide a common representation for two components. The first uses the extracted terms and fault-step annotations to learn term suspiciousness scores (Section 3.2.2). The second groups steps by their actions and recorded outcomes and estimates a DTMC over the resulting abstract states (Section 3.2.3). Algorithm 1 summarizes this process. Examples 3–5 use the six steps of AG/37 (Example 1) to illustrate step representation, term scoring, and state abstraction. Examples 6 and 7 use the same test trace for failure attribution. 
+
+3.2.1 Step Representation. Raw MAS logs interleave free-form reasoning, inter-agent messages, code snippets, and tool outputs. To represent these heterogeneous records in a uniform structure for downstream scoring and state modeling, ModCue maps each step 𝑟 𝑡 of a trace 𝑅 = (𝑟 1, . . . , 𝑟 𝑛 )
+
+to a textual triple ⟨Agent 𝑡 , Action 𝑡 , State 𝑡 ⟩. One LLM call receives the task description and the full trace 𝑅 and returns one triple per step in chronological order. The Agent field preserves the acting agent recorded in the log. Each field captures a distinct aspect of step 𝑟 𝑡 : Agent 𝑡 records the acting agent’s role iden-tifier; Action 𝑡 summarizes the operations performed through one or more entries of the form 
+
+op_name(args) , where op_name is the operation name and args specifies its arguments; and  
+
+> , Vol. 1, No. 1, Article . Publication date: December 2026. ModCue: Model-Based Failure Attribution for LLM-Based Multi-Agent Systems 7
+
+Algorithm 1 ModCue: Model Construction Phase 
+
+Input: Annotated failure traces 𝑅 1, . . . , 𝑅 𝑚 with step counts 𝑛 𝑖 , task descriptions, fault indices 𝑡 ∗ 
+
+> 𝑖
+
+, and task-group sizes 
+
+Output: Score tables (Λ𝑐 , Λ𝐼 ), state mapping 𝜙 , and DTMC parameters (𝜋,𝑇 ) 
+
+> 1:
+
+Initialize weighted term counts for classes fault and other to 0  
+
+> 2:
+
+for 𝑖 = 1, . . . , 𝑚 do 
+
+> 3:
+
+(︁ ⟨Agent 𝑖,𝑡 , Action 𝑖,𝑡 , State 𝑖,𝑡 ⟩)︁ 𝑛 𝑖  
+
+> 𝑡 =1
+
+← ExtractTriples (𝑅 𝑖 , its task description ) 
+
+> 4:
+
+Set 𝑤 𝑖 to one divided by the number of input traces in 𝑅 𝑖 ’s task group  
+
+> 5:
+
+for 𝑡 = 1, . . . , 𝑛 𝑖 do  
+
+> 6:
+
+({ 𝜔 𝑖,𝑡,𝑐 }𝑐 , 𝐼 𝑖,𝑡 ) ← ExtractTerms (Agent 𝑖,𝑡 , Action 𝑖,𝑡 , State 𝑖,𝑡 ) 
+
+> 7:
+
+if 𝑡 = 𝑡 ∗ 
+
+> 𝑖
+
+then  
+
+> 8:
+
+Add 𝑤 𝑖 𝜔 𝑖,𝑡,𝑐 (𝑣 ) per distinct field term to the fault counts  
+
+> 9:
+
+Add 𝑤 𝑖 /| 𝐼 𝑖,𝑡 | per pair in 𝐼 𝑖,𝑡 to the fault counts  
+
+> 10:
+
+else  
+
+> 11:
+
+Add 𝑤 𝑖 𝜔 𝑖,𝑡,𝑐 (𝑣 ) per distinct field term to the other counts  
+
+> 12:
+
+Add 𝑤 𝑖 /| 𝐼 𝑖,𝑡 | per pair in 𝐼 𝑖,𝑡 to the other counts  
+
+> 13:
+
+end if  
+
+> 14:
+
+end for  
+
+> 15:
+
+end for  
+
+> 16:
+
+(Λ𝑐 , Λ𝐼 ) ← LogFreqencyRatios (fault counts , other counts ) ⊲ additive smoothing, Equation (1)  
+
+> 17:
+
+𝜙 ← FitStateMapping (( Action 𝑖,𝑡 , State 𝑖,𝑡 )𝑖,𝑡 , 𝑑, 𝐾 ) ⊲ TF-IDF per field → PCA( 𝑑 ) → GMM( 𝐾 ) 
+
+> 18:
+
+𝜂 ← 0𝐾 ×1, 𝐴 ← 0𝐾 ×𝐾 ⊲ initial and transition counts  
+
+> 19:
+
+for 𝑖 = 1, . . . , 𝑚 do  
+
+> 20:
+
+q𝑖,𝑡 ← 𝜙 (Action 𝑖,𝑡 , State 𝑖,𝑡 ) for 𝑡 = 1, . . . , 𝑛 𝑖  
+
+> 21:
+
+𝜂 ← 𝜂 + 𝑤 𝑖 q𝑖, 1; 𝐴 ← 𝐴 + 𝑤 𝑖 ∑︁ 𝑛 𝑖  
+
+> 𝑡 =2
+
+q𝑖,𝑡 −1q⊤ 
+
+> 𝑖,𝑡
+> 22:
+
+end for  
+
+> 23:
+
+Compute (𝜋,𝑇 ) from (𝜂, 𝐴, 𝛽 ) via Equation (3)  
+
+> 24:
+
+return (Λ𝑐 , Λ𝐼 , 𝜙, 𝜋,𝑇 )
+
+State 𝑡 records the resulting claims, observations, or tool outputs through named attribute–value entries (e.g., owner.attr=value ). In an entry of the form owner.attr=value , owner identifies the entity being described, attr names the attribute, and value gives its recorded value. The entry 
+
+record.observation=not_reported is a placeholder for missing extracted State content. Multiple entries within the Action or State field are separated by semicolons. All three fields provide lexical evidence for term suspiciousness learning (Section 3.2.2). The same operation can have different outcomes. ModCue therefore combines the Action and State fields for state abstraction, grouping steps by both their operations and recorded outcomes (Section 3.2.3). 
+
+Example 3. For AG/37 (Examples 1–2), the following triples show the LLM extraction output for the six log steps. Some action arguments are abbreviated for readability. 
+
+Step 1. Cubing_Expert .
+
+Action: receive_task(. . . ); receive_plan(. . . ) 
+
+State: record.observation=not_reported 
+
+Step 2. Cubing_Expert .
+
+Action: analyze_information(. . . ) , covering the six cube colors and opposite-face pairs; deduce_missing_cube(colors=[red, white]) 
+
+State: Cubing_Expert.claim=missing_cube_colors_are_red_and_white  
+
+> , Vol. 1, No. 1, Article . Publication date: December 2026. 8Ranjun Peng, Xuan Xie, and Zhijie Wang
+
+Step 3. Verification_Expert .
+
+Action: verify_deduction(. . . ); confirm_missing_cube(colors=[red, white]) 
+
+State: Verification_Expert.claim=missing_cube_colors_are_red_and_white 
+
+Step 4. Computer_terminal .
+
+Action: execute_code(language=unknown) 
+
+State: exitcode=1; error=unknown_language 
+
+Step 5. Verification_Expert .
+
+Action: report_error(error=formatting_issue) ;
+
+propose_output(output="Red, White") 
+
+State: record.observation=not_reported 
+
+Step 6. Geometry_Expert .
+
+Action: terminate_session() 
+
+State: record.observation=not_reported 
+
+3.2.2 Learning Term Suspiciousness. ModCue learns term suspiciousness scores by comparing the smoothed relative frequencies of terms in annotated fault steps and other steps in the same traces. It extracts normalized field terms and Action–State interaction terms, then weights their occurrences within each step and across task groups. The resulting scores are stored in field score tables Λ𝑐 and an interaction score table Λ𝐼 , where 𝑐 denotes the Agent , Action , or State field. ModCue extracts two kinds of terms at step 𝑡 . First, it extracts field terms separately from each field. These include role words from Agent 𝑡 (omitting instance indices such as (1) in Coder(1) ), operation and argument words from Action 𝑡 , and attribute and value words from State 𝑡 . For these field terms, normalization lowercases text, splits letter and digit sequences, removes stop words, field labels, and single-letter terms (while retaining single digits such as exit codes 0 and 1 in 
+
+Action 𝑡 and State 𝑡 ), and applies suffix stripping (Section 4.1.5); entries with no remaining terms receive a placeholder term. Second, it constructs Action–State interaction terms 𝐼 𝑡 . These terms give operation–attribute combinations at the same step their own suspiciousness scores, complementing the separate scores assigned to field terms. For each operation in Action 𝑡 , we retain both its full name before the parentheses and the substring after its first underscore, when present. The full name distinguishes the specific operation, while the suffix allows operation names with a common suffix to share interaction terms. We pair each identifier with the attribute name of every entry in State 𝑡 ,using the final dot-separated segment (e.g., claim in Cubing_Expert.claim ). Using attribute names allows outcomes with different owners or values to contribute to the same operation–attribute pair, while the values remain represented by the State field terms. Duplicate pairs are removed so that each distinct combination contributes once per step. Moreover, to prevent longer text from dominating term counts, ModCue assigns each field a total weight of one at each step. It divides this weight equally among the field’s entries, then divides each entry’s share equally among its distinct normalized terms. The weight 𝜔 𝑡,𝑐 (𝑣 ) of term 𝑣 in field 𝑐 at step 𝑡 is the sum of its shares across that field’s entries. The interaction terms at each step also share a total weight of one equally. Benchmark tasks may contribute different numbers of traces for model construction. Each trace therefore receives a weight 𝑤 𝑖 equal to one divided by the number of traces used for model construction in its benchmark task group (Section 4.1.3). Thus, the trace weights within each task group sum to one. Across each trace 𝑅 𝑖 , the annotated fault step 𝑡 = 𝑡 ∗ 
+
+> 𝑖
+
+contributes to class fault and all remaining steps ( 𝑡 ≠ 𝑡 ∗ 
+
+> 𝑖
+
+) contribute to class other, multiplying each step’s within-step weights by 𝑤 𝑖 . ModCue adds a smoothing constant to the weighted term counts and normalizes them separately within  
+
+> , Vol. 1, No. 1, Article . Publication date: December 2026. ModCue: Model-Based Failure Attribution for LLM-Based Multi-Agent Systems 9
+
+each field and class [33]. For Action–State pairs, it smooths the weighted counts with a separate constant and normalizes them within each class. Smoothing gives nonzero probabilities to terms and pairs with zero counts in a class, so the log ratios remain finite. Here and below, log denotes the natural logarithm. For a term 𝑣 from field 𝑐 and an observed Action–State pair 𝜌 (an action identifier paired with a State attribute name from the same step), the suspiciousness scores are the log ratios of the smoothed relative frequencies. 
+
+Λ𝑐 (𝑣 ) = log Pr (𝑣 | 𝑐, fault )
+
+Pr (𝑣 | 𝑐, other ) , Λ𝐼 (𝜌 ) = log Pr (𝜌 | fault )
+
+Pr (𝜌 | other ) . (1) In other words, terms and operation–attribute pairs that appear relatively more often at annotated fault steps receive positive scores, whereas those more common at other steps in the same traces receive negative scores. 
+
+Example 4. At step 2 of AG/37 (Example 3), the two Action entries each receive half of the field’s weight. The second entry, deduce_missing_cube(colors=[red, white]) , yields six normalized terms: deduce , miss , cube , color , red , and white . Dividing this entry’s weight equally among its terms gives cube a within-field weight of 1 /12, since it appears only in this entry. In the Agent field, Cubing_Expert yields cub and expert , each with weight 1 /2. Among the traces used for model construction, expert has weighted counts of 37 .58 at annotated fault steps and 197 .22 at other steps. These counts give smoothed relative frequencies of 0 .306 and 0 .095, yielding the term suspiciousness score ΛAgent (expert ) ≈ 1.17 (Equation (1)). Multiplying this score by the weight 1 /2 gives a contribution of approximately 0 .58 to the step content score. To illustrate the suspiciousness score of an Action–State pair, we use step 4. Here, the operation name and the State attribute for the error output form the Action–State pair 𝜌 = (execute_code ,
+
+error ). Its learned suspiciousness score is Λ𝐼 (𝜌 ) ≈ − 1.05, indicating that this pair occurs relatively more often at other steps than at annotated fault steps. 
+
+3.2.3 State Abstraction and Transition Estimation. ModCue groups steps by their Action and State 
+
+content to compare execution order across traces, following prior work on state and transition abstraction [17, 44]. It first converts each step’s Action and State fields into a feature vector. Using these vectors, it constructs a state mapping that assigns probabilities over abstract states to each step. It then uses these probabilities to estimate the DTMC’s initial distribution from the first step of each trace and its transition matrix from consecutive steps within each trace. 
+
+Step feature vectors. To group steps by their operations and outcomes, ModCue first converts their Action and State fields into numerical vectors. Action features include the action identifiers defined in Section 3.2.2 and normalized terms from operation names and arguments. State features contain normalized terms from entry names and values. For each field, ModCue fits a separate term frequency–inverse document frequency (TF-IDF) transformation [42] using the steps from these traces. TF-IDF discounts features that occur in many steps. ModCue concatenates the two vectors and applies principal component analysis (PCA). PCA retains the 𝑑 directions with the largest variance, giving each step a 𝑑 -dimensional representation. 
+
+State probabilities. ModCue fits a Gaussian mixture model (GMM) [9] to the reduced vectors. Each of its 𝐾 components defines an abstract state 𝑆 𝑘 . For a given step, the GMM computes the probability that its vector belongs to each component. The fitted TF-IDF transformations, PCA projection, and GMM together define the state mapping 𝜙 , which returns a column vector of state probabilities. 
+
+q𝑡 = 𝜙 (Action 𝑡 , State 𝑡 ). (2)  
+
+> , Vol. 1, No. 1, Article . Publication date: December 2026. 10 Ranjun Peng, Xuan Xie, and Zhijie Wang
+
+The 𝑘 th entry of q𝑡 is the probability that step 𝑡 belongs to state 𝑆 𝑘 . Retaining the full vector preserves uncertainty in state assignment: a step can contribute to several states when estimating transitions. 
+
+Estimating the DTMC. ModCue uses these state probability vectors to estimate the initial distri-bution and transition matrix. For each state 𝑆 𝑘 , it multiplies the state’s probability at the first step of each trace by the trace weight 𝑤 𝑖 defined in Section 3.2.2. Summing these weighted probabilities across traces gives the initial count 𝜂 𝑘 .Transition counts come from consecutive steps within each trace. For a transition from 𝑆 𝑗 to 𝑆 𝑘 ,each consecutive pair contributes the preceding step’s probability of 𝑆 𝑗 multiplied by the current step’s probability of 𝑆 𝑘 . ModCue multiplies this contribution by the trace weight and sums over all consecutive pairs in these traces to obtain the transition count 𝐴 𝑗𝑘 .Finally, ModCue adds a smoothing constant 𝛽 to each count and normalizes the initial counts and each row of transition counts: 
+
+𝜋 𝑘 = 𝜂 𝑘 + 𝛽 ∑︁  
+
+> 𝐾 ℓ=1
+
+𝜂 ℓ + 𝐾𝛽 , 𝑇 𝑗𝑘 = 𝐴 𝑗𝑘 + 𝛽 ∑︁  
+
+> 𝐾 ℓ=1
+
+𝐴 𝑗ℓ + 𝐾𝛽 . (3) Smoothing keeps the initial and transition probabilities positive even when their counts are zero, avoiding infinite transition surprisal during attribution. 
+
+Example 5. Figure 2 relates the six steps of test trace AG/37 (Example 3) to the DTMC fitted on the model construction partition of the same split (Section 4.4). Panel (a) shows the states associated with these steps. The state numbers come directly from the complete DTMC in panel (b). 
+
+Initial state. At step 1, Cubing_Expert receives the task and plan. This step maps to the planning state, 𝑆 12 . The initial distribution 𝜋 gives the probability of starting in each model state, with 
+
+𝜋 12 ≈ 0.060 for planning. 
+
+State transitions. At step 2, Cubing_Expert proposes “red, white”. The highlighted transition from planning ( 𝑆 12 ) to observation and reporting ( 𝑆 5) has probability 𝑇 12 ,5 ≈ 0.049. At step 3, 
+
+Verification_Expert confirms the answer. Both steps map to model state 𝑆 5, giving the self-loop with probability 𝑇 5,5 ≈ 0.149. Step 4 maps to tool execution ( 𝑆 2). At step 5, the GMM assigns about 80% probability to valida-tion/termination ( 𝑆 11 ) and 20% to task dispatch ( 𝑆 4). At step 6, Geometry_Expert terminates the session. This step maps to 𝑆 11 .During failure attribution, the fitted mapping assigns state probabilities to steps in a new failure trace. The learned DTMC then supplies the transition probabilities used to evaluate their execution order (Section 3.3). 
+
+3.3 Failure Attribution 
+
+Failure traces can contain errors and later responses from several agents. To assess each agent across its steps, ModCue sums the normalized content scores for those steps and selects the agent with the largest total as WHO. It then ranks the selected agent’s steps for WHEN by weighting their normalized content scores with transition surprisal. This gives greater weight to suspicious content at transitions that are less likely under the learned DTMC (Algorithm 2). 
+
+3.3.1 Identifying the Responsible Agent (WHO). For a new failure trace, ModCue uses the term scores learned in Section 3.2.2 to evaluate each step. It multiplies each field term’s score by its within-field weight and sums the contributions across the Agent , Action , and State fields. If the step contains Action–State interaction terms and all of them were observed during model construction, it adds their mean score. Otherwise, the interaction contribution is zero and ModCue uses the 
+
+> , Vol. 1, No. 1, Article . Publication date: December 2026.
+
+ModCue: Model-Based Failure Attribution for LLM-Based Multi-Agent Systems 11 (a) AG/37 steps and states  (b) Complete 16-state DTMC     
+
+> Planning
+> Tools and observations
+> Coordination
+> AG/37
+> start
+> 0.049 0.040 0.104
+> 0.137 0.081
+> 0.149 0.489
+
+## S12  S5 S2 S11 
+
+## S4
+
+Planning  Observation and 
+
+reporting  Tool execution  Validation / 
+
+termination 
+
+Task dispatch       
+
+> Step 1 Steps 2, 3 Step 4 Step 5 (80%); Step 6
+> Step 5 (20%)
+> 0.149
+> 0.049
+
+S1 
+
+> 0.010
+
+S2 
+
+> 0.001
+
+S3
+
+> 0.001
+
+S4
+
+> 0.578
+
+S5
+
+> 0.001
+
+S6
+
+> 0.001
+
+S7
+
+> 0.001
+
+S8
+
+> 0.005
+
+S9
+
+> 0.001
+
+S10 
+
+> 0.001
+
+S11 
+
+> 0.048
+
+S12 
+
+> 0.060
+
+S13 
+
+> 0.272
+
+S14 
+
+> 0.001
+
+S15 
+
+> 0.010
+
+S16 
+
+> 0.010
+
+Fig. 2. Test trace AG/37 and the complete 16-state DTMC. (a) State numbers match those in (b). The percent-ages show how likely step 5 is to belong to each indicated state under the GMM. Arrow values give one-step transition probabilities. A loop returns to the same state. (b) The value below 𝑆 𝑘 gives its initial probability 𝜋 𝑘 .The width of the arrow from 𝑆 𝑗 to 𝑆 𝑘 indicates the transition probability 𝑇 𝑗𝑘 . Both panels highlight 𝑆 12 → 𝑆 5
+
+(0.049 ) between steps 1 and 2. 
+
+Algorithm 2 ModCue: Failure Attribution Phase 
+
+Input: Failure trace 𝑅 = (𝑟 1, . . . , 𝑟 𝑛 ), its task description, and learned model (Λ𝑐 , Λ𝐼 , 𝜙, 𝜋,𝑇 )
+
+Output: Predicted responsible agent ˆ 𝑎 and fault step ˆ 𝑡 
+
+1: (︁ ⟨Agent 𝑡 , Action 𝑡 , State 𝑡 ⟩)︁ 𝑛 𝑡 =1 ← ExtractTriples (𝑅, its task description )
+
+2: for 𝑡 = 1, . . . , 𝑛 do 
+
+3: ({ 𝜔 𝑡,𝑐 }𝑐 , 𝐼 𝑡 ) ← ExtractTerms (Agent 𝑡 , Action 𝑡 , State 𝑡 )
+
+4: 𝑢 𝑡 ←∑︁ 𝑐 ∑︁ distinct 𝑣 in field 𝑐 𝜔 𝑡,𝑐 (𝑣 ) Λ𝑐 (𝑣 )
+
+5: if 𝐼 𝑡 is nonempty and every pair in 𝐼 𝑡 appears in Λ𝐼 then 
+
+6: 𝑢 𝑡 ← 𝑢 𝑡 + 1 
+
+> |𝐼 𝑡 |
+
+∑︁ 𝜌 ∈𝐼 𝑡 Λ𝐼 (𝜌 )
+
+7: end if 
+
+8: q𝑡 ← 𝜙 (Action 𝑡 , State 𝑡 )
+
+9: end for 
+
+10: (𝑝 1, . . . , 𝑝 𝑛 ) ← softmax (𝑢 1, . . . , 𝑢 𝑛 )
+
+11: ˆ𝑎 ← arg max 𝑎 among agents in 𝑅 ∑︁ 𝑡 : Agent 𝑡 =𝑎 𝑝 𝑡 ⊲ Stage 1 (WHO); first-appearing agent breaks ties 
+
+12: for 𝑡 = 1, . . . , 𝑛 do 
+
+13: 𝑏 𝑡 ← q⊤ 
+
+> 1
+
+𝜋 if 𝑡 = 1 else q⊤ 
+
+> 𝑡 −1
+
+𝑇 q𝑡 
+
+14: ℎ𝑡 ← − log 𝑏 𝑡 
+
+15: 𝑒 𝑡 ← 𝑝 𝑡 ℎ𝑡 
+
+16: end for 
+
+17: ˆ𝑡 ← arg max 𝑡 : Agent 𝑡 = ˆ𝑎 𝑒 𝑡 ⊲ Stage 2 (WHEN); earliest step breaks ties 
+
+18: return ( ˆ𝑎, ˆ𝑡 )
+
+field-term evidence alone. The interaction contribution represents the full set of pairs at a step; requiring a learned score for every pair avoids using only an observed subset. The result is the step content score 𝑢 𝑡 (Algorithm 2, lines 2–9). A higher 𝑢 𝑡 indicates that the step’s content is more strongly associated with the annotated fault steps used for model construction. To aggregate evidence across steps, ModCue normalizes the step content scores within the trace using softmax: 
+
+𝑝 𝑡 = exp (𝑢 𝑡 )∑︁  
+
+> 𝑛 𝜏 =1
+
+exp (𝑢 𝜏 ) . (4) 
+
+, Vol. 1, No. 1, Article . Publication date: December 2026. 12 Ranjun Peng, Xuan Xie, and Zhijie Wang 
+
+The resulting normalized content scores 𝑝 𝑡 are nonnegative and sum to one, representing each step’s relative share of the trace’s content evidence. A larger 𝑝 𝑡 gives that step more weight in attribution. Using these scores prevents negative step content scores from canceling positive evidence during aggregation. ModCue sums them over each agent’s steps and selects the agent with the largest total as the responsible agent ˆ 𝑎 (Algorithm 2, lines 10–11). If agents tie, it selects the one that first appears in the trace. 
+
+Example 6. The identification of the responsible agent (WHO) proceeds as follows: (1) Compute step scores. Across the six steps of AG/37 , the step content scores are (𝑢 1, . . . , 𝑢 6)≈ (− 0.92 , 4.91 , 3.90 , −4.60 , 0.67 , −0.38 ).(2) Normalize across steps. Applying Equation (4) yields (𝑝 1, . . . , 𝑝 6) ≈ (0.002 , 0.722 , 0.262 ,
+
+< 0.001 , 0.010 , 0.004 ), so routine intake at step 1 ( 𝑝 1 ≈ 0.002) does not offset step 2. (3) Aggregate by agent. Summing 𝑝 𝑡 by agent gives 0 .724 for Cubing_Expert (steps 1, 2), 0 .272 for Verification_Expert (steps 3, 5), 0 .004 for Geometry_Expert (step 6), and < 0.001 for 
+
+Computer_terminal (step 4), selecting ˆ 𝑎 = Cubing_Expert .
+
+3.3.2 Localizing the Fault Step (WHEN). The selected agent’s steps are the candidate fault locations. For every step in the full trace, ModCue obtains a state probability vector using the mapping learned in Section 3.2.3. For each step, ModCue computes a transition score 𝑏 𝑡 . For 𝑡 ≥ 2, this score evaluates the transition from the preceding step to the current step using their state probabilities and the learned DTMC. The two steps may belong to different agents. For the first step, it instead uses the initial state distribution: 
+
+𝑏 1 = q⊤ 
+
+> 1
+
+𝜋, 𝑏 𝑡 = q⊤ 
+
+> 𝑡 −1
+
+𝑇 q𝑡 (𝑡 ≥ 2). (5) For 𝑡 ≥ 2, a larger 𝑏 𝑡 indicates a more likely transition under the learned DTMC; for the first step, it indicates greater support from the initial state distribution. To account for execution order, ModCue gives greater weight to fault-associated content when the transition from the preceding step is uncommon under the learned DTMC. This weight, called 
+
+transition surprisal ℎ𝑡 , is the negative logarithm of 𝑏 𝑡 , so a smaller transition score produces a larger weight. ModCue multiplies each step’s normalized content score 𝑝 𝑡 by ℎ𝑡 to obtain the combined ranking score 𝑒 𝑡 :
+
+ℎ𝑡 = − log 𝑏 𝑡 , 𝑒 𝑡 = 𝑝 𝑡 ℎ𝑡 . (6) ModCue selects the candidate with the largest combined score as the fault step ˆ 𝑡 . If several steps tie, it selects the earliest one. It returns the predicted pair ( ˆ𝑎, ˆ𝑡 ) (Algorithm 2, lines 17–18). 
+
+Example 7. The identification of the fault step (WHEN) proceeds as follows: (1) Evaluate transitions. Across the six steps of AG/37 , Equation (5) produces the transition scores 
+
+(𝑏 1, . . . , 𝑏 6) ≈ ( 0.060 , 0.049 , 0.149 , 0.040 , 0.110 , 0.407 ).(2) Compute surprisal. The corresponding transition surprisals are (ℎ1, . . . , ℎ 6) ≈ ( 2.82 , 3.01 , 1.90 ,
+
+3.22 , 2.20 , 0.90 ).(3) Combine the scores. The combined ranking scores are (𝑒 1, . . . , 𝑒 6) ≈ (0.006 , 2.170 , 0.498 ,
+
+< 0.001 , 0.023 , 0.003 ).(4) Select the fault step. Among Cubing_Expert ’s steps, 𝑒 2 ≈ 2.170 exceeds 𝑒 1 ≈ 0.006, so ModCue returns ( ˆ𝑎, ˆ𝑡 ) = (Cubing_Expert , 2) = (𝑎 ∗, 𝑡 ∗).
+
+4 Experimental Evaluation 
+
+We evaluated ModCue through the following four research questions (RQs): 
+
+• RQ1 (Attribution accuracy): How accurately does ModCue identify the responsible agent (WHO) and fault step (WHEN) compared with existing methods?  
+
+> , Vol. 1, No. 1, Article . Publication date: December 2026. ModCue: Model-Based Failure Attribution for LLM-Based Multi-Agent Systems 13
+
+• RQ2 (Hyperparameter analysis): How do state abstraction hyperparameters affect Mod-Cue’s WHO and WHEN accuracy and the learned transition structure? 
+
+• RQ3 (State analysis): How do abstract states and transitions reflect LLM-based MAS execu-tion behavior? 
+
+• RQ4 (LLM usage): How does ModCue compare with existing failure attribution methods in terms of API calls and token consumption? Failure attribution requires identifying both the responsible agent and the fault step to direct debugging to a specific action. RQ1 assesses whether ModCue improves accuracy at these two levels compared with existing methods. The execution model depends on how step representations are mapped to abstract states. RQ2 examines how the state count 𝐾 and PCA dimension 𝑑 affect WHO and WHEN accuracy and the learned transition structure, providing evidence for configuring this abstraction. Attribution accuracy alone does not reveal which execution behaviors the learned states represent. RQ3 examines these behaviors and their transitions in benchmark traces to connect the abstract model with concrete agent activities. Finally, ModCue uses an LLM to extract step representations and performs subsequent analysis without further LLM queries. RQ4 examines whether this design reduces the API calls and token consumption required for failure attribution. 
+
+4.1 Experimental Setup 
+
+4.1.1 Dataset. We evaluated all methods on the Who&When benchmark [62], which contains 184 failure traces with 4,092 execution steps in total. Each trace contains an execution log with human annotations of the responsible agent 𝑎 ∗ and the fault step 𝑡 ∗ defined in Section 2.2. The benchmark consists of two subsets: 
+
+• Algorithm-Generated (AG): 126 traces (1,614 steps, averaging 12.8 steps per trace) from multi-agent systems generated by agent-creation algorithms for web and assistant tasks. 
+
+• Hand-Crafted (HC): 58 traces (2,478 steps, averaging 42.7 steps per trace) from manually designed multi-agent systems. Compared with AG traces, HC traces feature longer execution sequences (42.7 vs. 12.8 steps) and higher communication frequencies among agents. 
+
+4.1.2 Baseline Techniques. We compared ModCue with three baseline methods: 
+
+• Causal and Dependency Analysis (CHIEF and FALAT): CHIEF [46] constructs a causal graph over subtasks, agents, and steps, and checks intermediate outputs backward against the ground-truth task answer to isolate faults. Following its original design, CHIEF takes the ground-truth answer of each task as an input. FALAT [40] extracts data and control dependencies between steps and prompts an LLM to evaluate counterfactual outcomes, testing whether modifying a candidate step would prevent task failure. 
+
+• Spectrum-Based Fault Localization (FAMAS): FAMAS [21] adapts Spectrum-Based Fault Localization (SBFL) [1, 26] to multi-agent systems. By re-executing tasks, FAMAS collects execution traces from passing and failing runs, extracts ⟨Agent , Action , State ⟩ triples, and ranks them by association with failures using the Kulczynski2 formula [35]. 
+
+4.1.3 Evaluation Protocol. We grouped Who&When traces by the identifier of the question given to the agents ( question_ID ). If traces with different question IDs had identical sequences of speakers and messages, we merged their groups. For example, the Algorithm-Generated trace AG/105 and the Hand-Crafted trace HC/52 share a question ID and form a two-trace group. When both traces are used for model construction, each receives weight 1 /2 under the weighting rule in Section 3.2.2. We used 20 task-grouped splits, each with separate partitions for model construction and testing. In each split, we assigned approximately 80% of the Who&When question IDs to model construction and 20% to testing. If a task group spanned both partitions, we excluded its traces from the  
+
+> , Vol. 1, No. 1, Article . Publication date: December 2026. 14 Ranjun Peng, Xuan Xie, and Zhijie Wang
+
+model construction partition and retained its test traces. Using the remaining traces in the model construction partition, ModCue constructed the model described in Section 3.2 by computing term suspiciousness scores ( Λ𝑐 , Λ𝐼 ), fitting the PCA projection and GMM state abstraction, and estimating the DTMC parameters ( 𝜋,𝑇 ). The ⟨Agent , Action , State ⟩ triples were extracted once per trace and reused across splits to avoid redundant LLM calls. We evaluated ModCue, CHIEF, FALAT, and FAMAS on the same test traces in each split. For every method, we reported the mean accuracy across these test partitions for the overall benchmark and for the AG and HC subsets. 
+
+4.1.4 Evaluation Metrics. We evaluated attribution accuracy, abstract transition structure, and LLM resource consumption using the following metrics: 
+
+• WHO Accuracy (Responsible Agent Identification): The percentage of traces in a test partition whose predicted responsible agent matches the ground-truth annotation: WHO accuracy = number of test traces with ˆ 𝑎 = 𝑎 ∗
+
+total number of test traces × 100% .
+
+• WHEN Accuracy (Fault Step Localization): The percentage of traces in a test partition whose predicted fault step exactly matches the annotated fault step: WHEN accuracy = number of test traces with ˆ 𝑡 = 𝑡 ∗
+
+total number of test traces × 100% .
+
+• WHEN Accuracy with Tolerance: The percentage of traces in a test partition whose predicted fault step is within 𝑘 steps of the annotated fault step: WHEN accuracy (𝑘 ) = number of test traces with |ˆ𝑡 − 𝑡 ∗ | ≤ 𝑘 
+
+total number of test traces × 100% .
+
+Setting 𝑘 = 0 gives exact WHEN accuracy. Following prior multi-agent attribution studies [62, 67], we also reported accuracy with tolerances from one to five steps. 
+
+• Number of Distinct State Transitions: This metric is the number of distinct directed state transitions observed during model construction [17]. It shows how many different ways agent activities follow one another under the chosen state abstraction. The count helps compare the transition structures produced by different state abstractions on the same traces. Number of distinct state transitions 
+
+={︁ (𝑆 𝑗 , 𝑆 𝑘 ) | 𝑆 𝑗 → 𝑆 𝑘 is observed during model construction }︁ .
+
+• Distinct Transition Coverage (DTCov): DTCov measures the percentage of distinct state transitions observed during model construction in each split that also occur in its test traces [17]. Such a transition is covered if it occurs at least once in the test traces. DTCov = number of these transitions exercised by test traces number of distinct transitions observed during model construction × 100% .
+
+• API Calls: The total number of LLM API requests made during failure attribution across the benchmark traces for each method and LLM backbone, including failed requests and reruns. 
+
+• Total Tokens: The sum of input and output tokens recorded for these requests, including usage from failed requests and reruns. 
+
+4.1.5 Implementation Details. For term normalization, ModCue applied suffix stripping, which removes common word endings (e.g., converting reported to report ). For state abstraction, each feature received a prefix: a label placed before its text to indicate whether it is an action identifier, an action term, or a state term. This kept action identifiers and action terms with the same text as separate features. In the TF-IDF input for state abstraction, we retained each feature once per field  
+
+> , Vol. 1, No. 1, Article . Publication date: December 2026. ModCue: Model-Based Failure Attribution for LLM-Based Multi-Agent Systems 15
+
+and omitted single-digit terms. For content scoring, we retained single-digit terms from the Action 
+
+and State fields (Section 3.2.2). By default, ModCue retained 𝑑 = 32 principal components from the concatenated TF-IDF vectors and fitted a GMM with 𝐾 = 16 states using diagonal covariance matrices and 10 random restarts. For the transition count and DTCov, we assigned each step to the state with the highest GMM probability (Section 3.2.3). Section 4.3 evaluates the impact of varying 
+
+𝐾 and 𝑑 .We used smoothing constants of 0 .075 for field terms, 0 .4 for Action–State interaction terms, and 𝛽 = 0.1 for DTMC counts (Sections 3.2.2 and 3.2.3). A term absent from the vocabulary built for a field during model construction receives that field’s default score. This score is computed by applying the field’s smoothing rule with zero counts for the term in both the fault and other classes. We evaluated all methods across three LLM backbones: DeepSeek-V4-Flash (default), GPT-4o-mini, and Qwen3.6-35B-A3B. All three backbones were queried via APIs in non-thinking mode. 
+
+4.2 RQ1: Attribution Accuracy 
+
+An error introduced by one agent can propagate through subsequent interactions, making its source difficult to identify. RQ1 evaluates how accurately ModCue identifies the responsible agent and fault step compared with existing attribution methods. 
+
+General patterns across benchmarks and targets. Table 1 reports failure attribution accuracy averaged over the 20 task-grouped test partitions for each LLM backbone on the Who&When benchmark. The experimental results revealed two patterns across attribution targets and benchmark subsets: 
+
+• WHO accuracy exceeded WHEN accuracy across all configurations. Across all evalu-ated techniques and backbones, identifying the responsible agent (WHO) achieved higher accuracy than localizing the fault step (WHEN). Agent identification selects among 2–5 can-didate agents per trace, whereas fault localization searches an execution horizon averaging 12.8 steps in AG and 42.7 steps in HC. In addition, subsequent steps frequently log runtime exceptions or tool errors that mask the initial fault origin. 
+
+• Fault localization was more challenging on Hand-Crafted traces. For ModCue, WHEN accuracy was lower on HC traces than on AG traces across all backbones (e.g., 21.15% vs. 45.67% under DeepSeek-V4-Flash). HC traces are more than three times longer than AG traces and feature dense multi-turn dialogues, which allow incorrect claims and intermediate results to propagate across intermediate interactions before causing task failure. 
+
+Comparison across attribution paradigms. As shown in Table 1, ModCue achieved the highest overall accuracy across both attribution targets under the default DeepSeek-V4-Flash backbone. Specifically, ModCue achieved 68.37% WHO and 37.77% WHEN, outperforming the causal baseline CHIEF by 11.23 and 9.20 percentage points, the counterfactual baseline FALAT by 21.00 and 8.82 percentage points, and the spectrum-based baseline FAMAS by 19.94 and 18.71 percentage points. This advantage persisted across alternative backbones: ModCue achieved the top overall WHO accuracy under GPT-4o-mini (53.48%) and Qwen3.6-35B-A3B (56.79%), as well as the top overall WHEN accuracy (20.02% and 27.02%, respectively). These performance differences reflect the underlying diagnostic mechanisms. First, causal and dependency baselines rely on reference answers or LLM queries during failure attribution. In our evaluated configuration, CHIEF requires the ground-truth task answer to perform backward verification along its causal graph. FALAT constructs inter-step dependency graphs and relies on repeated LLM queries to simulate counterfactual execution. ModCue uses an LLM to extract step triples and requires no ground-truth task answers. After extraction, it localizes faults by combining  
+
+> , Vol. 1, No. 1, Article . Publication date: December 2026. 16 Ranjun Peng, Xuan Xie, and Zhijie Wang
+
+Table 1. Mean attribution accuracy (%) on Who&When across three LLM backbones. 
+
+Backbone Method Algorithm-Generated Hand-Crafted Overall 
+
+WHO ↑ WHEN ↑ WHO ↑ WHEN ↑ WHO ↑ WHEN ↑
+
+CHIEF 58.33 33.33 54.55 18.18 57.14 28.57 FALAT 46.15 38.46 50.00 8.33 47.37 28.95 FAMAS 40.86 23.41 63.50 10.46 48.43 19.06 
+
+DeepSeek-V4-Flash 
+
+ModCue 72.05 45.67 60.88 21.15 68.37 37.77 
+
+CHIEF 52.00 24.00 50.00 8.33 51.35 18.92 FALAT 41.67 16.67 36.36 18.18 40.00 17.14 FAMAS 36.45 20.20 57.49 8.01 43.39 16.01 
+
+GPT-4o-mini 
+
+ModCue 52.33 22.88 55.82 13.89 53.48 20.02 
+
+CHIEF 54.17 29.17 42.86 14.29 50.00 23.68 FALAT 50.00 29.17 50.00 14.29 50.00 23.68 FAMAS 46.60 9.71 44.83 3.45 45.96 7.45 
+
+Qwen3.6-35B-A3B 
+
+ModCue 56.79 30.39 56.72 19.58 56.79 27.02    
+
+> Notes. WHO and WHEN denote agent- and step-level accuracy, respectively; higher is better. Bold and underline indicate the best and second-best results within each backbone and column; tied values receive the same marking. All entries report mean accuracies across the same 20 task-grouped test partitions.
+
+term suspiciousness with DTMC transition surprisal over abstract states, without further LLM queries. Second, FAMAS collects pass/fail spectra over unordered ⟨Agent , Action , State ⟩ triples across 20 task replays per case. Because it ignores temporal transition order and depends on re-execution spectra, FAMAS achieved lower WHEN accuracy (19.06%, 16.01%, and 7.45% across backbones). ModCue instead models directed state transitions via a DTMC on single execution traces, capturing the temporal dynamics of execution without requiring task re-execution. We also observed specific conditions where baseline assumptions provided localized advantages. Under GPT-4o-mini, CHIEF attained a higher AG WHEN accuracy (24.00% vs. 22.88% for ModCue), and FALAT attained a higher HC WHEN accuracy (18.18% vs. 13.89%). These gains reflect CHIEF’s access to ground-truth reference answers and FALAT’s multi-turn counterfactual prompting, which we analyze further in Section 4.5. On HC traces, FAMAS achieved higher WHO accuracy under DeepSeek-V4-Flash and GPT-4o-mini (63.50% and 57.49%) by aggregating spectra across repeated task replays, though its step localization accuracy (WHEN) remained below 11%. 
+
+Fault step localization under tolerance windows. Figure 3 reports mean WHEN accuracy across step tolerances from exact matching ( 𝑘 = 0) to a five-step window ( 𝑘 = 5) under DeepSeek-V4-Flash. Expanding the evaluation window from exact match ( 𝑘 = 0) to a two-step tolerance ( 𝑘 = 2) increased ModCue’s WHEN accuracy from 45.67% to 67.87% on AG traces. At 𝑘 = 5, ModCue reached 89.31% on AG, outperforming CHIEF (83.33%), FALAT (80.77%), and FAMAS (79.66%). On HC traces, ModCue’s accuracy increased from 21.15% at 𝑘 = 0 to 49.02% at 𝑘 = 5, compared with 27.27% for CHIEF, 25.00% for FALAT, and 22.10% for FAMAS. A tolerance of 𝑘 = 5 allows a prediction to differ from the annotated fault step by up to five steps in either direction. Inspecting this window around the predicted step covers at most 11 steps, over 74% fewer than the mean HC trace length of 42.7 steps.                
+
+> , Vol. 1, No. 1, Article . Publication date: December 2026. ModCue: Model-Based Failure Attribution for LLM-Based Multi-Agent Systems 17 Exact ±1 ±2 ±3 ±4 ±5
+> Step tolerance
+> 020 40 60 80 100
+> WHEN accuracy (%)
+> Exact ±1 ±2 ±3 ±4 ±5
+> Step tolerance
+> 020 40 60 80 100
+> WHEN accuracy (%)
+> (a) Algorithm-Generated (AG) (b) Hand-Crafted (HC)
+> ModCue CHIEF FALAT FAMAS
+
+Fig. 3. Mean WHEN accuracy across 20 task-grouped test partitions on (a) Algorithm-Generated and (b) Hand-Crafted traces using DeepSeek-V4-Flash. The horizontal axis gives the step tolerance, and the vertical axis gives WHEN accuracy (%). Exact uses 𝑘 = 0; ±𝑘 accepts predictions within 𝑘 steps of the annotated fault step. Colors, line styles, and markers distinguish the four methods. 
+
+Answer to RQ1. ModCue outperformed causal, counterfactual, and spectrum-based baselines in overall attribution accuracy across all three LLM backbones, achieving 68.37% WHO and 37.77% WHEN under DeepSeek-V4-Flash. ModCue requires no ground-truth task answers and makes no further LLM queries after triple extraction. Under a five-step tolerance window (𝑘 = 5), ModCue bounded 89.31% of AG faults and 49.02% of HC faults, substantially reducing the search space for debugging. 
+
+4.3 RQ2: Hyperparameter Analysis 
+
+The state count 𝐾 and PCA dimension 𝑑 influence how execution steps are grouped into abstract states and which transitions the DTMC learns. RQ2 examines how these choices affect WHO and WHEN accuracy, as well as the number of distinct state transitions and Distinct Transition Coverage (DTCov). These metrics describe how many distinct transition types are observed during model construction and what fraction of them are exercised by test traces. 
+
+Experimental design. We conducted this analysis on Who&When using the default DeepSeek-V4-Flash backbone. We varied the state count 𝐾 ∈ { 8, 16 , 32 } at fixed PCA dimension 𝑑 = 32, and varied 
+
+𝑑 ∈ { 16 , 32 , 64 } at fixed 𝐾 = 16. All configurations were evaluated on the same 20 task-grouped splits. Figure 4 reports these four metrics (Section 4.1.4). 
+
+Results and analysis. WHO accuracy was unchanged within each split and averaged 68 .37% over the 20 splits (Figure 4(a) and (d)). WHO uses only normalized content scores, which do not depend on 𝐾 or 𝑑 . These parameters affect the state abstraction and transition surprisal used for WHEN (Section 3.3). 
+
+• Impact of state count ( 𝐾 ): Figure 4(a–c) shows that increasing 𝐾 from 8 to 32 raised mean WHEN accuracy from 35 .55% to 39 .22%. Over the same range, the mean number of distinct state transitions increased from 46 .65 to 264 .50, while mean DTCov decreased from 80 .40% to 37 .95%. The default 𝐾 = 16 yielded 37 .77% WHEN accuracy with 54 .20% DTCov. Increasing 𝐾 
+
+gives the GMM more components with which to separate action–outcome patterns, allowing a finer state abstraction. The larger set of observed transition types is consistent with this increase in granularity, while the lower DTCov shows that the same test traces revisited a smaller proportion of those types. WHEN combines content evidence with transition surprisal,                                           
+
+> , Vol. 1, No. 1, Article . Publication date: December 2026. 18 Ranjun Peng, Xuan Xie, and Zhijie Wang 816 32
+> State count K(d= 32 )
+> 025 50 75 100 (a)
+> WHO WHEN
+> 816 32
+> State count K(d= 32 )
+> 025 50 75 100 (b)
+> 816 32
+> State count K(d= 32 )
+> 0150 300 (c)
+> 16 32 64
+> PCA dimension d(K= 16 )
+> 025 50 75 100 (d)
+> 16 32 64
+> PCA dimension d(K= 16 )
+> 025 50 75 100 (e)
+> 16 32 64
+> PCA dimension d(K= 16 )
+> 0150 300 (f)
+> Accuracy (%) Distinct Transition Coverage (%) Number of Distinct State Transitions
+> Mean Split distribution Default configuration
+
+Fig. 4. WHO and WHEN accuracy (a, d), Distinct Transition Coverage (DTCov; b, e), and the number of distinct state transitions observed during model construction (c, f) on Who&When. The top row varies 𝐾 
+
+(𝑑 = 32 ); the bottom row varies 𝑑 (𝐾 = 16 ). Lines connect means; green squares denote WHO and blue circles denote WHEN. Boxes show medians and interquartile ranges over 20 task-grouped splits; whiskers reach the most extreme observations within 1.5 interquartile ranges of the box. Open circles mark outliers; gray boxes mark the default ( 𝐾 = 16 , 𝑑 = 32 ). 
+
+whereas DTCov measures the fraction of transition types observed during model construction that reappear in the test traces. The higher WHEN accuracy despite lower DTCov shows why coverage alone is insufficient for selecting the state count for fault localization. 
+
+• Impact of PCA dimension ( 𝑑 ): Varying 𝑑 changed mean WHEN accuracy by at most 0 .84 percentage points (Figure 4(d–f)). Mean DTCov ranged from 54 .20% to 55 .43%, and the mean number of distinct state transitions ranged from 123 .65 to 127 .85. At fixed 𝐾 , increasing 
+
+𝑑 preserves more directions of variation in the step features while keeping the number of abstract states unchanged. The small changes in transition count and coverage show that the larger feature space has little effect on these two summaries of the state model. These results favor a compact feature representation, because retaining additional directions of variance did not improve mean WHEN accuracy within the evaluated range. 
+
+Answer to RQ2. WHO accuracy remained unchanged across the evaluated configurations. Increasing 𝐾 raised mean WHEN accuracy and the number of distinct state transitions, while reducing the fraction of those transitions exercised by test traces (DTCov). The configuration with the highest DTCov did not yield the highest WHEN accuracy. Increasing 𝑑 produced similar values for both transition metrics without improving mean WHEN accuracy over the tested range.  
+
+> , Vol. 1, No. 1, Article . Publication date: December 2026. ModCue: Model-Based Failure Attribution for LLM-Based Multi-Agent Systems 19
+
+4.4 RQ3: State Analysis 
+
+The learned model represents an execution as transitions between abstract states. To understand what this representation captures, RQ3 examines the agent activities grouped within each state across tasks and follows the state transitions along a real failure trace. 
+
+Evaluation design. We analyzed the learned states and their transitions at two granularities: (1) across the traces used for model construction and testing, examining the operational roles and task-group distributions of the 16 states (Table 2); and (2) on test trace AG/37 (Example 1), examining the state sequence alongside agent interactions and the predicted fault step (Figure 5). We used the default configuration ( 𝐾 = 16 , 𝑑 = 32) with triples extracted by DeepSeek-V4-Flash and analyzed one task-grouped split in which AG/37 belonged to the test partition. 
+
+Results and analysis. (1) State interpretation and cross-task distribution. Table 2 summarizes the 16 learned abstract states. The semantic categories summarize the prevalent behaviors of the steps assigned to each state. The states captured three primary categories of multi-agent activities: tool execution and observation ( 𝑆 2, 𝑆 5, 𝑆 7), task planning and code generation ( 𝑆 12 , 𝑆 13 ), and collaborative coordination ( 𝑆 3, 𝑆 4, 𝑆 6, 𝑆 9, 𝑆 10 , 𝑆 11 , 𝑆 14 ). Common agent activities recurred across diverse workflows: task dispatch ( 𝑆 4), code generation ( 𝑆 13 ), and tool execution ( 𝑆 2) each appeared in over 80 task groups used for model construction and at least 20 test task groups. In contrast, 𝑆 1, 𝑆 8, 𝑆 15 , and 𝑆 16 
+
+each appeared in only one task group used for model construction and corresponded to task-specific operations. The coordinator message "Next speaker WebSurfer" appeared in 385 steps across 40 task groups used for model construction. These steps were assigned to four states ( 𝑆 3, 𝑆 6, 𝑆 10 , 𝑆 14 )and had different extracted action identifiers. Examples include report_next_speaker in 𝑆 3,
+
+select_next_speaker in 𝑆 6, report in 𝑆 10 , and update_ledger in 𝑆 14 . These identifiers contribute to the step vectors used for state abstraction (Section 3.2.3). 
+
+(2) Trace-level inspection. Figure 5 shows the six steps of test trace AG/37 (Example 1) in four agent lanes. It labels each step with its most probable state from Example 5 and marks the predicted and annotated fault steps. Examples 6 and 7 give the corresponding WHO and WHEN calculations. In the 16-state model, planning ( 𝑆 12 ) was the most probable state at step 1. The answer at step 2 and its confirmation by another agent at step 3 both had 𝑆 5 as their most probable state (panels (a)– (b)). These steps instantiate the observation and reporting category summarized in Table 2. The transition from planning to reporting at steps 1–2 had probability 𝑇 12 ,5 ≈ 0.049, and the reporting self-transition at steps 2–3 had probability 𝑇 5,5 ≈ 0.149. The most probable state changed to 𝑆 2
+
+when the terminal reported an execution error at step 4. At step 5, Verification_Expert reformatted and repeated the answer. The GMM assigned about 80% probability to validation/termination ( 𝑆 11 ) and 20% to task dispatch ( 𝑆 4). Panel (a) therefore labels step 5 as 𝑆 11 , while both probabilities contributed to the transition scores for steps 5 and 6 (Equation (5)). 
+
+Answer to RQ3. The learned states grouped steps by their extracted actions and recorded outcomes, covering tool calls, planning, and coordination. Coordination states recurred across workflows, while some abstract states contained task-specific ledger operations. On the test trace in Example 1, ModCue identified the annotated responsible agent and fault step. 
+
+4.5 RQ4: LLM Usage 
+
+Repeated LLM queries and task re-execution can require processing the same task or trace multiple times. RQ4 compares API calls and token consumption to assess the LLM usage of ModCue, which        
+
+> , Vol. 1, No. 1, Article . Publication date: December 2026. 20 Ranjun Peng, Xuan Xie, and Zhijie Wang Task: Identify the missing Rubik’s cube edge. Reference answer: green, white.
+> (a) Execution trace and learned states AG/37: Steps 1–6
+> Cubing expert Verification expert Computer terminal Geometry expert
+> Step 1
+
+𝑆 12 Step 2 𝑆 5 
+
+> Step 3
+
+𝑆 5 
+
+> Step 4
+
+𝑆 2 
+
+> Step 5
+
+𝑆 11  
+
+> Step 6
+
+𝑆 11                                
+
+> Task and plan
+> Predicted ˆ 𝑡 Annotated 𝑡 ∗
+> “red, white” Confirms answer
+> unknown language
+> Repeats answer
+> TERMINATE Most probable states: 𝑆 12 →𝑆 5→𝑆 5→𝑆 2→𝑆 11 →𝑆 11 Arrows: log order
+> (b) States in this trace
+> State Steps Observed behavior
+> 𝑆 12
+> 𝑆 5
+> 𝑆 2
+> 𝑆 11
+> 1Task and plan 2, 3 Answer and confirmation 4Execution feedback 5, 6 Answer and termination
+> (c) Prediction and annotation
+> Predicted Annotated
+> WHO
+> Responsible agent Cubing expert Cubing expert
+> WHEN
+> Fault step ˆ𝑡 =2𝑡 ∗=2
+
+Fig. 5. Learned states and failure attribution for test trace AG/37 (Example 1). (a) All six steps across four agent lanes. Arrows between steps follow log order, and state labels show the most probable GMM assignments. The solid purple pointer marks the predicted fault step ˆ𝑡 and the dashed gray pointer marks the annotated fault step 𝑡 ∗. (b) Trace-specific behaviors associated with each state. (c) ModCue and the annotators both identify Cubing_Expert at step 2 ( ˆ𝑡 = 𝑡 ∗ = 2). 
+
+extracts step representations once per trace and performs subsequent analysis without further LLM queries. 
+
+Experimental design. We measured API calls and total token consumption across the 184 Who&When failure traces for ModCue, CHIEF, FALAT, and FAMAS under each of the three LLM backbones, as shown in Figure 6. ModCue reused the extracted ⟨Agent , Action , State ⟩ triples across evaluation splits, with state abstraction, DTMC parameter estimation, and fault localization implemented through matrix operations. 
+
+Results and analysis. Across all three backbones, ModCue used fewer LLM API calls and tokens than the compared baselines. 
+
+(1) Comparison with prompting-based baselines (CHIEF and FALAT). For each LLM backbone, ModCue required exactly one API call per trace, totaling 184 calls across the benchmark. In contrast, CHIEF and FALAT used approximately six API calls per trace, with measured totals of 1,094–1,104 and 1,102–1,104 calls per backbone, respectively, including failed requests and reruns. Because these multi-turn queries repeatedly feed expanding execution histories into the prompt context, their token consumption escalates rapidly. With DeepSeek-V4-Flash, ModCue used 2.06 million tokens, achieving an 85.2% reduction compared with CHIEF (13.86 million tokens) and a 50.8% reduction compared with FALAT (4.18 million tokens). Consistent savings held across the other backbones: ModCue reduced token usage by 84.3% and 84.5% relative to CHIEF on GPT-4o-mini and Qwen3.6-35B-A3B, and by 48.8% and 53.2% relative to FALAT. 
+
+(2) Comparison with spectrum-based baseline (FAMAS). While prompting methods incur high context overhead during multi-turn queries, spectrum-based fault localization requires repeated task re-execution. To collect pass/fail spectra, FAMAS required 20 replays per task, incurring over 134,000 requests and exceeding 500 million tokens on every backbone: 505.40 million tokens on DeepSeek-V4-Flash, 516.69 million on GPT-4o-mini, and 515.05 million on Qwen3.6-35B-A3B. In contrast, ModCue performed post-hoc log analysis without replays, requiring only 184 API calls  
+
+> , Vol. 1, No. 1, Article . Publication date: December 2026. ModCue: Model-Based Failure Attribution for LLM-Based Multi-Agent Systems 21
+
+Table 2. Behavioral interpretation and task-group distribution of abstract states ( 𝐾 = 16 , 𝑑 = 32 ). 
+
+State Primary Agent Frequent Action Semantic Category Task Groups Model construction Test 
+
+𝑆 1 Orchestrator update_ledger Ledger schema initialization 1 0
+
+𝑆 2 Computer_terminal execute_code Tool execution and environment feedback 86 24 
+
+𝑆 3 Orchestrator report_next_speaker Turn coordination (speaker announcement) 16 5
+
+𝑆 4 Orchestrator request Task dispatch and instruction 89 22 
+
+𝑆 5 FileSurfer report Observation and reporting 60 17 
+
+𝑆 6 Orchestrator select_next_speaker Dynamic agent selection 15 4
+
+𝑆 7 WebSurfer click Browser navigation and interaction 38 12 
+
+𝑆 8 Orchestrator report_ledger Domain-specific ledger reporting 1 0
+
+𝑆 9 Orchestrator report_ledger Structured progress synchronization 18 4
+
+𝑆 10 Orchestrator report Inter-agent status reporting 46 15 
+
+𝑆 11 Verification_Expert report Solution validation and termination check 74 18 
+
+𝑆 12 Orchestrator propose_plan Goal decomposition and planning 50 17 
+
+𝑆 13 Orchestrator propose_code Code synthesis and modification proposal 88 20 
+
+𝑆 14 Orchestrator update_ledger Dynamic plan updating and status tracking 24 10 
+
+𝑆 15 Orchestrator update_ledger Specialized ledger instruction 1 0
+
+𝑆 16 Orchestrator report_ledger Forum search ledger update 1 0 
+
+> Notes. Each step is assigned to its most probable GMM state for this summary. Primary Agent denotes the most frequent agent role among the steps used for model construction that are assigned to the state. Frequent Action denotes the most frequent operation in the extracted Action fields. Task Groups report the number of distinct Who&When task groups containing at least one step assigned to the state in the corresponding partition.
+
+and approximately 2 million tokens per backbone (2.06, 1.79, and 2.13 million tokens, respectively). Consequently, FAMAS used over 700 times as many API calls and approximately 241–289 times as many tokens as ModCue while delivering lower attribution accuracy (Table 1). 
+
+Answer to RQ4. ModCue requires exactly one LLM call per trace, performing all subsequent fault localization via matrix operations. Across three backbones, it reduced token consumption by 84.3%–85.2% compared with CHIEF and by 48.8%–53.2% compared with FALAT. Compared with FAMAS, ModCue eliminated task re-execution. FAMAS used 241–289 times as many tokens as ModCue. 
+
+5 Threats to Validity 
+
+Internal Validity. Threats to internal validity concern confounding factors that could influence attribution accuracy. One threat stems from stochastic decoding in LLM backbones during triple        
+
+> , Vol. 1, No. 1, Article . Publication date: December 2026. 22 Ranjun Peng, Xuan Xie, and Zhijie Wang 0400 800 1200
+> 184
+> 1,104 1,104 134,326
+> 184
+> 1,104 1,104 134,630
+> 184
+> 1,094 1,102 142,977
+> 0510 15
+> 2.06
+> 13.86 4.18 505.40
+> 1.79
+> 11.41 3.49 516.69
+> 2.13
+> 13.76 4.57 515.05
+
+(a) API calls Count (b) Total tokens Millions LLM backbone Method 
+
+> DeepSeek-V4-Flash
+> ModCue
+> CHIEF FALAT FAMAS GPT-4o-mini
+> ModCue
+> CHIEF FALAT FAMAS Qwen3.6-35B-A3B
+> ModCue
+> CHIEF FALAT FAMAS
+
+Fig. 6. LLM usage across three backbones. Horizontal bars show (a) API calls and (b) total tokens in millions; method names identify each row within a backbone group, and colors distinguish methods. Double slashes and arrowheads mark bars that exceed the displayed axis range; labels report the full values. All values are measured totals, including failed requests and reruns. 
+
+extraction. To mitigate this threat, we queried all backbones with a decoding temperature of zero to ensure deterministic outputs. For ModCue, we extracted ⟨Agent , Action , State ⟩ triples once per trace and reused them across evaluation splits. Another threat concerns the implementation correctness of baseline comparisons. To mitigate this threat, we used official open-source implementations for CHIEF and FAMAS. For FALAT, which lacks public source code, we faithfully re-implemented its algorithm and prompt templates by strictly following its paper specifications, evaluating all methods on identical trace inputs to eliminate implementation bias. 
+
+External Validity. Threats to external validity concern the generalizability of our findings. To mit-igate this threat, we evaluated ModCue across three LLM backbones spanning distinct architectures (DeepSeek-V4-Flash, GPT-4o-mini, and Qwen3.6-35B-A3B) and two structurally different trace subsets from Who&When (automated Algorithm-Generated topologies and conversational Hand-Crafted dialogues). While these traces cover diverse web, coding, and reasoning tasks, multi-agent systems in continuous physical environments remain future work. 
+
+Construct Validity. Threats to construct validity concern whether our evaluation metrics accu-rately reflect fault localization utility and resource overhead. First, attribution accuracy depends on the fidelity of ground-truth labels. To mitigate annotation bias, we adopted the curated Who&When benchmark, whose responsible agents and fault steps were cross-verified by human domain experts. Second, evaluating step localization solely via exact matching (ˆ 𝑡 = 𝑡 ∗) may underestimate practical debugging utility, as faults can propagate across adjacent steps before triggering task failures. To mitigate this concern, we evaluated WHEN accuracy across tolerance windows up to five steps, measuring how effectively the technique bounds the inspection region for human developers. Fi-nally, execution latency on cloud APIs is confounded by fluctuating network conditions and server load. We therefore operationalized resource overhead using deterministic, platform-independent metrics: API request counts and total token consumption. 
+
+6 Related Work 
+
+We review research on failure attribution in multi-agent systems, model-based analysis of stateful deep learning systems, and fault localization in traditional software.  
+
+> , Vol. 1, No. 1, Article . Publication date: December 2026. ModCue: Model-Based Failure Attribution for LLM-Based Multi-Agent Systems 23
+
+6.1 Failure Analysis and Attribution in LLM-Based Multi-Agent Systems 
+
+Prior studies have characterized agentic failures and attribution benchmarks [10, 12, 13, 32, 62], or diagnosed and repaired harness flaws [11]. Below we review LLM-guided and learning-based attribution; Section 6.3 covers spectrum-based work. 
+
+LLM-guided approaches. These approaches use language models to judge or score candidate faults from execution traces. Their designs differ in how they select diagnostic evidence and evaluate candidate steps. Direct prompting examines logs through all-at-once analysis, step-by-step inspection, or binary search [62]. To focus the inspection, scope delineation first identifies a candidate region and then localizes the fault within it [45]. Consensus voting and iterative judging assess candidate diagnoses through multiple evaluations [6, 41, 57, 64]. Evidence collection can also involve searching trace segments with tools, retaining information across diagnostic rounds, or retrieving records of previous errors [27, 59, 65]. To account for relationships between execution steps, CHIEF [46], DCFA [47], and Adaptive Influence Graphs [5] construct graphs that guide the search for the source of an error. Candidate faults can then be assessed through execution constraints or counterfactual reasoning. AgentRx [7] supplies constraint violations as evidence to an LLM judge, while FALAT [40] and A2P [51] assess whether correcting a candidate action would prevent the failure. Language-model scores provide another form of attribution evidence: MASPrism [31] uses token probabilities and attention weights obtained while processing the log to rank candidates without generating a diagnostic response. 
+
+Learning-based approaches. These approaches learn attribution models or execution represen-tations from data. One route adapts language models for diagnosis. AgenTracer [61] constructs annotated trajectories through counterfactual replay and fault injection, then trains a failure tracer through reinforcement learning. VerifyMAS [39] constructs training examples from failure hypothe-ses and fine-tunes a verifier to assess those hypotheses and identify responsible agents. Another route learns relationships between steps and agents from trace representations. StepFinder [67] encodes logs as sequences of step representations and learns temporal dependencies and inter-actions between steps. ASCon [25] learns agent and step representations by passing information between them, supporting predictions of faulty agents, faulty steps, and failure types. ProMAS [63] learns representations of changes in LLM hidden states and combines Markov transitions with an error-forecasting component to anticipate errors during execution. ModCue analyzes completed failure traces. It learns term suspiciousness scores, a state abstraction, and a DTMC from annotated execution logs. ModCue sums normalized content scores over each agent’s steps to identify the responsible agent. It then ranks that agent’s steps by combining their normalized content scores with transition surprisal. The LLM extracts step triples; subsequent attribution uses the learned scores and execution model. 
+
+6.2 Model-Based Analysis of Stateful Deep Learning Systems 
+
+Execution logs support software anomaly detection [58]. Fu et al. [20] infer finite-state workflows from log event types, while Synoptic [8] infers models constrained by mined temporal invariants. DeepLog learns log sequences with a long short-term memory network to detect anomalies [15]. Automata-extraction methods approximate recurrent neural network (RNN) behavior with finite-state models [14, 22, 49, 50, 56]. DeepStellar [17] abstracts RNN hidden states into a DTMC for trace-similarity and coverage analysis, while DeepCruiser [18] uses state transitions to guide RNN testing. Related applications include robustness analysis in Marble [16], memorization analysis in DeepMemory [66], and identifying training examples for repair in RNNRepair [55]. PAFL [24] constructs probabilistic finite automata and uses n-gram suspiciousness to localize faulty RNN transition sequences. LUNA [44] abstracts Transformer representations into DTMCs and hidden  
+
+> , Vol. 1, No. 1, Article . Publication date: December 2026. 24 Ranjun Peng, Xuan Xie, and Zhijie Wang
+
+Markov models for out-of-distribution detection, robustness analysis, and hallucination detection. Whereas DeepStellar and LUNA abstract internal neural representations, ModCue abstracts external agent interaction logs and uses their state transitions as evidence for fault-step localization. 
+
+6.3 Fault Localization in Traditional Software 
+
+Software fault localization identifies source-code entities responsible for failures [53]. SBFL relates execution profiles to pass/fail outcomes [1, 26], while statistical debugging ranks runtime predicates by their association with failures [29] or distributional differences between passing and failing runs [30]. Smytzek et al. [43] train decision trees on execution features, including variable values, branch conditions, and definition–use pairs, to diagnose failures; learning-to-rank methods combine features to rank suspicious locations [3, 28]. Mutation-based methods compare test behavior of modified programs [34, 37]. Program slicing follows statement dependencies [2, 48], whereas delta debugging isolates failure-inducing state differences [60]. FAMAS applies spectrum-based suspi-ciousness to ⟨Agent , Action , State ⟩ representations extracted from multi-agent logs [21]. ModCue learns term suspiciousness by comparing annotated fault steps with other steps. For fault-step localization, it combines this content evidence with DTMC transition surprisal to account for the order of steps. 
+
+7 Conclusion 
+
+In this work, we proposed ModCue, a model-based failure attribution method for LLM-based multi-agent systems. Different from approaches requiring repeated LLM queries, ground-truth task answers, task re-execution, or LLM fine-tuning, ModCue leverages one LLM call per trace to extract 
+
+⟨Agent , Action , State ⟩ triples and performs attribution without further LLM queries. From annotated failure traces, it learns term suspiciousness scores for field terms and Action–State interaction terms alongside a discrete-time Markov chain (DTMC) over abstract states, then identifies WHO by summing normalized content scores by agent and locates WHEN by weighting that agent’s scores with DTMC transition surprisal. Our evaluation across three LLM backbones showed that ModCue outperformed causal (CHIEF), counterfactual (FALAT), and spectrum-based (FAMAS) baselines in overall WHO and exact WHEN accuracy, reaching 68.37% WHO and 37.77% exact WHEN accuracy with DeepSeek-V4-Flash and maintaining its lead within a five-step tolerance window. Across all three backbones, ModCue also reduced token consumption by 84.3%–85.2% over CHIEF and 48.8%–53.2% over FALAT, whereas FAMAS required 241–289 times as many tokens and over 700 times as many API calls due to task re-execution. State and hyperparameter analyses further showed that the learned abstract states capture recurring planning, tool-execution, and coordination behaviors across tasks, and that Distinct Transition Coverage (DTCov) alone is insufficient for selecting the state count. In summary, combining step-content evidence with a DTMC over abstract states achieves higher overall attribution accuracy with fewer API calls and lower token consumption while narrowing the search space for debugging. 
+
+References   
+
+> [1] Rui Abreu, Peter Zoeteweij, and Arjan JC Van Gemund. 2007. On the accuracy of spectrum-based fault localization. In
+> Testing: Academic and Industrial Conference Practice and Research Techniques-MUTATION (TAICPART-MUTATION 2007) .IEEE, 89–98. [2] Hiralal Agrawal, Joseph R Horgan, Saul London, and W Eric Wong. 1995. Fault localization using execution slices and dataflow tests. In Proceedings of Sixth International Symposium on Software Reliability Engineering. ISSRE’95 . IEEE, 143–151. [3] Tien-Duy B. Le, David Lo, Claire Le Goues, and Lars Grunske. 2016. A learning-to-rank based fault localization approach using likely invariants. In Proceedings of the 25th International Symposium on Software Testing and Analysis ., Vol. 1, No. 1, Article . Publication date: December 2026.
+
+ModCue: Model-Based Failure Attribution for LLM-Based Multi-Agent Systems 25 
+
+177–188. [4] Christel Baier and Joost-Pieter Katoen. 2008. Principles of model checking . MIT Press. [5] Yarden Bakish, Amir Dudai, Roy Ganz, Oren Nuriel, Elad Ben Avraham, Mor Shpigel Nacson, and Ron Litman. 2026. Adaptive Influence Graphs for Failure Attribution in Multi-Agent Systems. arXiv preprint arXiv:2608.24361 (2026). [6] Adi Banerjee, Anirudh Nair, and Tarik Borogovac. 2025. Where did it all go wrong? A hierarchical look into multi-agent error attribution. arXiv preprint arXiv:2510.04886 (2025). [7] Shraddha Barke, Arnav Goyal, Alind Khare, Avaljot Singh, Suman Nath, and Chetan Bansal. 2026. AgentRx: Diagnosing AI Agent Failures from Execution Trajectories. CoRR abs/2602.02475 (2026). arXiv:2602.02475 doi:10.48550/ARXIV. 2602.02475 [8] Ivan Beschastnikh, Yuriy Brun, Sigurd Schneider, Michael Sloan, and Michael D Ernst. 2011. Leveraging existing instru-mentation to automatically infer invariant-constrained models. In Proceedings of the 19th ACM SIGSOFT Symposium and the 13th European Conference on Foundations of Software Engineering . 267–277. [9] Christopher M. Bishop. 2007. Pattern recognition and machine learning, 5th Edition . Springer. https://www.worldcat. org/oclc/71008143 [10] Mert Cemri, Melissa Z. Pan, Shuyi Yang, Lakshya A. Agrawal, Bhavya Chopra, Rishabh Tiwari, Kurt Keutzer, Aditya G. Parameswaran, Dan Klein, Kannan Ramchandran, Matei A. Zaharia, Joseph E. Gonzalez, and Ion Stoica. 2025. Why Do Multi-Agent LLM Systems Fail?. In Advances in Neural Information Processing Systems 38: Annual Conference on Neural Information Processing Systems 2025, NeurIPS 2025, San Diego, CA, USA, December 2-7, 2025 / Mexico City, Mexico, November 30 - December 5, 2025 , Danielle Belgrave, Cheng Zhang, Laura N. Montoya, Hsuan-Tien Lin, Razvan Pascanu, Piotr Koniusz, Marzyeh Ghassemi, Nancy Chen, Iván Vladimir Meza Ruíz, and Arturo Loaiza-Bonilla (Eds.). http://papers.nips.cc/paper_files/paper/2025/hash/b1041e52d3be19f0a9bc491657488e4a-Abstract-Datasets_ and_Benchmarks_Track.html [11] Mengzhuo Chen, Junjie Wang, Zhe Liu, Yawen Wang, and Qing Wang. 2026. From Failed Trajectories to Reliable LLM Agents: Diagnosing and Repairing Harness Flaws. CoRR abs/2606.06324 (2026). arXiv:2606.06324 doi:10.48550/ARXIV. 2606.06324 [12] Mengzhuo Chen, Junjie Wang, Fangwen Mu, Yawen Wang, Zhe Liu, Huanxiang Feng, and Qing Wang. 2026. Seeing the Whole Elephant: A Benchmark for Failure Attribution in LLM-based Multi-Agent Systems. In Proceedings of the 64th Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers), ACL 2026, San Diego, California, United States, July 2-7, 2026 , Maria Liakata, Viviane P. Moreira, Jiajun Zhang, and David Jurgens (Eds.). Association for Computational Linguistics, 19888–19905. doi:10.18653/V1/2026.ACL-LONG.912 [13] Darshan Deshpande, Varun Gangal, Hersh Mehta, Jitin Krishnan, Anand Kannappan, and Rebecca Qian. 2025. TRAIL: Trace reasoning and agentic issue localization. arXiv preprint arXiv:2505.08638 (2025). [14] Guoliang Dong, Jingyi Wang, Jun Sun, Yang Zhang, Xinyu Wang, Ting Dai, Jin Song Dong, and Xingen Wang. 2020. Towards interpreting recurrent neural networks through probabilistic abstraction. In Proceedings of the 35th IEEE/ACM International Conference on Automated Software Engineering . 499–510. [15] Min Du, Feifei Li, Guineng Zheng, and Vivek Srikumar. 2017. DeepLog: Anomaly detection and diagnosis from system logs through deep learning. In Proceedings of the 2017 ACM SIGSAC Conference on Computer and Communications Security . 1285–1298. [16] Xiaoning Du, Yi Li, Xiaofei Xie, Lei Ma, Yang Liu, and Jianjun Zhao. 2020. Marble: Model-based robustness analysis of stateful deep learning systems. In Proceedings of the 35th IEEE/ACM International Conference on Automated Software Engineering . 423–435. [17] Xiaoning Du, Xiaofei Xie, Yi Li, Lei Ma, Yang Liu, and Jianjun Zhao. 2019. DeepStellar: Model-based quantitative analysis of stateful deep learning systems. In Proceedings of the 2019 27th ACM Joint Meeting on European Software Engineering Conference and Symposium on the Foundations of Software Engineering . 477–487. [18] Xiaoning Du, Xiaofei Xie, Yi Li, Lei Ma, Jianjun Zhao, and Yang Liu. 2018. DeepCruiser: Automated guided testing for stateful deep learning systems. arXiv preprint arXiv:1812.05339 (2018). [19] Will Epperson, Gagan Bansal, Victor C Dibia, Adam Fourney, Jack Gerrits, Erkang Zhu, and Saleema Amershi. 2025. Interactive debugging and steering of multi-agent AI systems. In Proceedings of the 2025 CHI Conference on Human Factors in Computing Systems . 1–15. [20] Qiang Fu, Jian-Guang Lou, Yi Wang, and Jiang Li. 2009. Execution anomaly detection in distributed systems through unstructured log analysis. In 2009 Ninth IEEE International Conference on Data Mining . IEEE, 149–158. [21] Yu Ge, Linna Xie, Zhong Li, Yu Pei, and Tian Zhang. 2025. Who is introducing the failure? Automatically attributing failures of multi-agent systems via spectrum analysis. arXiv preprint arXiv:2509.13782 (2025). [22] C. Lee Giles, Clifford B. Miller, Dong Chen, Hsing-Hen Chen, Guo-Zheng Sun, and Yee-Chun Lee. 1992. Learning and Extracting Finite State Automata with Second-Order Recurrent Neural Networks. Neural Comput. 4, 3 (1992), 393–405. doi:10.1162/NECO.1992.4.3.393 , Vol. 1, No. 1, Article . Publication date: December 2026. 26 Ranjun Peng, Xuan Xie, and Zhijie Wang 
+
+[23] Sirui Hong, Mingchen Zhuge, Jonathan Chen, Xiawu Zheng, Yuheng Cheng, Jinlin Wang, Ceyao Zhang, Zili Wang, Steven Ka Shing Yau, Zijuan Lin, Liyang Zhou, Chenyu Ran, Lingfeng Xiao, Chenglin Wu, and Jürgen Schmidhuber. 2024. MetaGPT: Meta Programming for A Multi-Agent Collaborative Framework. In The Twelfth International Conference on Learning Representations, ICLR 2024, Vienna, Austria, May 7-11, 2024 . OpenReview.net. https://openreview.net/forum? id=VtmBAGCN7o [24] Yuta Ishimoto, Masanari Kondo, Naoyasu Ubayashi, and Yasutaka Kamei. 2023. PAFL: Probabilistic automaton-based fault localization for recurrent neural networks. Information and Software Technology 155 (2023), 107117. [25] Shuyu Jiang, Yue Ran, Kaiyu Xu, Xingshu Chen, Yi Zhang, Hao Ren, Rui Tang, and Tianwei Zhang. 2026. ASCon: A Direction-Aware Reciprocal Agent–Step Contextualization Model for Failure Attribution in Multi-Agent Systems. 
+
+arXiv preprint arXiv:2608.10646 (2026). [26] James A Jones and Mary Jean Harrold. 2005. Empirical evaluation of the Tarantula automatic fault-localization technique. In Proceedings of the 20th IEEE/ACM International Conference on Automated Software Engineering . 273–282. [27] Jiazheng Li, Emine Yilmaz, Bei Chen, and Thu Le. 2026. Towards self-improving error diagnosis in multi-agent systems. In Findings of the Association for Computational Linguistics: ACL 2026 . 2063–2077. [28] Xia Li, Wei Li, Yuqun Zhang, and Lingming Zhang. 2019. DeepFL: Integrating multiple fault diagnosis dimensions for deep fault localization. In Proceedings of the 28th ACM SIGSOFT International Symposium on Software Testing and Analysis . 169–180. [29] Ben Liblit, Mayur Naik, Alice X Zheng, Alex Aiken, and Michael I Jordan. 2005. Scalable statistical bug isolation. ACM SIGPLAN Notices 40, 6 (2005), 15–26. [30] Chao Liu, Long Fei, Xifeng Yan, Jiawei Han, and Samuel P Midkiff. 2006. Statistical debugging: A hypothesis testing-based approach. IEEE Transactions on Software Engineering 32, 10 (2006), 831–848. [31] Yang Liu, Hongjiang Feng, Junsong Pu, and Zhuangbin Chen. 2026. MASPrism: Lightweight Failure Attribution for Multi-Agent Systems Using Prefill-Stage Signals. arXiv preprint arXiv:2605.07509 (2026). [32] Xuyan Ma, Xiaofei Xie, Yawen Wang, Junjie Wang, Boyu Wu, Mingyang Li, and Qing Wang. 2025. Diagnosing Failure Root Causes in Platform-Orchestrated Agentic Systems: Dataset, Taxonomy, and Benchmark. CoRR abs/2509.23735 (2025). arXiv:2509.23735 doi:10.48550/ARXIV.2509.23735 [33] Christopher D. Manning, Prabhakar Raghavan, and Hinrich Schütze. 2008. Introduction to information retrieval .Cambridge University Press. doi:10.1017/CBO9780511809071 [34] Seokhyeon Moon, Yunho Kim, Moonzoo Kim, and Shin Yoo. 2014. Ask the mutants: Mutating faulty programs for fault localization. In 2014 IEEE Seventh International Conference on Software Testing, Verification and Validation . IEEE, 153–162. [35] Lee Naish, Hua Jie Lee, and Kotagiri Ramamohanarao. 2011. A model for spectra-based software diagnosis. ACM Transactions on Software Engineering and Methodology (TOSEM) 20, 3 (2011), 1–32. [36] James R. Norris. 1998. Markov chains . Cambridge University Press. [37] Mike Papadakis and Yves Le Traon. 2015. Metallaxis-FL: mutation-based fault localization. Software Testing, Verification and Reliability 25, 5-7 (2015), 605–628. [38] Chen Qian, Wei Liu, Hongzhang Liu, Nuo Chen, Yufan Dang, Jiahao Li, Cheng Yang, Weize Chen, Yusheng Su, Xin Cong, Juyuan Xu, Dahai Li, Zhiyuan Liu, and Maosong Sun. 2024. ChatDev: Communicative Agents for Software Development. In Proceedings of the 62nd Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers), ACL 2024, Bangkok, Thailand, August 11-16, 2024 , Lun-Wei Ku, Andre Martins, and Vivek Srikumar (Eds.). Association for Computational Linguistics, 15174–15186. doi:10.18653/V1/2024.ACL-LONG.810 [39] Hezhe Qiao, Hanghang Tong, Ee-Peng Lim, Bing Liu, and Guansong Pang. 2026. VerifyMAS: Hypothesis Verification for Failure Attribution in LLM Multi-Agent Systems. CoRR abs/2605.17467 (2026). arXiv:2605.17467 doi:10.48550/ ARXIV.2605.17467 [40] Md Nakhla Rafi, Md Ahasanuzzaman, Dong Jae Kim, Zhijie Wang, and Tse-Hsun Chen. 2026. FALAT: Tracing Failures in LLM Agent Trajectories via Dependency-Guided Search. arXiv preprint arXiv:2606.00765 (2026). [41] Harsh Raj, David Lee, Anas Mahmoud, Renxiong Wang, Razvan-Gabriel Dumitru, Chenguang Wang, Tong Zhao, Yunzhong He, Darvin Yi, and Vipul Gupta. 2026. Root-Cause Attribution Is a Search Problem: Continual Search for Long-Horizon Agent Failures. arXiv preprint arXiv:2609.13463 (2026). [42] Gerard Salton and Christopher Buckley. 1988. Term-weighting approaches in automatic text retrieval. Information Processing & Management 24, 5 (1988), 513–523. [43] Marius Smytzek, Martin Eberlein, Lars Grunske, and Andreas Zeller. 2026. How execution features relate to failures: An empirical study and diagnosis approach. ACM Transactions on Software Engineering and Methodology 35, 9 (2026), 1–36. [44] Da Song, Xuan Xie, Jiayang Song, Derui Zhu, Yuheng Huang, Felix Juefei-Xu, and Lei Ma. 2024. LUNA: A model-based universal analysis framework for large language models. IEEE Transactions on Software Engineering 50, 7 (2024), 1921–1948. , Vol. 1, No. 1, Article . Publication date: December 2026. ModCue: Model-Based Failure Attribution for LLM-Based Multi-Agent Systems 27 
+
+[45] Kai Sun, Wenqiang Li, Bo Dong, Yuxin Lin, Jingyao Zhang, and Bin Shi. 2026. Scope delineation before localization: A two-stage framework for enhancing failure attribution in multi-agent systems. In Proceedings of the AAAI Conference on Artificial Intelligence , Vol. 40. 33108–33116. [46] Yawen Wang, Wenjie Wu, Junjie Wang, and Qing Wang. 2026. From flat logs to causal graphs: Hierarchical failure attribution for LLM-based multi-agent systems. arXiv preprint arXiv:2602.23701 (2026). [47] Zehao Wang, Lanjun Wang, Shilong Jin, Junjie Chen, and Yanghua Xiao. 2026. DCFA: Dual-view Causal-inspired Attribution for Failure Reasoning in LLM-based Multi-agent Systems. arXiv preprint arXiv:2609.04749 (2026). [48] Mark D. Weiser. 1984. Program Slicing. IEEE Trans. Software Eng. 10, 4 (1984), 352–357. doi:10.1109/TSE.1984.5010248 [49] Gail Weiss, Yoav Goldberg, and Eran Yahav. 2018. Extracting automata from recurrent neural networks using queries and counterexamples. In International Conference on Machine Learning . PMLR, 5247–5256. [50] Gail Weiss, Yoav Goldberg, and Eran Yahav. 2018. On the practical computational power of finite precision RNNs for language recognition. In Proceedings of the 56th Annual Meeting of the Association for Computational Linguistics (Volume 2: Short Papers) . 740–745. [51] Alva West, Yixuan Weng, Minjun Zhu, Zhen Lin, Zhiyuan Ning, and Yue Zhang. 2025. Abduct, act, predict: Scaffolding causal inference for automated failure attribution in multi-agent systems. arXiv preprint arXiv:2509.10401 (2025). [52] James A Whittaker and Michael G Thomason. 1994. A Markov chain model for statistical software testing. IEEE Transactions on Software Engineering 20, 10 (1994), 812–824. [53] W Eric Wong, Ruizhi Gao, Yihao Li, Rui Abreu, and Franz Wotawa. 2016. A survey on software fault localization. IEEE Transactions on Software Engineering 42, 8 (2016), 707–740. [54] Qingyun Wu, Gagan Bansal, Jieyu Zhang, Yiran Wu, Shaokun Zhang, Erkang Zhu, Beibin Li, Li Jiang, Xiaoyun Zhang, and Chi Wang. 2023. AutoGen: Enabling Next-Gen LLM Applications via Multi-Agent Conversation Framework. CoRR 
+
+abs/2308.08155 (2023). arXiv:2308.08155 doi:10.48550/ARXIV.2308.08155 [55] Xiaofei Xie, Wenbo Guo, Lei Ma, Wei Le, Jian Wang, Lingjun Zhou, Yang Liu, and Xinyu Xing. 2021. RNNRepair: Automatic RNN repair via model-based analysis. In International Conference on Machine Learning . PMLR, 11383–11392. [56] Xuan Xie and Lei Ma. 2026. Marvel: Effective AI-Enabled Cyber-Physical System Falsification Guided by Novelty Detection. IEEE Transactions on Reliability 75 (2026), 2247–2259. doi:10.1109/TR.2026.3705058 [57] Xuan Xie, Jiayang Song, Yuheng Huang, Da Song, Felix Juefei-Xu, and Lei Ma. 2026. LeCov: Multi-level testing criteria for large language models. Journal of Systems and Software 235 (2026), 112763. doi:10.1016/j.jss.2025.112763 [58] Wei Xu, Ling Huang, Armando Fox, David Patterson, and Michael I Jordan. 2009. Detecting large-scale system problems by mining console logs. In Proceedings of the ACM SIGOPS 22nd Symposium on Operating Systems Principles . 117–132. [59] Yifan Yu, Moyan Li, Shaoyuan Xu, Jinmiao Fu, Xinhai Hou, Fan Lai, and Bryan Wang. 2025. CORRECT: COndensed eRror RECognition via knowledge Transfer in multi-agent systems. CoRR abs/2509.24088 (2025). arXiv:2509.24088 doi:10.48550/ARXIV.2509.24088 [60] Andreas Zeller. 2002. Isolating cause-effect chains from computer programs. ACM SIGSOFT Software Engineering Notes 
+
+27, 6 (2002), 1–10. [61] Guibin Zhang, Junhao Wang, Junjie Chen, Wangchunshu Zhou, Kun Wang, and Shuicheng Yan. 2026. AgenTracer: Who is inducing failure in the LLM agentic systems?. In International Conference on Learning Representations , Vol. 2026. 11377–11399. [62] Shaokun Zhang, Ming Yin, Jieyu Zhang, Jiale Liu, Zhiguang Han, Jingyang Zhang, Beibin Li, Chi Wang, Huazheng Wang, Yiran Chen, and Qingyun Wu. 2025. Which Agent Causes Task Failures and When? On Automated Failure Attribution of LLM Multi-Agent Systems. In Forty-second International Conference on Machine Learning, ICML 2025, Vancouver, BC, Canada, July 13-19, 2025 (Proceedings of Machine Learning Research, Vol. 267) , Aarti Singh, Maryam Fazel, Daniel Hsu, Simon Lacoste-Julien, Felix Berkenkamp, Tegan Maharaj, Kiri Wagstaff, and Jerry Zhu (Eds.). PMLR / OpenReview.net. https://proceedings.mlr.press/v267/zhang25cq.html [63] Xinkui Zhao, Sai Liu, Yifan Zhang, Qingyu Ma, Guanjie Cheng, Naibo Wang, and Chang Liu. 2026. ProMAS: Proactive Error Forecasting for Multi-Agent Systems Using Markov Transition Dynamics. arXiv preprint arXiv:2603.20260 (2026). doi:10.48550/arXiv.2603.20260 [64] Chenyang Zhu, Spencer Hong, Jingyu Wu, Kushal Chawla, Yuhui Tang, Youbing Yin, Nathan Wolfe, Erin Babinsky, and Daben Liu. 2026. RAFFLES: Reasoning-based attribution of faults for LLM systems. In Proceedings of the 19th Conference of the European Chapter of the Association for Computational Linguistics (Volume 1: Long Papers) . 7659–7688. [65] Chenyang Zhu, Jiayu Yao, Kushal Chawla, Youbing Yin, Nathan Wolfe, Pengshan Cai, Jingyu Wu, Spencer Hong, Sangwoo Cho, Shi-Xiong Zhang, Daben Liu, Sambit Sahu, and Erin Babinsky. 2026. SAFARI: Scaling Long Horizon Agentic Fault Attribution via Active Investigation. CoRR abs/2606.24626 (2026). arXiv:2606.24626 doi:10.48550/ARXIV. 2606.24626 [66] Derui Zhu, Jinfu Chen, Weiyi Shang, Xuebing Zhou, Jens Grossklags, and Ahmed E Hassan. 2021. DeepMemory: Model-based memorization analysis of deep neural language models. In 2021 36th IEEE/ACM International Conference on Automated Software Engineering (ASE) . IEEE, 1003–1015. , Vol. 1, No. 1, Article . Publication date: December 2026. 28 Ranjun Peng, Xuan Xie, and Zhijie Wang 
+
+[67] Taiyu Zhu, Yifan Wu, Weilin Jin, Ying Li, and Gang Huang. 2026. StepFinder: A temporal semantic framework for failure attribution in multi-agent systems. In Proceedings of the 32nd ACM SIGKDD Conference on Knowledge Discovery and Data Mining V. 2 . 6946–6957. , Vol. 1, No. 1, Article . Publication date: December 2026.
