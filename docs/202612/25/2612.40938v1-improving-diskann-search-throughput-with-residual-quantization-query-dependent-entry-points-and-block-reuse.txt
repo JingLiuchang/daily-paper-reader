@@ -1,0 +1,593 @@
+Title: Improving DiskANN Search Throughput with Residual Quantization, Query-Dependent Entry Points, and Block Reuse
+
+URL Source: https://arxiv.org/pdf/2612.40938v1
+
+Published Time: Fri, 25 Dec 2026 03:12:48 GMT
+
+Number of Pages: 29
+
+Markdown Content:
+Article 
+
+# Improving DiskANN Search Throughput with Residual Quantization, Query-Dependent Entry Points, and Block Reuse 
+
+Denis Zubarev 1 , Dmitry Devyatkin 1, * , Sergey Volkov 1 Alexander Naumchev 2 and Ilya Sochenkov 1,3,4      
+
+> 1Federal Research Center “Computer Science and Control” of the Russian Academy of Sciences, 44-2, Vavilova st., Moscow, 119333, Russia; dzubarev@frccsc.ru (D.Z.); ddevyatkin@frccsc.ru (D.D.); svolkov@frccsc.ru (S.V.); isochenkov@frccsc.ru (I.S.)
+> 2Novosibirsk State University, ul. Pirogova 1, Novosibirsk 630090, Russia; a.naumchev@g.nsu.ru
+> 3Lomonosov Moscow State University, GSP-1 Leninskie Gory, Moscow, 119991, Russia; isochenkov@frccsc.ru
+> 4Institute for Information Transmission Problems of the Russian Academy of Sciences (Kharkevich Institute), 19 build.1, Bolshoi Karetny per., Moscow, 127051, Russia; isochenkov@frccsc.ru
+> *Correspondence: ddevyatkin@frccsc.ru;
+
+Abstract 
+
+DiskANN enables approximate nearest neighbor search on datasets that exceed main memory capacity by storing the search graph on disk. We present a set of complementary extensions to DiskANN to improve search throughput, with a focus on offline batch processing. We combine residual quantization, which improves candidate distance estimates without increasing the per-vector code size, with query-dependent entry points that allow search to bypass the initial traversal from a medoid. We also implement locality-aware block placement and two strategies for reusing retrieved nodes: query-local caching and immediate neighborhood expansion. We add support for larger blocks and additional lightweight on-disk vector codecs to fit more nodes per block and increase opportunities for reuse. We integrate asynchronous I/O into the search loop to help offset the additional computational cost by overlapping traversal with disk reads. We evaluate combined configurations against corresponding DiskANN baselines on four datasets containing up to one billion vectors, using graphs constructed with Vamana and CAGRA. Even with the original disk layout, the enhanced traversal configuration reduces logical reads per query by approximately 15–44%. At dataset-specific recall@10 targets, the selected configurations achieve 1.45–3.11x the throughput of their baselines on Vamana-built graphs and 1.56–3.63x on CAGRA-built graphs. We publicly release our implementation, benchmark framework, configurations, and experimental results. 
+
+Keywords: approximate nearest neighbor search; DiskANN; graph-based vector search; residual quantization; GPU acceleration; query-dependent entry-point selection; locality-aware block access; asynchronous I/O; solid-state drives; billion-scale vector retrieval 
+
+## 1. Introduction 
+
+Approximate nearest neighbor search has become one of the most important components of modern artificial intelligence systems. This technology is used everywhere: from internet search engines, which must process trillions of documents, to recommendation systems that find similar products or content for millions of users. With the emergence of large-scale language models and retrieval-augmented generation (RAG) search systems in recent years, the need for efficient vector search has grown to unprecedented proportions. The advent of the DiskANN algorithm made it possible to overcome one common limitation of classical nearest neighbor search algorithms: they assume that the entire index can fit in the computer’s RAM [1]. This works well for relatively small datasets containing tens or hundreds of millions of vectors. But when dealing with billions or trillions of data points, the memory requirements become arXiv:2612.40938v1 [cs.DB] 24 Dec 2026 2 of 29 
+
+difficult to achieve. DiskANN uses a hybrid approach, storing compressed vectors in memory and the full index on inexpensive solid-state drives. DiskANN is organized using a multi-tiered storage principle. The computer’s RAM, which is extremely fast, stores compressed versions of all data vectors. Compression occurs using a method called product quantization [2]. The solid-state drive, which is slower than RAM but much cheaper and can store hundreds of times more data, stores the original vectors. It stores uncompressed full versions of all vectors and, more importantly, a graph that describes the neighborhoods between all these vectors. This graph is central to DiskANN’s disk-based strategy. The graph can handle very large datasets because it doesn’t need to be entirely stored in RAM during or after construction. The graph is constructed as follows: 1. Random initialization. Each data point (vector) is represented as a node in the graph. In the original Vamana algorithm, these nodes are initially connected to randomly selected neighbors, forming a sparse directed graph. 2. The graph is subjected to an optimization process to make it more efficient for searching: (a) Neighbor search. For each node, the algorithm uses its vector as a query and iteratively traverses the current graph to collect candidate neighbors. (b) Edge pruning. Vamana selects outgoing edges from these candidates, pruning redundant connections based on distances while retaining both local and longer-range connections useful for navigation. (c) Reverse edges. The node is added to each selected neighbor’s set of out-neighbors, which is pruned again if necessary. The parameter R bounds each node’s final out-degree, LB controls the search queue capacity during construction, and α controls the pruning criterion. Once the index has been built (Vamana graph on disk and PQ codes in memory), DiskANN performs an ANN search as follows (Figure 1): 1. Query and entry point. A query vector is specified to search for nearest neighbors. DiskANN starts from the selected entry point (starter) in the Vamana graph. This is often a node located near the global centroid (the average of all vectors). 2. Candidate expansion. Starting from the entry point, DiskANN maintains a bounded search queue ordered by approximate query distances computed using in-memory PQ codes. At each iteration, it selects the closest unexpanded candidates and retrieves their neighborhoods and original vectors from SSD. 3. Neighbor search. Newly discovered neighbors are inserted into the search queue, retaining the most promising candidates. Expanded nodes are marked as processed, and their on-disk-vector distances to the query are recorded for final ranking. 4. Termination and ranking. Expansion continues until the search queue contains no unexpanded nodes. The expanded nodes are then ranked by their on-disk-vector distances, and the requested number of nearest neighbors is returned. We extend the C++ implementation of DiskANN to improve throughput for offline batch search. Our main evaluation compares combinations of extensions at a common recall@10 target for each dataset rather than isolating the effect of every optimization. Selected additional comparisons and pre-liminary experiments explain the design choices and illustrate their trade-offs. Our main contributions are: • Traversal guidance. We use residual quantization (RQ) to rank candidates within the same per-vector code budget as the baseline. To bypass the initial traversal from a medoid, we initialize the search queue with nodes assigned to several centroids near the query. For each centroid, our assignment algorithm favors nearby nodes with little overlap among their graph neighborhoods. Batched query preparation makes the additional computation practical using optimized matrix multiplication on either a CPU or a GPU. Graph traversal remains on the CPU. 3 of 29 Entry point (Starter) 
+
+> Query vector
+> Candidates to check neighbors
+> Selected nodes to check neighbors
+
+Figure 1. Illustration of the DiskANN search algorithm. 
+
+• Locality-aware block access. We group graph neighbors into disk blocks and implement two ways to reuse the additional nodes retrieved by each read: cache them for later use within the query or immediately expand the neighborhoods of promising nodes. We add support for larger blocks and additional lightweight on-disk vector codecs to fit more nodes per block. We integrate asynchronous I/O into the search loop so that workers can process retrieved nodes while other reads remain outstanding. • Experimental evaluation. On four datasets with up to one billion vectors, we compare each enhanced configuration with a DiskANN baseline using the same graph. Even with the original disk layout, the combination of RQ, query-dependent entry points, batched preparation, and asynchronous I/O reduces logical reads per query by approximately 15–44%. At 40 workers and beam width 2, the largest gains occur on text2image, where mean throughput reaches 3.11 × the baseline on Vamana-built graphs and 3.63 × on CAGRA-built graphs. We release our modified C++ implementation as a standalone repository, together with the benchmark framework, experiment configurations, and detailed results. We measure offline throughput: the queries are available before search begins, so workers need not wait for requests to arrive. The same approach supports online processing by dynamically batching independently arriving queries, although our benchmarks do not include batch-formation latency. Section 3 describes the search pipeline, including residual quantization, query-dependent entry points, locality-aware block layout and reuse, and asynchronous I/O. Section 4 specifies the datasets, hardware, graph construction, search configurations, and measurement protocol. Sections 5.1–5.4 examine traversal guidance and block reuse, then report the throughput gains of the combined configurations over the DiskANN baselines on both graph builders. Section 5.5 examines asynchronous I/O and search concurrency, and Sections 5.6–5.7 cover SSD variability and index construction costs. 4 of 29 
+
+The appendices provide additional dataset and hardware details and report preliminary experiments on graph construction, quantization, and entry-point selection. 
+
+## 2. Related Work 
+
+DiskANN [1] supports large-scale approximate nearest neighbor search by storing compressed vectors in memory and full vectors with graph adjacency lists on SSD. Its extensions address sev-eral practical requirements. FreshDiskANN [3] supports streaming updates, OOD-DiskANN [4] improves search for out-of-distribution queries, and Filtered-DiskANN [5] supports attribute filters. IP-DiskANN [6] updates the graph in place without batch deletion consolidation. DistributedANN [7] distributes a single logical graph across multiple machines. LM-DiskANN [8] and AiSAQ [9] reduce memory requirements by moving compressed vectors to SSD. Our work focuses on a different goal: improving single-node search throughput at matched recall. Entry points and disk layout. DiskANN++ [10] combines query-dependent entry points, graph reordering, and asynchronous page search. It selects representative base vectors near cluster centroids and chooses the representative closest to each query. Starling [11] uses a sampled in-memory graph to find entry points. It also places graph neighbors in the same disk block and processes multiple points from each block. These studies show that both entry-point selection and block-level processing can reduce disk access. More recent methods further improve disk layout. MARGO [12] gives priority to graph edges that are important for monotonic search paths. PageANN [13] introduces page-aligned graph nodes, so its changes go beyond reordering individual records. GPS [14] caches adjacency lists and stores neighbors’ adjacency lists together with each vector. VeloANN [15] combines affinity-based placement, compressed variable-size records, record-level buffering, and cache-aware search. The November 2026 HyperPage preprint [16] uses logged search traces to learn a disk layout for a given cache budget. It also distinguishes two cases. With buffered reads, the layout can reduce I/O without changing the search path. With page search, the layout can also change which points the search visits. Our work makes a related distinction between caching block points for later expansion and expanding them immediately. We also study larger logical blocks and the additional computation needed to process their contents. GPU acceleration and quantization. GGNN [17] uses GPUs for graph construction and search. BANG [18] supports billion-scale datasets by keeping compressed vectors on the GPU and fetching graph neighborhoods from host memory. It therefore differs from systems that traverse a graph stored on SSD. FlashANNS [19], introduced in 2025 and revised in 2026, performs graph-search computation on the GPU. It overlaps computation with SSD access through a dependency-relaxed asynchronous pipeline. It also adapts SSD access and graph degree to the hardware. Our implementation keeps the per-vector codes and graph traversal on the CPU. A GPU can optionally prepare batches of queries. Recent studies also examine how quantization interacts with search. The November 2026 Ginger preprint [20] combines nested low-bit quantization, SIMD graph navigation, and higher-precision re-ranking. However, it targets in-memory search rather than SSD access. The October 2026 RaBitQ-SSD preprint [21] splits quantized codes between DRAM and SSD. It uses probabilistic pruning and asynchronous reads in an IVF-based architecture. The November 2026 TriVS preprint [22] uses progressively refined in-memory codes to filter candidates before reading exact vectors from disk. It avoids disk-based vector-graph traversal. These methods provide relevant alternatives, but they are not direct extensions of DiskANN. Our work retains disk-based graph traversal and studies whether more accurate RQ distances reduce I/O enough to justify their additional computational cost. 5 of 29 
+
+Asynchronous I/O and data reuse. PipeANN [23] overlaps computation and I/O across search steps and adapts search width. FlashANNS [19] overlaps SSD access with GPU computation, while VeloANN [15] uses query corou-tines with asynchronous I/O. Our implementation uses io_uring . It processes completed reads and submits reads for newly discovered candidates while earlier requests remain outstanding. Thus, asynchronous execution is part of our implementation, rather than a new principle introduced by this work. The October 2026 CoWalk preprint [24] shares page reads across semantically related queries. Each query can also evaluate vectors fetched for other queries in the batch. In contrast, our block reuse operates within each query. Our GPU batching does not require related queries. Positioning of this work. Previous studies already combine several I/O optimizations. In particular, OctopusANN [25] evaluates memory layout, disk layout, and search scheduling. It also studies interactions between page shuffle and page search. We instead evaluate configurations that combine RQ-guided traversal, query-dependent entry points, and block reuse in a search pipeline. We prepare RQ lookup tables and select centroids on the GPU, while graph traversal remains on the CPU. For each centroid, we select multiple starters by considering both vector distance and graph-neighborhood overlap. At search time, several nearby centroids contribute starters. For disk access, we compare caching block points for later use with immediate expansion controlled by a queue-dependent distance filter. We study these policies together with locality-aware placement and larger logical blocks. We compare the resulting configurations with the corresponding DiskANN baselines at a common recall target for each dataset. This work is not intended as a claim of superiority over individual competitor systems such as DiskANN++, Starling, MARGO, etc. Those systems each introduce a specific architectural change and are evaluated under their own hardware, storage, and workload assumptions. 
+
+## 3. Methods 
+
+3.1. Residual quantization for graph traversal 
+
+We use residual quantization (RQ) for the in-memory codes that guide graph traversal. Unlike product quantization (PQ), which concatenates codewords from disjoint subvectors, RQ represents a vector as a sum of full-dimensional codewords. Our implementation uses 8-bit codebook indices and one additional byte for the quantized norm. We selected RQ based on preliminary experiments with the Faiss implementations of PQ, RQ, local search quantization (LSQ), and their product variants (PRQ and PLSQ). RQ achieved among the highest recall values in these experiments, while LSQ incurred substantially higher training and encoding costs. The product variants reduced computational cost but generally provided lower recall than RQ. Detailed configurations and results are given in Appendix C.2. At comparable recall@10, RQ required fewer disk reads per query than PQ in eight of the nine tested combinations of dataset and code size, but unbatched CPU RQ had lower throughput than plain PQ in four of the nine comparisons (Table A22). At those same operating points, batched RQ with unpacked codes surpassed plain PQ in three of the four cases (Table A23). For M 8-bit codebook indices and vector dimension d, RQ stores 256 dM codebook components, compared with 256 d for PQ. Preparing an RQ lookup table requires inner products with 256 M full-dimensional codewords. Stacking B queries as rows turns the lookup-table calculation into one dense matrix multiplication (GEMM) between the query matrix and the transposed codebook matrix. An optimized CPU or GPU GEMM can compute the same tables. In the main experiments we use the GPU for this step (Fig. 2) and keep the codebook resident there across batches. We unpack the Faiss codebook indices and quantized norms into separate uint8_t arrays before search. These arrays 6 of 29 Query batch QB × d
+
+RQ codebooks 
+
+M K × d (resident) Lookup tables 
+
+⟨q, c m,k ⟩
+
+B × M K 
+
+> GEMM
+
+GPU 
+
+Search workers (graph traversal) Node codes i1, . . . , i M
+
++ quantized norm 
+
+∥q∥2 + ∥ˆx∥2 − 2 ∑Mm=1 ⟨q, c m,i m ⟩
+
+> queue
+
+CPU  
+
+> Figure 2. Illustration of batched RQ distance computation on the GPU and CPU.
+
+remain resident in CPU memory for direct access during traversal. A GPU is optional at search time: the CPU path can use an optimized BLAS implementation, including AVX-512 GEMM kernels on supported hardware. Lookup-table preparation and CPU graph traversal run in parallel: prepared queries and their lookup tables are placed in a queue consumed by search workers. During traversal, workers approximate squared L2 distances using the in-memory RQ codes and lookup tables. For a query q and reconstructed vector ˆ x, the squared L2 distance is 
+
+∥q − ˆx∥2 = ∥q∥2 + ∥ ˆx∥2 − 2⟨q, ˆ x⟩.Summing the table entries selected by a node’s codes yields the inner-product term ⟨q, ˆ x⟩. The squared norm ∥ ˆx∥2 is approximated using the quantized norm stored with the codes. 
+
+3.2. Query-dependent selection of entry points 
+
+DiskANN normally starts graph search from a medoid (or the closest of several medoids). We instead choose base points near each query as entry points (starters). Starting in a promising region avoids the need to traverse there from a potentially distant medoid and can reduce the number of nodes read from disk (Fig. 3). The method is summarized in Algorithm 1. At training time, we create Cn centroids from the supplied training data, and each centroid receives up to Cr starters, by default R (the graph out-degree bound). The assignment is described in Algorithm 2. At search time, batched search performs a brute-force k-nearest neighbor ( k-NN) search using squared L2 distances against the centroids and selects Ck of them (by default 3). The centroids are stored separately from the disk index and loaded into memory on the device used for batch preparation. The selected centroids contribute at most 
+
+Ck · Cr starter IDs before deduplication. The IDs are ranked using the same approximate distance computation as during graph traversal, and the bounded search queue keeps at most L of them. The assignment algorithm (Algorithm 2) selects starters near each centroid while penalizing overlap among their graph neighborhoods. It splits base points into batches to handle large datasets. The base data is split into contiguous batches, targeting at most 8 GiB of input vectors per batch, with at least min_assigned_batches batches (default 4). At most max_assigned_batches batches are processed (default 20). If the required batch count exceeds this cap, the remaining suffix of the base data is not considered. For each centroid in each processed batch, we retrieve max_cands nearest points (default 512) and retain an interim pool of Cr · interim_cnt_factor points (factor defaults to 2): roughly half are the closest candidates, and the rest are sampled at regular rank intervals from the remaining candidates. The interim pools from all batches are then combined. The seed is the closest of the first interim candidates from each processed batch. Candidates are added greedily using a weighted score that combines centroid distance with overlap with the selected starters’ graph 7 of 29 
+
+Algorithm 1 Training and search with query-dependent starters 
+
+Require: training vectors T; base vectors X and graph G; query batch Q; parameters Cn , Cr , Ck , L
+
+Ensure: graph search results for every q ∈ QTraining (offline)  
+
+> 1:
+
+C ← Cn centroids clustered from T 
+
+> 2:
+
+Sc ← ASSIGN STARTERS (c) for every c ∈ C ▷ Algorithm 2 
+
+Search (per query batch)  
+
+> 3:
+
+N(q) ← Ck nearest centroids of q, for all q ∈ Q ▷ batched, on GPU  
+
+> 4:
+
+for all q ∈ Q do  
+
+> 5:
+
+S ←⋃︁ c∈N(q) Sc 
+
+> 6:
+
+initialize the search queue of q with at most L points of S closest to q 
+
+> 7:
+
+run graph search for q from this queue  
+
+> 8:
+
+end for Algorithm 2 Graph-aware starters assignment 
+
+Require: base vectors X and graph G; centroid c; parameter Cr 
+
+Ensure: starter set Sc with |Sc| ≤ Cr  
+
+> 1:
+
+P ← candidate pool: points of X nearest to c and points sampled at larger ranks  
+
+> 2:
+
+Sc ← { the candidate in P closest to c} 
+
+> 3:
+
+while |Sc| < Cr and some v ∈ P \ Sc has score (v) < 1 do  
+
+> 4:
+
+Sc ← Sc ∪ { arg min v∈P\Sc score (v)} 
+
+> 5:
+
+end while 
+
+score (v) is defined in Equation 1. 
+
+neighborhoods. Lower scores are preferred. For a centroid c, let P be its combined candidate pool and Sc its current starter set. Let N+(u) denote the outgoing neighbors of u, and let fSc (u) count the starters s ∈ Sc for which u ∈ { s} ∪ N+(s). We normalize squared centroid distances over P before selection: ˜︁ 
+
+dc(v) = ∥v − c∥2 − dmin 
+
+dmax − dmin 
+
+, dmin = min  
+
+> u∈P
+
+∥u − c∥2, dmax = max  
+
+> u∈P
+
+∥u − c∥2.The graph-overlap term and combined score are 
+
+g(v, Sc) = fSc (v)
+
+|Sc| + ∑u∈N+ (v) fSc (u)
+
+∑u∈N+ (v) max (1, fSc (u)) ,score (v) = wd˜︁ dc(v) + wg g(v, Sc).(1) The first term of g penalizes candidates in proportion to the fraction of selected starters covering them, and the second measures overlap between the candidate’s and the starters’ neighborhoods. The default weights are wd = wg = 0.5. Appendix C.3 compares query-dependent starters with the medoid baseline, focusing on disk reads at comparable recall. 
+
+3.3. Changing block size and improving node locality on disk 
+
+DiskANN uses 4 KiB pages (blocks) by default. In the combined graph/vector layout used in these experiments, each block stores node records containing a vector and its neighbors. The number of nodes per block mainly depends on the vector size and graph out-degree. For example, with R =64, a block holds approximately 10 points from the uint8_t bigann dataset, but only 1 point from the float32 768D dataset. Without block-point reuse, reading a block processes the requested node without retaining the other nodes for later use. The goal is to reduce disk reads by reusing data from blocks that have already been read. This requires a layout in which nodes that are close in the graph are stored in the same block. Fig. 4 illustrates this with two nodes per block: with the sequential layout 8 of 29 q1      
+
+> q2
+> q3
+> medoid base point selected centroid starter query expanded node search from starters search from medoid
+> Figure 3. Illustration of search from query-dependent starters.
+
+(none ), graph neighbors such as 0 and 4 are stored in different blocks and require two reads, whereas the nns-max layout described below places them in one block. Increasing the logical block size allows more neighboring nodes to fit in the same block. An 8 or 16 KiB read may therefore retrieve more points useful to the same query at a latency close to that of a 4 KiB read. A 4 KiB logical block can be smaller than an SSD’s internal NAND page (for example, 16 KiB), so a small host read may use only part of the data accessed internally. Larger reads could make better use of that data if the additional points are useful to the search. This is not a guarantee of better search performance: larger blocks also increase bytes transferred and the cost of processing their contents. Locality-aware block construction 
+
+nns-max : grow each block from a seed, maintaining a candidate set of unassigned outgoing neighbors of nodes already in that block. Each candidate u has a graph score equal to the sum of: 1. The number of outgoing neighbors of u already in the block. 2. The number of nodes in the block that list u as an outgoing neighbor. At each selection, recompute the first component and use incrementally maintained counts for the second. By default, choose the highest-scoring candidate, breaking ties by smaller point ID. If no candidates remain, take another unassigned seed. The algorithm is loosely based on the Starling paper. Workers build blocks in parallel and compete for unassigned points, so the layout can vary across runs. For bigann, we use geometric re-ranking of candidates (the optional L2 re-ranking step). First shortlist up to K candidates by graph score, then order that shortlist by squared L2 distance to the mean vector of the nodes currently in the block. We use K = 50 for 4 KiB blocks and 70 for 8 KiB blocks. Reusing blocks at search time DiskANN retrieves node records through block-aligned logical reads. A logical read fetches one block, or multiple contiguous blocks when a node record does not fit in one. In the combined graph/vector layout, reading one requested node also loads the vectors and neighbor lists of the other nodes in its block. There are two ways to reuse them. 
+
+Query-local cache of block points for later expansion. Other nodes from each fetched block are copied into a query-local cache, including their vector and neighbor lists. If graph traversal later selects that node for expansion, its data can be read from the cache instead of issuing another disk read. This mode 9 of 29 04 1526 37
+
+## graph 
+
+## none 0 1 2 3 4 5 6 7
+
+## nns-max 0 4 1 5 2 6 3 7
+
+## disk blocks  
+
+> Figure 4. Illustration of node locality in disk blocks.
+
+preserves queue-driven traversal while reducing I/O. Each worker’s cache holds up to 3,000 nodes. Once full, it admits no new nodes and evicts none. It is cleared between queries. Cached vectors also participate in final re-ranking. This additional re-ranking can improve recall without extra disk reads, at the cost of more distance calculations. 
+
+Process block points immediately. Instead of retaining additional block points for possible later use, search processes them as soon as their block is read, even if ordinary traversal would not select them. Each eligible, unexpanded point participates in final re-ranking using its on-disk vector. If the point passes the distance filter described below, search also expands its neighbor list: newly discovered neighbors receive approximate distances from the in-memory compressed codes and compete in the search queue. This mode changes traversal rather than merely avoiding repeated reads. It can discover useful regions of the graph earlier and reduce I/O, but it also evaluates more vectors and neighbor lists per block. For a block containing N points with maximum out-degree R, expanding its additional points can require up to (N − 1) · R approximate distance calculations before accounting for already visited neighbors. With many points per block, this work can become a bottleneck. We apply a distance filter to co-located points to reject less promising expansions before computing distances to their neighbors. bpm (block_points_distance_threshold_multiplier ) limits expansion according to the current search queue. For a positive multiplier bpm , once the queue contains L entries, a block point is expanded only if 
+
+ddisk ≤ bpm · dtail ,where ddisk is its squared L2 query distance computed from the on-disk vector and dtail is the largest approximate squared L2 distance in the current search queue. The two distances come from different representations: ddisk uses the original on-disk vector (or its decoded, lightly compressed representa-tion), whereas dtail uses the in-memory compressed search codes. A multiplier above 1 leaves room for approximation error, reducing the risk of rejecting a useful point simply because these estimates disagree. A typical experimental setting is bpm = 1.25. 
+
+3.4. Asynchronous I/O implementation 
+
+Our enhanced search uses Linux io_uring for asynchronous disk reads. In the synchronous baseline, a search worker submits a batch of reads and waits for the entire batch before processing the retrieved nodes. The asynchronous implementation processes completed reads while other requests remain outstanding. Expanding the retrieved neighborhoods can discover new candidates whose reads are submitted without waiting for the remaining requests from the earlier batch. This allows disk access to overlap with traversal work within a query. 
+
+## 4. Experimental setup 
+
+4.1. Datasets 
+
+The main experiments use four datasets: bigann (990M indexed vectors after reserving 10M for training, 128D, uint8), sent_enc (1B, 768D, float16), text2image (1B, 200D, float32), and qwen3_4k ( 140M, 4096D, float16). Since we lack the storage space for 1B 4096-dimensional vectors, we used 10 of 29  
+
+> Table 1. Dataset-specific search parameters.
+
+Dataset Target recall@10 Starter centroids RQ code Base OPQ code 
+
+sent_enc 90% 100100 RQ63x8 , 64 bytes 64 bytes qwen3_4k 95% 35000 RQ63x8 , 64 bytes 64 bytes text2image (t2i) 90% 100100 RQ63x8 , 64 bytes 64 bytes bigann 99% 100100 RQ23x8 , 24 bytes 24 bytes approximately 140 million qwen3_4k base vectors. Its storage size is comparable to 1B 768-dimensional sent_enc. Each main benchmark run uses 10,000 queries for bigann and 50,000 for each other dataset. Full dataset descriptions, preprocessing and statistics are given in Appendix A. 
+
+4.2. Search hardware and storage 
+
+Search machine All search measurements were made on the same machine: an AMD Ryzen Threadripper 1920X 12-Core Processor (12C/24T), 125.7 GiB RAM and an NVIDIA GeForce RTX 3080 (12 GiB). Disk and filesystem The search index was on a Netac NVMe SSD 4 TB (3.6 TiB) with XFS. To interleave 4 and 8 KiB runs, we used separate XFS partitions with the corresponding block sizes, formatting the 8 KiB partition with -b size=8192 . The system used Debian kernel package 6.12.105-1 , x86-64. DiskANN opens the index with O_DIRECT and also drops the index file’s OS page cache before each run. Build hardware and preliminary filesystem experiments are described in Appendix B. 
+
+4.3. Graph construction and search parameters 
+
+Search parameters The main comparisons use one recall@10 target per dataset, shared by both graph builders and all search variants (Table 1). The targets define operating points for comparing search variants within a dataset. The main comparisons use the following search settings: • Beam width ( sw , -W ) = 2; 40 search workers ( -T 40 ). • DiskANN’s shared DRAM cache of frequently visited graph nodes [1] is disabled for all con-figurations ( –num_nodes_to_cache 0 ). This cache is separate from the query-local block reuse described in Section 3.3.0.2. • Query batch size: 1 for the OPQ variants, 64 for the RQ variants. The RQ runs use GPU batch preparation. • Starter centroids selected per query: Ck = 3 ( starters_topk ) for the RQ variants. • We vary L in steps of 10 to reach the target recall. Achieved recall need not be identical across configurations. • For immediate expansion, bpm (Section 3.3.0.2) is 1.25 for sent_enc. For bigann, it is 1.5 for Vamana and 1.35 for CAGRA. For text2image, both graph types use 1.25 with uncompressed 4 KiB blocks and 1.1 otherwise. The filter is disabled for qwen3_4k. Training parameters Table 1 lists the dataset-specific parameters. Starter centroids is the number of centroids Cn used to select query-dependent starters (Section 3.2). RQ code gives the Faiss notation of the residual quantizer used by the enhanced variants: RQ Mxb denotes M codebooks with b-bit indices, so RQ63x8 occupies 63 bytes, plus one byte for the quantized norm. Base OPQ code is the code size of optimized product quantization (OPQ), the product quantizer with a learned rotation that compresses the in-memory search vectors in base .11 of 29  
+
+> Table 2. Dataset-specific graph construction parameters.
+
+CAGRA Vamana Dataset pq_dim nprobes Partitions Partitions 
+
+sent_enc 192 100 20 9qwen3_4k 256 48 18 5text2image 100 100 20 6bigann 128 100 20 1                         
+
+> Table 3. Experiment method families.
+> Method In-memory codes Entry points Block layout / reuse I/O mode
+> base OPQ Medoids Original / none Synchronous
+> rqstarters RQ Query-dependent Original / none Asynchronous
+> full RQ Query-dependent Locality-aware / query-local cache Asynchronous
+> pqblockdist OPQ Medoids Locality-aware / immediate expansion Asynchronous
+> rqblockdist RQ Query-dependent Locality-aware / immediate expansion Asynchronous
+
+OPQ and RQ are trained on 500100 vectors. Starter centroids use spherical k-means for sent_enc and ordinary k-means otherwise. Starter assignment uses max_assigned_batches = 200. Graph construction parameters Final graph out-degree is bounded by R = 64 for both indexes. Vamana uses build list size LB = 600, pruning parameter α = 1.2 and graph_max_candidates_size 750 . Vamana uses k-means partitions, except for bigann, which is built monolithically. CAGRA uses balanced k-means partitioning and IVF-PQ ( cagra_build_type ivfpq for k-NN graph building, intermediate graph out-degree 80, pq_bits 
+
+8), with the dataset-specific settings given in Table 2. For both partitioned builds, each point is assigned to two partitions; their graphs are built independently with out-degree bound ⌊2R/3 ⌋ = 42 and then merged into a single graph. Search parameter selection Parameters were selected empirically by grid search. We tried several bpm values in preliminary runs and fixed the settings listed above before the main campaigns. We use T=40 and sw=2 for both 
+
+base and the enhanced methods. These parameters were selected for the synchronous base method: 40 workers keep the SSD busy while a narrow beam width limits each worker’s blocking read batch. We retain the selected worker count and beam width rather than tune each method separately (see Section 5.5.0.2). 
+
+4.4. Experiment variants 
+
+Table 3 summarizes the method families. The base configuration uses 4 KiB blocks and uncom-pressed on-disk vectors. Block size and on-disk codec are specified by the suffixes. Block-size suffixes 
+
+*4k and *8k denote 4 and 8 KiB logical blocks, respectively. For example, full and full4k both denote 4 KiB variants. Filesystem details are given in Section 4.2. On-disk vector codecs DiskANN already supports on-disk PQ to reduce the SSD footprint. Our implementation supports selected Faiss codecs (SQ, EDEN, RaBitQ) for on-disk vectors. It is used as a complement to block reuse. The suffixes _disksqfp16 and _diskeden7 denote variants that lightly compress the original vectors stored on disk. These vectors are used for re-ranking and for the distance filter during immediate 12 of 29 
+
+expansion. Compression can slightly worsen re-ranking quality, so a larger L may be needed to recover the target recall. The codec and its effect on block packing depend on the dataset. We use Faiss implementations with these factory strings: • sent_enc ( *_diskeden7 ): Eden with RR,EDEN7BIASED . It doubles the number of points per block in these runs. 7 is the number of bits per component. RR is a random rotation transform. The 
+
+BIASED variant was selected because it performed better empirically. • qwen3_4k ( *_diskeden7 ): Eden with HR,EDEN7 , where HR is a randomized Hadamard rotation. A point fits in one 4 KiB block instead of three; two fit in an 8 KiB block. We therefore test block reuse with 8 KiB blocks on this dataset. • text2image ( *_disksqfp16 ): half-precision scalar quantization with SQfp16 , combined with im-mediate expansion. 
+
+4.5. Measurement methodology 
+
+We call a group of configurations tested together a benchmark campaign. Within each execution, we interleaved runs across configurations rather than completing all runs of one configuration first. For each dataset and graph builder, we executed the campaign comparing base with the selected configuration on three separate occasions. For bigann and qwen3_4k, a single campaign per graph builder included all main configurations, including both block sizes. For sent_enc and text2image, the full set of indexes for each graph did not fit on the SSD at once. We therefore evaluated the components in three campaigns for sent_enc and two for text2image. We then held the chosen search parameters fixed and ran additional campaigns interleaving base with compressed immediate expansion: 4 KiB for sent_enc and both 4 and 8 KiB for text2image. Tables 8 and 9 use only runs in which the baseline and selected configuration were directly interleaved. We pool successful runs of each configuration across executions of the same campaign, weighting each run equally. Section 5.6 reports execution means and run counts. Build steps and their outputs are cached and reused whenever their inputs and parameters match. Thus, when comparing search methods for a given dataset and graph configuration, the same graph is used. Trained codecs, starter centroids and assignments, and other compatible artifacts are reused as well. 
+
+4.6. Metrics 
+
+For each configuration, we report recall@10, throughput, and diagnostics for search and I/O: • Mean QPS is the arithmetic mean of per-run QPS. For each run, QPS is the number of queries divided by the wall-clock time of the entire search pipeline, including GPU batch precomputation, starter-centroid selection, CPU/GPU data transfers and worker queueing. One-time setup before the timed search is excluded. QPS stddev is the sample standard deviation of per-run QPS, measuring run-to-run variability. • Mean query processing time (mean QPT) is the mean elapsed time from the start to the end of a worker’s search for one query, including I/O waits, but excludes batch preparation. Batch preparation time is reported in (Table 4). • Logical reads/q is the number of read operations requested by the DiskANN algorithm per query. Each logical read retrieves one or more blocks. Logical KiB/q is the total number of bytes requested by DiskANN per query, divided by 1024. • Cache hits/q counts queue selections served from retained block data per query (full family), plus selections skipped because immediate expansion has already expanded their neighborhoods. • Approximate distance computations count evaluations using the in-memory search codes. CPU time per query is process CPU time summed across threads and divided by the query count. • I/O wait is worker wall time spent waiting for graph-read completions per query. 13 of 29 
+
+## 5. Results 
+
+To verify that the speedups hold across graph-building methods, we evaluate them on Vamana-and CAGRA-built graphs, selected from the variants compared in Appendix C.1. We start with the traversal-guidance configuration, then examine variants that add block reuse or change how nodes are packed on disk. We report the throughput of the combined configurations and follow up with comparisons of I/O mode and search concurrency. The metrics are defined in Section 4.6. 
+
+5.1. Residual quantization and query-dependent entry points 
+
+The rqstarters configuration uses RQ codes, query-dependent entry points, batched preparation, and asynchronous I/O, while retaining the original disk layout. Table 4 compares this configura-tion with base , which uses OPQ, medoids, and synchronous I/O. Section 5.5 compares I/O modes separately for selected configurations. Relative to base , rqstarters reduces logical reads/query by approximately 15–44% and improves mean throughput by 1.24–1.87 × across the eight dataset/graph combinations. The largest read reductions occur on text2image. Its CAGRA rqstarters run reaches 91.088% recall, exceeding the 90% target by more than one percentage point.             
+
+> Table 4. Traversal guidance versus the interleaved baseline. Except for base QPS and speedup, metrics refer to
+> rqstarters . On Vamana text2image only executions 2 and 3 are used.
+> Dataset Graph LRecall@10 (%)
+> base
+> QPS
+> rqstarters
+> QPS Speedup Logical reads/q Prep. / search (ms/q)
+> sent_enc Vamana 540 90.091 303.2 376.7
+
+± 12.6 1.24 × 545.4 0.085 / 106.2 sent_enc CAGRA 500 90.155 311.8 393.3 ± 21.3 1.26 × 506.5 0.084 / 101.9 qwen3_4k Vamana 210 95.030 558.1 739.6 ± 49.4 1.33 × 214.0 0.125 / 54.3 qwen3_4k CAGRA 130 95.067 712.4 1107.3 ± 101.9 1.55 × 135.1 0.125 / 36.4 text2image Vamana 590 90.139 176.9 330.5 ± 20.3 1.87 × 597.2 0.050 / 121.4 text2image CAGRA 650 91.088 163.7 297.5 ± 17.2 1.82 × 657.3 0.049 / 134.8 bigann Vamana 440 99.014 286.2 407.0 ± 46.4 1.42 × 441.5 0.027 / 99.2 bigann CAGRA 460 99.012 265.7 378.5 ± 41.0 1.42 × 463.0 0.027 / 106.6 For rqstarters , preparing a batch of 64 queries takes approximately 1.7–8.0 ms, including lookup-table preparation, starter-centroid selection, transfers and synchronization. Dividing by 64 gives the amortized preparation time of 27–125 μs/query reported in the final column alongside the mean query processing time of 36–135 ms. Preparation overlaps with CPU traversal and is included in QPS. Even at the highest throughput in Table 4 (1107.3 QPS on qwen3_4k, CAGRA), the pipeline completes 64 queries every 58 ms on average, while preparing the next 64 takes about 8.0 ms. Preparation therefore keeps pace with search at the tested batch size. 
+
+5.2. Locality-aware block access 
+
+Query-local caching versus immediate expansion For brevity, we show the detailed block-reuse and packing comparisons on CAGRA-built graphs. Table 5 holds block size and on-disk representation fixed within each dataset group. Immediate expansion achieves the highest mean QPS in each group, although its advantage over caching is small on qwen3_4k. Compared with caching, it reduces reads/query and I/O-wait time while increasing approximate distance computations and CPU time/query. The largest gain over caching occurs on bigann, consistent with its denser block packing. With these configurations, blocks hold 2 points for sent_enc, 3 for text2image, 10 for bigann and 2 for qwen3_4k. More points per block offer more reuse opportunities and yield larger QPS gains in these results. However, bigann is also the only dataset for which we used L2 re-ranking during block construction (Section 3.3.0.1), because cache reuse was weak without it. We did not test L2 re-ranking on the other datasets. A larger L also generally makes search visit more blocks, increasing opportunities to cache or immediately expand co-located nodes. 14 of 29 
+
+Table 5. Block-reuse comparisons on CAGRA-built graphs. sent_enc, text2image and bigann use 4 KiB blocks and uncompressed on-disk vectors; qwen3_4k uses 8 KiB blocks and Eden7. We include rqstarters only where it was interleaved with both reuse modes.                                                                                                          
+
+> Dataset Experiment LQPS Logical reads/q Approx. distances/q CPU (ms/q) I/O wait (ms/q) Est. delay ( μs)
+> sent_enc full4k 500 411.7 ±22.3 484.8 32085 18.87 81.71 14.3 sent_enc rqblockdist4k 440 462.7 ±25.9 427.9 38593 21.68 67.62 19.3 text2image rqstarters 650 297.5 ±17.2 657.3 38839 21.00 118.17 12.5 text2image full 520 409.7 ±19.3 476.9 31191 18.35 82.57 16.6 text2image rqblockdist 450 464.0 ±27.5 417.5 53287 28.67 59.01 33.2 bigann rqstarters 460 378.5 ±41.0 463.0 27281 13.15 96.53 11.5 bigann full 440 482.5 ±56.2 354.2 26122 13.23 72.85 13.2 bigann rqblockdist 310 660.0 ±76.9 256.8 48594 17.40 44.74 32.4 qwen3_4k full8k_diskeden7 130 1309.8 ±131.0 125.4 8653 6.87 24.85 18.0 qwen3_4k rqblockdist8k_diskeden7 130 1324.1 ±144.0 125.2 13681 8.79 22.34 28.7
+
+Higher CPU time/query does not imply a throughput penalty: with asynchronous I/O, ap-proximate distance computations can overlap outstanding reads. For example, on CAGRA bigann, immediate expansion increases CPU time/query from 13.23 to 17.40 ms, but reduces worker I/O-wait time/query from 72.9 to 44.7 ms and raises mean QPS from 482.5 to 660.0. The table also reports esti-mated completion delay ( est_completion_delay_us ), defined as max (0, mean graph-request time −
+
+device read await ). Graph-request time runs from submission until the worker reaps completion. Device read await is the mean block-device read completion latency, including queueing ( r_await in 
+
+iostat ), measured across all reads on the monitored device. The estimate reflects additional request time, including delays in reaping completions while workers perform other tasks. For CAGRA qwen3_4k with compressed 8 KiB blocks, immediate expansion and caching require nearly identical reads/query (125.2 versus 125.4). The 1.1% difference in mean throughput (1324.1 versus 1309.8 QPS) is small relative to run-to-run variation. The target recall is already reached with a relatively small L, suggesting limited headroom for immediate expansion to shorten traversal further. With only two points per block, opportunities for additional reuse are also limited. Block size and on-disk compression determine how much reuse is possible, as examined next. Block packing for reuse Table 6 compares search throughput and disk reads per query across configurations with different block sizes and on-disk vector representations. The final column reports mean worker time per query for approximate distance computation, I/O wait, on-disk vector distance computation, and other work. Query-local preparation is omitted. On text2image, float32-to-float16 scalar quantization lets immediate expansion reuse more records per read without shrinking individual reads at a fixed block size. The codec has little impact on search quality and adds little distance-computation overhead. On qwen3_4k, Eden7 lets two records fit in an 8 KiB block in the locality-aware variants. It also has a distinct effect even without reuse: in the 4 KiB rqstarters comparison, each logical read fetches 4 KiB instead of 12 KiB because the compressed record fits in one block. That comparison measures the read-size effect on rqstarters , not the effect of compression on base .On sent_enc, denser packing does not guarantee a throughput gain. The clearest example is 8 KiB immediate expansion: Eden7 reduces reads/query and I/O-wait time (from 58.9 to 45.1 ms/query), but mean QPS remains almost unchanged (482.9 versus 480.1). On-disk vector distance computation increases from 0.11 to 5.90 ms/query, while approximate distance computation and other work together take an additional 8.2 ms/query. Estimated completion delay grows from 33.7 to 96.2 μs. Thus, the reduction in I/O wait is offset by additional computation, consistent with overhead from evaluating compressed on-disk vectors and processing more block points. Increasing block size from 4 to 8 KiB gives rqblockdist more co-located points to expand from each fetched block. These additional expansions allow the target recall to be reached at a lower tested 15 of 29 
+
+Table 6. Block size and compression on CAGRA-built graphs. For sent_enc and text2image, the 4 and 8 KiB rows come from separate component campaigns. For bigann and qwen3_4k, both sizes were interleaved.        
+
+> Dataset Experiment LQPS Logical reads/q Logical KiB/q Cache hits/q Mean worker time (ms/query) dist./IO/full/other
+> sent_enc rqblockdist4k 440 462.7
+
+± 25.9 427.9 1711.7 15.0 9.05 / 67.62 / 0.05 / 9.88 sent_enc rqblockdist4k_diskeden7 430 494.7 ± 20.5 390.0 1560.2 36.4 12.49 / 52.04 / 3.30 / 12.81 sent_enc rqblockdist8k 390 482.9 ± 45.5 354.8 2838.5 32.8 12.73 / 58.94 / 0.11 / 11.72 sent_enc rqblockdist8k_diskeden7 380 480.1 ± 42.9 327.5 2620.3 48.1 17.09 / 45.07 / 5.90 / 15.55 text2image rqblockdist 450 464.0 ± 27.5 417.5 1670.0 38.2 13.90 / 59.01 / 0.03 / 13.45 text2image rqblockdist_disksqfp16 410 543.0 ± 38.1 352.3 1409.1 62.2 10.89 / 51.10 / 0.18 / 11.78 text2image rqblockdist8k 390 515.6 ± 50.0 329.9 2639.0 64.4 11.68 / 55.08 / 0.05 / 11.44 text2image rqblockdist8k_disksqfp16 360 570.0 ± 53.2 287.1 2296.5 76.7 13.36 / 42.57 / 0.36 / 14.41 bigann rqblockdist 310 660.0 ± 76.9 256.8 1027.1 55.7 6.10 / 44.74 / 0.02 / 10.20 bigann rqblockdist8k 280 706.9 ± 71.7 218.4 1747.1 63.9 7.61 / 36.79 / 0.05 / 12.35 qwen3_4k rqstarters 130 1107.3 ± 101.9 135.1 1621.5 0.0 1.33 / 33.28 / 0.16 / 1.60 qwen3_4k rqstarters_diskeden7 140 1284.9 ± 126.8 145.0 580.0 0.0 1.54 / 26.75 / 1.42 / 1.61 qwen3_4k full8k_diskeden7 130 1309.8 ± 131.0 125.4 1003.1 9.0 1.53 / 24.85 / 2.39 / 1.96 qwen3_4k rqblockdist8k_diskeden7 130 1324.1 ± 144.0 125.2 1001.2 8.7 2.56 / 22.34 / 2.82 / 2.70 
+
+L on sent_enc, text2image and bigann. Reads/query decrease as more traversal work is served by each block and a smaller search queue is enough for the target recall. On CAGRA bigann, 8 KiB immediate expansion improves mean throughput by 7.1% over 4 KiB (706.9 versus 660.0 QPS) despite transferring more bytes per query. On Vamana bigann, the ordering reverses: 4 KiB reaches 501.0 QPS versus 473.2 for 8 KiB. On CAGRA qwen3_4k, compressed 8 KiB block reuse reaches 1309.8–1324.1 QPS, only slightly above the 1284.9 QPS of compressed 4 KiB rqstarters without reuse. 
+
+5.3. OPQ versus RQ with immediate block expansion 
+
+To test whether traversal guidance still helps when both methods immediately expand co-located nodes, we ran one supplementary interleaved campaign per dataset on CAGRA-built graphs. Within each pair, we fixed the block size, on-disk representation, distance filter and asynchronous I/O mode. We tuned L separately. 
+
+Table 7. Immediate expansion on CAGRA-built graphs. Paired values show pqblockdist → rqblockdist . Runs are per configuration. Speedup and the reduction in logical reads/query are relative to pqblockdist in the same campaign. 
+
+Dataset Block size / disk vectors Runs L Recall@10 (%) Mean QPS Speedup Reads/q reduction 
+
+sent_enc 4 KiB / Eden7 13 490 → 430 90.001 → 90.148 434.7 → 484.4 1.11 × 13.2% sent_enc 8 KiB / Eden7 13 440 → 380 90.066 → 90.008 449.9 → 488.9 1.09 × 14.0% qwen3_4k 8 KiB / Eden7 23 140 → 130 95.008 → 95.237 793.1 → 1471.5 1.86 × 12.7% text2image 4 KiB / SQfp16 13 750 → 410 90.010 → 90.146 277.0 → 519.2 1.87 × 46.0% text2image 8 KiB / SQfp16 13 640 → 360 90.055 → 90.167 321.8 → 551.0 1.71 × 44.3% bigann 4 KiB / uncompressed 35 420 → 310 99.008 → 99.012 559.3 → 746.4 1.33 × 26.0% bigann 8 KiB / uncompressed 35 370 → 280 99.016 → 99.015 610.1 → 783.0 1.28 × 24.0% The RQ configuration achieved higher mean throughput in all seven comparisons. On text2image, it reduced logical reads by 44–46%. On qwen3_4k, the 85.5% throughput gain accompanied only a 12.7% reduction in reads. Query preparation also differed substantially: OPQ took 15.77 ms/query inside the worker, compared with 0.091 ms for RQ plus an amortized 0.128 ms/query for GPU batch preparation outside the worker. 
+
+5.4. Combined performance across datasets and graph builders 
+
+For each dataset and graph builder, Tables 8 and 9 compare base with the selected enhanced configuration at 40 workers and beam width 2. The resulting speedups range from 1.45 to 3.11 × for Vamana and from 1.56 to 3.63 × for CAGRA. The largest gains occur on text2image, where compressed 16 of 29 
+
+8 KiB immediate expansion reduces logical reads/query by approximately 70% for Vamana and 75% for CAGRA relative to their respective baselines. All eight selected configurations use immediate expansion ( rqblockdist ), although caching performs similarly on CAGRA qwen3_4k (Table 5). These techniques generally work better on CAGRA-built graphs, yielding larger throughput gains over their respective baselines on every dataset. For all reported rqblockdist variants with the same block size and on-disk codec across graph builders, CAGRA-built indices reach the target recall with a lower search queue capacity L than Vamana-built indices. This advantage is not uniform for 
+
+base : CAGRA requires a lower tested L on sent_enc and qwen3_4k, but a higher one on bigann and text2image. 
+
+Table 8. Interleaved baseline and selected configurations on Vamana-built graphs, at 40 workers and beam width 2. 
+
+Dataset Experiment LRecall@10 (%) Mean QPS QPS stddev Speed-up Logical reads/q Logical KiB/q Cache hits/q Mean QPT (ms) 
+
+sent_enc base 630 90.024 296.490 24.141 1.00x 649.897 2599.588 0.000 135.572 sent_enc rqblockdist4k _diskeden7 
+
+480 90.069 429.866 28.303 1.45x 450.406 1801.625 34.266 93.331 qwen3_4k base 240 95.017 558.066 34.822 1.00x 252.060 3024.718 0.000 71.916 qwen3_4k rqblockdist8k _diskeden7 
+
+210 95.047 869.494 82.159 1.56x 202.314 1618.513 11.320 46.421 text2image base 1040 90.034 166.720 13.552 1.00x 1074.153 4296.613 0.000 241.346 text2image rqblockdist8k _disksqfp16 
+
+390 90.081 517.814 38.353 3.11x 323.369 2586.950 70.945 77.574 bigann base 610 99.006 286.173 28.637 1.00x 623.148 2492.592 0.000 140.987 bigann rqblockdist 380 99.022 500.971 52.165 1.75x 358.167 1432.670 23.317 80.386 
+
+Table 9. Interleaved baseline and selected configurations on CAGRA-built graphs, at 40 workers and beam width 2. 
+
+Dataset Experiment LRecall@10 (%) Mean QPS QPS stddev Speed-up Logical reads/q Logical KiB/q Cache hits/q Mean QPT (ms) 
+
+sent_enc base 590 90.126 319.705 23.455 1.00x 609.279 2437.115 0.000 125.612 sent_enc rqblockdist4k _diskeden7 
+
+430 90.147 499.126 21.364 1.56x 390.044 1560.175 36.365 80.190 qwen3_4k base 150 95.107 712.438 51.945 1.00x 163.997 1967.961 0.000 56.418 qwen3_4k rqblockdist8k _diskeden7 
+
+130 95.236 1324.071 144.011 1.86x 125.153 1001.221 8.733 30.516 text2image base 1110 90.009 158.366 15.564 1.00x 1146.314 4585.256 0.000 254.785 text2image rqblockdist8k _disksqfp16 
+
+360 90.167 575.543 68.776 3.63x 287.043 2296.344 76.729 70.720 bigann base 640 99.011 265.693 28.507 1.00x 651.872 2607.489 0.000 151.896 bigann rqblockdist8k 280 99.015 706.935 71.735 2.66x 218.386 1747.085 63.931 56.807 17 of 29   
+
+> Table 10. Synchronous/asynchronous I/O comparisons on CAGRA-built graphs at T40/sw2 . 13 interleaved runs per I/O mode (33 for qwen3_4k, 6 for the text2image 8 KiB variants). Non-I/O time/read is the sum of approximate-distance, on-disk vector-distance and other worker time divided by logical reads. It is listed as synchronous / asynchronous.
+
+Dataset Method LNon-I/O time (μs/read) Sync. QPS Async. QPS QPS change 
+
+sent_enc base 590 19.2 / 20.2 309.0 ± 25.5 319.9 ± 38.1 +3.5% qwen3_4k base 150 26.7 / 38.9 760.0 ± 23.9 794.4 ± 19.3 +4.5% text2image base 1110 18.7 / 19.3 164.7 ± 8.1 168.3 ± 12.3 +2.2% bigann base 640 13.3 / 15.0 296.3 ± 10.2 305.2 ± 7.1 +3.0% sent_enc rqstarters 500 27.2 / 28.5 356.0 ± 37.1 389.4 ± 38.8 +9.4% text2image full8k 490 39.8 / 47.8 393.7 ± 19.4 461.5 ± 14.1 +17.2% text2image rqblockdist8k 390 65.2 / 81.5 460.7 ± 18.3 545.1 ± 14.6 +18.3% text2image rqblockdist8k _disksqfp16 
+
+360 91.6 / 113.2 481.8 ± 10.9 584.1 ± 15.4 +21.2% 
+
+5.5. Asynchronous I/O and search concurrency 
+
+Effect of asynchronous I/O The main comparisons use synchronous I/O for base and asynchronous I/O for the enhanced configurations. Table 10 compares the two I/O modes on CAGRA-built graphs at T40/sw2 . Asyn-chronous I/O raises observed mean QPS by 2.2–4.5% for base , with nearly unchanged recall and reads/query, and by 9.4–21.2% for the tested enhanced configurations. The smaller gains for base are consistent with a workload in which 40 workers already keep the SSD busy on our hardware and there is relatively little traversal work to overlap with reads. The larger gains for rqstarters , full and rqblockdist are consistent with more CPU work being available to overlap with disk reads. Measured non-I/O traversal time (approximate distances, on-disk vector distances and other work) per logical read is higher for our enhanced configurations than for base on sent_enc and text2image. Thus, asynchronous I/O complements our enhancements. We next examine how worker count and beam width affect aggregate throughput, CPU utilization, and per-query worker processing time. Worker count and beam width The main comparisons fix concurrency parameters rather than tune them separately for every method. Follow-up experiments on CAGRA-built graphs compare T40/sw2 , T20/sw4 and T10/sw8 
+
+(Table 11). All have the same nominal budget of 80 outstanding graph-read requests across workers, but distribute it differently: more concurrent queries with less I/O work within each query, or fewer concurrent queries with more I/O work. All configurations in this comparison use asynchronous I/O. We examine how this allocation affects batch throughput, CPU time per query, and query processing time. The T40/sw2 rows reuse the component measurements in Table 6. We collected T20/sw4 and 
+
+T10/sw8 independently and retuned L where needed. Mean query processing time at T20/sw4 is 31–49% of that at T40/sw2 across the four datasets. On sent_enc, for example, it falls from 80.89 to 39.70 ms, including a drop in I/O wait from 52.04 to 17.05 ms per query. With half as many workers, the shorter processing time sustains a similar completion rate (494.7 versus 503.8 QPS). Mean QPS is higher on the other three datasets, and CPU time/query is lower on all four. The largest throughput differences, on bigann and qwen3_4k, coincide with substantially higher device read rates. Reducing the worker count further to T10/sw8 reduces query processing time further, but sacri-fices throughput on every dataset. Device queue depth and reads/s are also lower than at T20/sw4 ,suggesting that wider within-query I/O cannot fully compensate for the loss of worker-level paral-lelism needed to sustain the same device I/O load. The clearest example is bigann: mean I/O wait 18 of 29 
+
+Table 11. Selected concurrency experiments on CAGRA-built graphs at the main recall targets. QD is mean device queue depth. Reads denotes the number of completed block-device read I/O requests per second. Est. compl. delay is defined as in Table 5. sent_enc uses L = 430, 430, 410 and text2image uses L = 360, 350, 340 for the three settings, respectively. bigann uses L = 280 throughout and qwen3_4k uses L = 130, 130, 120.                                                                                                               
+
+> Dataset / experiment T/sw Mean QPS Mean QPT (ms) QD Reads (10 3/s) Est. compl. delay ( μs) I/O wait (ms/q) CPU (ms/q)
+> sent_enc / rqblockdist4k_diskeden7 40/2 494.7 80.89 64.5 193.0 43.0 52.04 29.41 sent_enc / rqblockdist4k_diskeden7 20/4 503.8 39.70 67.1 198.6 28.2 17.05 23.88 sent_enc / rqblockdist4k_diskeden7 10/8 455.2 22.13 61.0 175.8 53.0 6.07 16.50 text2image / rqblockdist8k_disksqfp16 40/2 570.0 70.72 62.2 163.6 69.7 42.57 27.66 text2image / rqblockdist8k_disksqfp16 20/4 622.2 32.41 61.4 175.2 61.9 10.83 22.30 text2image / rqblockdist8k_disksqfp16 10/8 523.2 19.18 53.8 146.1 111.6 4.12 15.34 bigann / rqblockdist8k 40/2 706.9 56.81 65.5 154.4 61.2 36.79 20.14 bigann / rqblockdist8k 20/4 1130.1 17.57 46.7 249.9 93.7 1.60 16.26 bigann / rqblockdist8k 10/8 801.8 12.41 27.4 182.1 215.9 0.16 12.31 qwen3_4k / rqblockdist8k_diskeden7 40/2 1324.1 30.52 70.5 165.7 28.7 22.34 8.79 qwen3_4k / rqblockdist8k_diskeden7 20/4 2113.1 9.44 63.6 273.0 27.0 1.97 7.87 qwen3_4k / rqblockdist8k_diskeden7 10/8 1895.5 5.26 44.0 245.1 84.3 0.19 5.22
+
+Table 12. Mean QPS by execution for the configurations in Tables 8 and 9. Each pair shows base → selected in the same execution. Runs are successful runs per configuration across all three executions. 
+
+Dataset Graph Execution 1 Execution 2 Execution 3 Runs 
+
+sent_enc Vamana 303.9 → 449.7 287.6 → 423.7 297.9 → 416.1 39 CAGRA 319.2 → 512.9 318.6 → 492.1 321.4 → 492.4 39 qwen3_4k Vamana 570.0 → 904.7 547.5 → 830.9 541.4 → 827.6 60 CAGRA 696.7 → 1241.9 690.1 → 1283.0 750.5 → 1447.3 147 text2image Vamana 169.4 → 539.7 158.9 → 488.9 171.9 → 524.8 39 CAGRA 169.0 → 617.5 163.3 → 574.0 142.8 → 535.2 39 bigann Vamana 291.4 → 503.9 273.8 → 485.1 293.2 → 513.9 105 CAGRA 287.6 → 763.1 250.8 → 662.4 258.7 → 695.3 105 
+
+falls to 0.16 ms/query, approximately 1.3% of search time, yet throughput decreases from 1130.1 to 801.8 QPS. The mean number of completions reaped per iteration rises from 1.85 to 6.29, and estimated completion delay increases from 93.7 to 215.9 μs. Thus, almost complete overlap of computation and I/O within a worker does not guarantee enough worker-level parallelism to keep the disk saturated. 
+
+5.6. SSD variability and benchmark stability 
+
+We repeated the main campaigns because SSD performance varied substantially over time, both in DiskANN and in simple fio tests. Table 12 shows that the selected configuration outperformed its interleaved baseline in each of the three executions for all eight dataset/graph combinations. For CAGRA bigann, baseline mean throughput ranged from 250.8 to 287.6 QPS and rqblockdist8k from 662.4 to 763.1 QPS. Despite these shifts, the within-execution speedup ranged from 2.64 × to 2.69 ×
+
+(Table 13). Interleaving reduces exposure to temporal variation, while repeated campaign executions sam-ple performance at different times. Separately collected comparisons are more exposed to device-performance changes. 
+
+5.7. Index construction and training time 
+
+Table 14 summarizes the recorded build-stage durations across the four datasets. The enhanced configurations reuse the same graph as base . Their main additional costs are RQ encoding, starter preparation, block assignment and disk-layout creation. 19 of 29  
+
+> Table 13. CAGRA bigann: 35 interleaved runs per configuration per execution. CV denotes the coefficient of variation. Speedup uses the unrounded means in the same execution.
+
+Execution 
+
+base 
+
+mean QPS 
+
+base 
+
+QPS CV (%) 
+
+rqblockdist8k 
+
+mean QPS Speedup 
+
+1 287.6 9.60 763.1 2.65 ×
+
+2 250.8 8.23 662.4 2.64 ×
+
+3 258.7 8.83 695.3 2.69 ×        
+
+> Table 14. Build duration ranges in hours across datasets and recorded configurations. Ranges cover configurations using each stage; – denotes an unused stage. Graph build sums the independent partition builds.
+> Vamana CAGRA Stage Base Enhanced Base Enhanced
+> Codec training 0.3–1.4
+
+< 0.1–1.7 0.3–1.4 < 0.1–1.7 Base encoding 1.3–4.3 11.4–24.0 1.3–4.3 11.4–24.0 Graph build (sum) 32.8–180.3 32.8–180.3 18.3–59.5 18.3–59.5 Partition init/merge 1.3–4.3 1.3–4.3 0.8–5.9 0.8–5.9 Starter training/assignment – 2.2–7.8 – 2.1–8.4 Disk-codec training – < 0.3 – < 0.3 Block assignment – < 0.1–6.1 – < 0.1–3.2 Disk-layout creation 0.1–0.7 0.9–4.4 0.5–1.5 0.9–3.3 
+
+These timings indicate only the order of build durations. Build stages ran on different nodes (Appendix B), and some stage times include downloading required artifacts. Partition builds ran concurrently, so their summed durations and the sum of all stages are not end-to-end elapsed times. 
+
+## 6. Conclusion 
+
+We evaluated DiskANN configurations that combine traversal guidance with locality-aware block access. The configuration with RQ codes, query-dependent entry points, and asynchronous I/O reduces logical reads per query by approximately 15–44% even with the original disk layout. The locality-aware variants reduce reads further by caching or immediately expanding nodes fetched in the same block. Across four datasets with up to one billion vectors, the selected configurations achieve 1.45–3.11 ×
+
+the throughput of their interleaved baselines on Vamana-built graphs and 1.56–3.63 × on CAGRA-built graphs at dataset-specific recall@10 targets. All eight selections use immediate expansion, although caching performs similarly on CAGRA qwen3_4k. When both methods use immediate expansion and asynchronous I/O, RQ with query-dependent entry points and batched GPU preparation achieves 1.09– 1.87 × the throughput of OPQ with medoid entry points in seven supplementary CAGRA comparisons. Larger blocks and lightweight on-disk compression support block reuse by fitting more points into each block. Fewer reads do not guarantee higher throughput when additional transfer or computation costs offset the savings. Overall, reducing traversal work, reusing fetched blocks, and overlapping CPU work with disk reads through asynchronous I/O are complementary ways to improve DiskANN search throughput.   
+
+> Acknowledgments: This research was supported by the Ministry of Economic Development of the Russian Federation in accordance with the subsidy agreement (agreement identifier 000000C313925P4H0002; grant No 139-15-2025-012)” The research was carried out using the infrastructure of the Shared Research Facilities «High Performance Computing and Big Data» (CKP «Informatics») of FRC CSC RAS (Moscow).
+> Data Availability Statement: The C++ research fork is publicly available at https://github.com/dvzubarev/ DiskANN. Benchmark scripts, experiment configurations, and detailed result summaries are publicly available at https://github.com/dvzubarev/diskann-exps. 20 of 29
+
+Conflicts of Interest: The authors declare no conflicts of interest. 1. Jayaram Subramanya, S.; Devvrit, F.; Simhadri, H.V.; Krishnawamy, R.; Kadekodi, R. DiskANN: Fast Accurate Billion-Point Nearest Neighbor Search on a Single Node. In Proceedings of the Advances in Neural Information Processing Systems, 2019, Vol. 32. 2. Jegou, H.; Douze, M.; Schmid, C. Product Quantization for Nearest Neighbor Search. IEEE Transactions on Pattern Analysis and Machine Intelligence 2010 , 33 , 117–128. 3. Singh, A.; Subramanya, S.J.; Krishnaswamy, R.; Simhadri, H.V. FreshDiskANN: A Fast and Accurate Graph-Based ANN Index for Streaming Similarity Search, 2021. arXiv preprint arXiv:2105.09613. 4. Jaiswal, S.; Krishnaswamy, R.; Garg, A.; Simhadri, H.V.; Agrawal, S. OOD-DiskANN: Efficient and Scalable Graph ANNS for Out-of-Distribution Queries, 2022. arXiv preprint arXiv:2211.12850. 5. Gollapudi, S.; Karia, N.; Sivashankar, V.; Krishnaswamy, R.; Begwani, N.; Raz, S.; et al. Filtered-DiskANN: Graph Algorithms for Approximate Nearest Neighbor Search with Filters. In Proceedings of the Proceedings of the ACM Web Conference 2023, 2023, pp. 3406–3416. 6. Xu, H.; Manohar, M.D.; Bernstein, P.A.; Chandramouli, B.; Wen, R.; Simhadri, H.V. In-Place Updates of a Graph Index for Streaming Approximate Nearest Neighbor Search, 2025. arXiv preprint arXiv:2502.13826. 7. Adams, P.; Li, M.; Zhang, S.; Tan, L.; Chen, Q.; Li, M.; et al. DistributedANN: Efficient Scaling of a Single DiskANN Graph Across Thousands of Computers, 2025. arXiv preprint arXiv:2509.06046. 8. Pan, Y.; Sun, J.; Yu, H. LM-DiskANN: Low Memory Footprint in Disk-Native Dynamic Graph-Based ANN Indexing. In Proceedings of the 2023 IEEE International Conference on Big Data (BigData). IEEE, 2023, pp. 5987–5996. 9. Tatsuno, K.; Miyashita, D.; Ikeda, T.; Ishiyama, K.; Sumiyoshi, K.; Deguchi, J. AiSAQ: All-in-Storage ANNS with Product Quantization for DRAM-Free Information Retrieval, 2024. arXiv preprint arXiv:2404.06004. 10. Ni, J.; Xu, X.; Wang, Y.; Li, C.; Yao, J.; Xiao, S.; Zhang, X. DiskANN++: Efficient Page-Based Search over Iso-morphic Mapped Graph Index Using Query-Sensitivity Entry Vertex, 2023. arXiv preprint arXiv:2310.00402. 11. Wang, M.; Xu, W.; Yi, X.; Wu, S.; Peng, Z.; Ke, X.; Gao, Y.; Xu, X.; Guo, R.; Xie, C. Starling: An I/O-Efficient Disk-Resident Graph Index Framework for High-Dimensional Vector Similarity Search on Data Segment. 
+
+Proceedings of the ACM on Management of Data 2024 , 2, 1–27. Article 14. https://doi.org/10.1145/3639269. 12. Yue, Z.; Zheng, B.; Xu, L.; Xu, K.; Zhang, S.; Du, Y.; Gao, Y.; Zhou, X.; Jensen, C.S. Select Edges Wisely: Monotonic Path Aware Graph Layout Optimization for Disk-Based ANN Search. Proceedings of the VLDB Endowment 2025 , 18 , 4337–4349. https://doi.org/10.14778/3749646.3749697. 13. Kang, D.; Jiang, D.; Yang, H.; Liu, H.; Li, B. Scalable Disk-Based Approximate Nearest Neighbor Search with Page-Aligned Graph, 2025. arXiv preprint arXiv:2509.25487. https://arxiv.org/abs/2509.25487. 14. Yin, P.; Yan, X.; Zhou, Q.; Li, H.; Li, X.; Wang, M.; Zhang, L.; Yao, X.; Cheng, J. GPS: Revisiting the Data Layout for Disk-Based High-Dimensional Vector Search. Proceedings of the ACM on Management of Data 2026 ,
+
+4, 1–29. Article 192. https://doi.org/10.1145/3802069. 15. Zhao, W.; Lu, Y.; Tian, Y.; Zhang, H.; Li, J.; Zhao, M.; Li, Y.; Qian, W. Optimizing SSD-Resident Graph Indexing for High-Throughput Vector Search, 2026. arXiv preprint arXiv:2602.22805. https://arxiv.org/abs/ 2602.22805. 16. Zhang, X.; Li, J.; Zheng, B.; Sun, W. HyperPage: Learned Page Layouts for Disk-Resident Graph Vector Indexes, 2026. arXiv preprint arXiv:2611.16149. https://arxiv.org/abs/2611.16149. 17. Groh, F.; Ruppert, L.; Wieschollek, P.; Lensch, H.P. GGNN: Graph-Based GPU Nearest Neighbor Search. 
+
+IEEE Transactions on Big Data 2022 , 9, 267–279. 18. Khan, S.; Singh, S.; Simhadri, H.V.; Vedurada, J. BANG: Billion-Scale Approximate Nearest Neighbor Search Using a Single GPU, 2024. arXiv preprint arXiv:2401.11324. 19. Xiao, Y.; Sun, M.; Song, Z.; Tian, B.; Zhang, J.; Sun, J.; Wang, Z. Breaking the Storage-Compute Bottleneck in Billion-Scale ANNS: A GPU-Driven Asynchronous I/O Framework, 2025. arXiv preprint arXiv:2507.10070. 20. Salwasser, D.; Gottesbüren, L.; Dhulipala, L.; Łacki, J.; Blelloch, G.; Jayaram, R.; Rubel, T.; Sheth, K.; Zandieh, A.; Mirrokni, V. GINGER: Spicing Up Graph-Based Vector Search, 2026. arXiv preprint arXiv:2611.08306. https://arxiv.org/abs/2611.08306. 21. Xu, Y.; Gao, J.; Norris, M.; Zhakubayev, A.; Singh, P.; Qi, J.; Douze, M.; Long, C. RaBitQ-SSD: Split Codes and Pipelined I/O for SSD-Resident Vector Search, 2026. arXiv preprint arXiv:2610.02652. https: //arxiv.org/abs/2610.02652. 21 of 29 
+
+22. Chen, Y.; Lu, B.; Yin, P.; Hu, Z.; Chen, Q.; Yang, M.C. Look Before You Leap: Re-Architecting Disk-Resident Vector Search with TriVS, 2026. arXiv preprint arXiv:2611.29948. https://arxiv.org/abs/2611.29948. 23. Guo, H.; Lu, Y. Achieving Low-Latency Graph-Based Vector Search via Aligning Best-First Search Algorithm with SSD. In Proceedings of the Proceedings of the 19th USENIX Symposium on Operating Systems Design and Implementation (OSDI 25). USENIX Association, 2025, pp. 171–186. https://www.usenix.org/ conference/osdi25/presentation/guo. 24. Liang, Q.; Chen, Z.; Yu, Y.; Xiao, N. CoWalk: Cooperative Walks for Agentic Batch Queries on Disk-Resident Graphs, 2026. arXiv preprint arXiv:2610.38404. https://arxiv.org/abs/2610.38404. 25. Li, L.; Gong, S.; Yang, Y.; Wang, Y.; Wu, J. I/O Optimizations for Graph-Based Disk-Resident Approximate Nearest Neighbor Search: A Design Space Exploration. Proceedings of the VLDB Endowment 2026 , 19 , 1484– 1498. https://doi.org/10.14778/3801059.3801064. 26. Jégou, H.; Tavenard, R.; Douze, M.; Amsaleg, L. Searching in One Billion Vectors: Re-Rank with Source Coding. In Proceedings of the 2011 IEEE International Conference on Acoustics, Speech and Signal Processing (ICASSP). IEEE, 2011, pp. 861–864. 27. Baranchuk, D.; Babenko, A. Benchmarks for Billion-Scale Similarity Search, 2021. https://research.yandex. com/blog/benchmarks-for-billion-scale-similarity-search. 28. Jegou, H.; Douze, M.; Schmid, C. Product Quantization for Nearest Neighbor Search. IEEE Transactions on Pattern Analysis and Machine Intelligence 2010 , 33 , 117–128. 29. Harsha-simhadri. The Facebook SimSearchNet++ Dataset. GitHub. https://github.com/harsha-simhadri/ big-ann-benchmarks/blob/541e3d1e67219bb2456e881861bea3a51c684ba8/dataset_preparation/FB_ ssnpp_dataset.md. 30. 20 Newsgroups Dataset. http://qwone.com/~jason/20Newsgroups/. 
+
+## Appendix A. Datasets 
+
+The datasets were chosen to cover a wide range of properties that affect ANN search performance: for the dense datasets, base size ranges from 1M to 1B vectors, dimensionality from 128 to 4096, and data types include uint8, float16 and float32. The vectors also differ in how they were obtained – hand-crafted image descriptors (SIFT, GIST), neural image embeddings (SSN++, text2image) and text embeddings from different models (Contriever, doc_enc, Qwen3) – and for text2image and sent_enc the queries come from a different modality or language than the base vectors. • bigann (also known as SIFT1B) [26] – SIFT image descriptors ( D = 128, uint8 data). The last 10M vectors of the base are retained as train vectors. • text2image (t2i) [27] – the 1B-vector dataset contains data from both textual and visual modalities. The database consists of image embeddings ( D = 200, float32 ) produced by the SE-ResNeXt-101 model, and queries are textual embeddings produced by a variant of the DSSM model. This dataset is meant for maximum inner-product search (MIPS). We convert it to L2 nearest-neighbor search using the exact spherical lift from DiskANN. For a base vector x with ∥x∥ ≤ 1, the transformation is 
+
+P(x) = (︃ x,√︂ 1 − ∥ x∥2)︃ .Unit-norm query vectors are transformed as Q(q) = ( q, 0 ). Training vectors are transformed the same way as queries. Then 
+
+∥Q(q) − P(x)∥2 = 2 − 2 q · x,so minimizing L2 distance is exactly equivalent to maximizing the original inner product. We compute the original ground truth for MIPS, then compare it with the L2 ground truth computed after the transformation. The transformed vectors have dimension 201. • sent_enc – the dataset consists of 1B sentences from academic papers in English ( D = 768, 
+
+float16 ) and 50k query sentences extracted from papers in Russian. All sentences are encoded with a multilingual model from the doc_enc library. Vectors are L2-normalized. • qwen3_4k – embeddings generated by the Qwen/Qwen3-Embedding-8B model, which is ready for text retrieval without fine-tuning. 140M English sentences were encoded from parallel corpora 22 of 29  
+
+> Table A15. Stat for all datasets.
+
+Dataset Orig_dtype Dim base_size train_size test_size gt_topk 
+
+bigann uint8 128 990M 10M 10,000 100 text2image float32 200 1B 10M 50,000 100 sent_enc float16 768 1B 10M 50,000 100 qwen3_4k float16 4096 140M 10M 50,000 100 gist float32 960 1M 500,000 1000 100 contriever float16 768 10M 2M 10,000 100 ssnpp uint8 256 10M 2M 10,000 100 20newsgroups float32 130107->2048 7,532 10,182 1,132 100 (opus.nlpl.eu). Vectors are L2-normalized. Since we lack the storage space for 1B 4096-dimensional vectors, we used approximately 140 million qwen3_4k base vectors. Its storage size is comparable to 1B 768-dimensional sent_enc. • gist [28] – image descriptors ( D = 960, float32 ). • contriever – the dataset consists of 21M 100-token text passages extracted from Wikipedia, em-bedded ( D = 768, float16 ) using the Contriever model (BERT architecture fine-tuned specifically for text retrieval). • ssnpp (SSN++) [29] – Facebook SimSearchNet++ ( D = 256, uint8 data) contains image em-beddings intended for image copy detection that were generated using the SSCD model for a challenge on approximate nearest neighbor search. It is considered challenging for indexing, as the vectors are spread far apart. • 20newsgroups [30] – the dataset consists of 18 000 sparse vectors with dimension 130107. This dataset is used for testing the performance of algorithms on high-dimensional sparse vectors. During the pre-preparation of the dataset, it was processed using truncated SVD (singular value decomposition). After this step, the vectors in the dataset are transformed into dense vectors of length 2048. Dataset statistics are given in Table A15. 
+
+## Appendix B. Build hardware 
+
+Build hardware varied between steps and partition builds. Table A16 lists the machines used and the build steps performed on each of them. Partition builds ( partition_build_index* ) are independent and were run concurrently across the two largest node types. CAGRA partitions were built on GPU, using 4 A100 GPUs per node (5 on some Xeon Platinum 8462Y+ nodes for sent_enc). Vamana graphs were built on CPU: the monolithic bigann graph ( build_graph ) on Xeon Gold 6338, and the partitioned graphs on Xeon Gold 6444Y and Xeon Platinum 8462Y+ nodes. The bigann dataset fits into memory, so its graph was built without partitioning. The final on-disk layout ( create_disc_ layout ) was created on the search machine. 
+
+## Appendix C. Preliminary experiments 
+
+This appendix contains the results of the preliminary experiments on smaller datasets that motivated the choice of the graph-building algorithm, the quantizer and the search speedups used in the main evaluation (Sections 4 and 5). 
+
+Appendix C.1. Comparison of different graph building algorithms 
+
+Appendix C.1.1. Graph variants We compare the following graph-building methods and variants. RND denotes Relative Neigh-borhood Diversification. RRND is its relaxed variant. 23 of 29                
+
+> Table A16. Build hardware. Steps marked with qwere performed on this machine only for qwen3_4k, steps marked with vonly for the Vamana index.
+> CPU Cores / RAM GPUs Build steps
+> Xeon Gold 6126 24C/48T 597.8 GiB RTX 3090 Ti (24 GiB) codec and starter centroid training, base encoding, partition init/merge, starter assignment, disk-codec training, block assignment Xeon Silver 4210R 20C/40T 754.5 GiB RTX 4090 (24 GiB) codec training, base encoding, partition init/merge Xeon Gold 6338 64C/128T 1007.2 GiB –Vamana build_graph (bigann), base encoding (text2image) Xeon Gold 6444Y 32C/64T 1007.5 GiB
+
+≤4×A100 PCIe 40 GB partition builds, base encoding, codec and starter centroid training q, starter assignment q,v 
+
+> Xeon Platinum 8462Y+ 64C/128T 1007.6 GiB
+
+≤5×A100 SXM4 40 GB partition builds Ryzen Threadripper 1920X 12C/24T 125.7 GiB RTX 3080 (12 GiB) disk layout creation, disk-codec training q,block assignment q,v
+
+1. hnsw : the Faiss HNSW implementation, which inserts nodes incrementally and uses RND prun-ing. 2. nsg : the Faiss NSG implementation, initialized from an exact k-NN graph built on GPU and using RND pruning. 3. cagra : the cuVS CAGRA implementation, built on GPU from an approximate k-NN graph constructed using NN-descent, followed by rank-based neighbor reordering and reverse-edge addition. The final graph has a fixed out-degree of R.4. cagra_ivf : CAGRA with IVF-PQ instead of NN-descent for approximate k-NN graph construc-tion, used for larger datasets, including the 100M comparisons. 5. vamana : the DiskANN Vamana implementation, initialized from a random graph and using RRND pruning with relaxation factor 1.2. After pruning, the nearest remaining candidates fill unused neighbor slots up to R.6. vamana_alpha1 : Vamana with relaxation factor 1, corresponding to RND pruning. 7. vamana_unsaturated : Vamana without filling unused neighbor slots after pruning, so nodes may have fewer than R outgoing neighbors. Based on the results below, we selected Vamana and CAGRA for the main experiments. Vamana provides strong recall, while CAGRA offers much faster GPU construction with recall on par with Vamana on most tested datasets, except contriever and ssnpp. Appendix C.1.2. CAGRA tuning CAGRA has a different set of parameters, specifically: intermediate_graph_degree , the number of iterations of nndescent , or n_probes (and many more IVF-related parameters) for the cagra_ivf 
+
+index. We tuned intermediate_graph_degree and the nndescent max iterations ( R = 64) on contriever, sent_enc, and text2image. Results for contriever are quite unexpected. The best result is for the case when R =
+
+intermediate_graph_degree . It seems that only the addition of reverse links is important for the contriever dataset, and the reordering operation (approximate pruning) has a negative effect on search performance. Appendix C.1.3. Results Index hardware: varies. Indexing was done on different nodes (see the 100M section for more details). Search hardware: RTX 3080, Intel Xeon Gold 6126 CPU 24 cores, NVMe SSD. The number 24 of 29       
+
+> Table A17. Effect of LB , contriever, 1M, R= 64, L= 100.
+
+graph LB Recall@10 
+
+nsg 100 90.79 hnsw 100 83.36 vamana_alpha1 100 82.94 nsg 300 90.98 hnsw 300 87.80 vamana_alpha1 300 87.27 of threads is set to the number of physical cores. We did not use any compression method in this experiment. The construction search queue capacity is LB , and the search-time queue capacity is L.In Tables A18–A20, the horizontal rule within each dataset separates the graphs built with RND pruning ( nsg , hnsw , vamana_alpha1 ) from the rest. Results on 1M base dataset The good recall performance improvement comes from increasing the maximum out-degree ( R). It is mostly noticeable up to R = 64 when moving from 16 → 32 → 64. 64 → 96 gives slight improvements in terms of recall. Initial graph construction affects the performance too. Comparing three methods with the same pruning strategy, namely hnsw and vamana_alpha1 (random initially) and nsg (k-NN graph), nsg is better on all datasets. But its superiority fades away by increasing LB (size of search queue at build time). nsg does not benefit from increasing this parameter, whereas hnsw and vamana_alpha1 approach the competitor in terms of recall. For example, dataset = contriever, R = 64, L = 100 (Table A17). Given that building an exact graph even for a 10M base dataset takes a very long time, using nsg 
+
+is not practical for datasets larger than 10M. The RRND pruning strategy ( vamana , vamana_unsaturated ) is better than RND on all datasets except ssnpp. It is an open question whether RRND may improve recall when applied in nsg or hnsw 
+
+algorithms. There is little recall difference between vamana_unsaturated and vamana .Although cagra is built from an approximate k-NN graph and uses heuristics for pruning, it shows results on par with vamana , except for the contriever and ssnpp datasets. This method is remarkable for its building time, which takes a fraction of the build time of any other method. The summary is given in Table A18 for fixed LB = 300, R = 64, and L = 100. Results on 10M base dataset The summary is given in Table A19 for fixed LB = 300, R = 64, and L = 100. Results on 100M base dataset The summary is given in Table A20 for fixed LB = 900, R = 64, and L = 100. Index hardware: Vamana and HNSW were built on Xeon Silver 4210R with 20 cores. CAGRA was built on A100 80GB. Index hardware for the bigann dataset: Xeon Gold 6338, 64 cores. 
+
+Appendix C.2. Preliminary quantizer evaluation 
+
+These experiments use Faiss v1.8.0. GIST results are omitted because this dataset is sensitive to norm quantization and requires two bytes per norm, rather than the one-byte norm quantizer used here. Appendix C.2.1. The 36-byte experiment group The following list gives the tested Faiss factory strings and their results. RQ and LSQ variants include one byte for the quantized norm. 25 of 29 
+
+Table A18. Summary, 1M base dataset ( LB = 300, R = 64, L = 100). 
+
+Dataset graph Recall@10 QPS Logical reads/q Avg out-degree Build sec MaxResMem MiB 
+
+bigann nsg 99.77 2943.10 107.19 43.4492 176.735870 4412 hnsw 99.53 2918.15 107.94 37.4046 65.336815 2890 vamana_alpha1 99.50 3342.65 106.68 36.0658 92.548103 2822 vamana 99.87 2741.41 106.15 64 107.088219 2822 cagra 99.86 3149.92 106.31 64 24.684219 6086 vamana_unsaturated 99.86 2924.01 105.96 57.8599 112.353813 2822 contriever nsg 90.98 2407.83 103.60 9.48798 677.764099 11334 hnsw 87.80 2435.33 107.26 7.78067 392.780487 10212 vamana_alpha1 87.27 2259.50 104.02 7.7792 853.064819 10211 vamana 92.80 2038.63 104.12 64 651.914734 10211 vamana_unsaturated 92.64 1955.36 103.93 29.0258 951.527527 10212 cagra 84.05 1821.59 109.44 64 28.493401 14174 gist nsg 93.14 1690.18 106.94 19.1808 796.805664 13190 hnsw 90.92 2204.00 109.08 18.7989 373.685974 12433 vamana_alpha1 90.53 2582.32 107.17 18.52 633.501892 12433 vamana_unsaturated 96.19 2009.82 106.71 47.3137 907.613770 12433 vamana 96.18 2416.82 106.72 64 683.496155 12433 cagra 93.87 2223.98 106.88 64 39.475327 16130 sent_enc nsg 94.30 2063.33 109.72 57.5125 1273.254639 11334 hnsw 93.09 2222.81 108.20 50.8613 571.218384 10212 vamana_alpha1 92.72 2087.98 109.88 49.3748 637.103882 10211 vamana 94.23 2005.74 109.29 64 706.477234 10209 vamana_unsaturated 94.06 1629.20 109.28 62.4332 718.066101 10212 cagra 93.97 2058.10 109.05 64 35.288502 14174 ssnpp nsg 41.51 2636.20 111.97 62.7459 763.776550 5404 hnsw 39.77 2542.52 113.18 52.3543 388.250641 4369 vamana_alpha1 39.73 2579.37 111.34 53.9617 480.304169 4284 vamana 40.27 2673.94 111.35 64 380.200928 4284 vamana_unsaturated 40.19 2552.79 111.47 63.9996 562.108276 4284 cagra 33.45 2514.75 118.07 64 27.323891 6346 text2image nsg 95.36 3009.55 112.89 36.1783 197.834488 4853 hnsw 94.56 2985.96 114.23 32.4194 89.804230 3821 vamana_alpha1 94.39 3125.15 110.47 31.5474 87.112511 3753 vamana 97.03 2290.05 108.83 64 128.770462 3753 cagra 96.89 2852.84 109.63 64 27.196180 6364 vamana_unsaturated 96.84 2988.80 108.57 55.5742 125.692276 3753 
+
+Table A19. Summary, 10M base dataset ( LB = 300, R = 64, L = 100). 
+
+Dataset graph Recall@10 QPS Logical reads/q Avg out-degree Build sec MaxResMem MiB 
+
+bigann nsg 99.18 3119.12 109.77 47.8356 5245.455566 30611 hnsw 98.71 2587.51 110.35 40.4327 1077.160278 16511 vamana_alpha1 98.49 3080.02 109.07 38.9212 1496.596680 13218 vamana 99.42 3046.91 108.11 64 2109.296387 13219 cagra 99.10 2366.00 108.20 64 154.017166 53192 contriever nsg 89.72 2001.85 115.85 9.87489 15305.350586 81538 hnsw 85.52 1996.24 114.92 10.6544 5726.358887 65283 vamana_alpha1 85.22 1699.18 117.00 10.6648 7280.411621 50229 vamana 90.45 1707.23 118.69 64 8566.714844 50229 cagra 63.03 1458.96 136.48 64 240.909729 77593 cagra_ivf 45.11 1589.86 138.92 64 ssnpp nsg 30.70 2537.16 114.48 62.4841 14434.535156 42893 hnsw 29.41 2528.31 115.90 42.6197 4881.236816 26152 vamana_alpha1 29.37 2575.60 113.33 45.139 5171.267578 20597 vamana 29.86 2517.67 113.95 64 5309.733398 20597 text2image nsg 90.26 2742.80 118.38 38.8592 6208.894043 38778 hnsw 87.04 2684.66 124.08 33.9586 1182.914673 22624 vamana_alpha1 88.36 2901.21 115.26 33.0545 1501.513550 17866 vamana 93.06 2687.29 112.49 64 2199.349121 17867 cagra 92.93 2130.89 113.73 64 166.231354 56306 26 of 29 
+
+Table A20. Summary, 100M base dataset ( LB = 900, R = 64, L = 100).                                                             
+
+> Dataset graph Recall@10 QPS Logical reads/q Avg out-degree Build sec MaxResMem MiB
+> bigann vamana 98.42 2129.45 112.23 64 24600.527344 94888 hnsw 97.73 2285.01 112.75 48.99 21039.187500 172458 cagra_ivf 96.04 2215.15 112.97 64 13053.077148 209875 text2image cagra_ivf 87.49 1414.74 189.24 64 13407.846680 235495 vamana 87.25 792.39 167.62 64 71233.984375 126068 hnsw 82.84 1049.67 124.88 66387.789062 226819 sent_enc vamana 87.03 1243.06 117.61 64 392865.250000 336855 cagra_ivf 87.01 1483.70 117.99 64 20239.968750 429358 hnsw 86.09 1260.13 118.51 54.77 300219.062500 649898
+
+• PQ32x8np : plain PQ, 32 bytes per vector, used as the baseline in these preliminary experiments. • PQ24x12np : PQ with larger codebooks, 36 bytes per vector. The effect of a larger codebook holds true on the contriever dataset (it is impossible to train this codec on bigann and ssnpp). It improves recall@10 by up to 10% on contriever. Also, on the contriever dataset it achieves better QPS at the same recall level. The main bottleneck when increasing the codebook size is the computation of distances between the query vector and the codebooks (1 × 256 vs. 1 × 4096 in this case). It can be seen from the drastically increased CPU usage. On the other hand, this kind of operation may be sped up by leveraging a GPU device. • PQ16x12np : 24 bytes per vector. Performance is on par with PQ32x8np , but it achieves better compression. It may also be sped up using a GPU. • RQ32x8_Nqint8 : residual quantization, 33 bytes per vector. This additive quantizer sums full-dimensional codewords rather than concatenating subvector codewords. It achieves one of the best recall@10 values among the codecs. It also shows better QPS at the same recall level on the contriever dataset, due to decreasing the number of disk accesses needed to achieve a given recall level. It is possible to speed up this codec using a GPU, since precomputing distances between queries and centroids is one matrix multiplication. For greater speedup, it is required to batch queries. • RQ24x12_Nqint8 , RQ16x12_Nqint8 : RQ with larger codebooks, using 37 and 25 bytes per vector, respectively. Results are consistent with the PQ codec. The main difference is that these variations are significantly more CPU intensive. This can be optimized by batching queries. • LSQ32x8_Nqint8 : local search quantization, an additive quantizer using 33 bytes per vector. Training and encoding are substantially more expensive than for RQ, while recall is comparable in this experiment group. • PRQ4x8x8_Nqint8 : product residual quantization, 33 bytes per vector. The vector is split into four parts, with RQ applied to each part. The recall level is in the middle between PQ32 and RQ32. It also shows better QPS for the same recall level on the contriever dataset. CPU usage is moderate in comparison with the RQ codec. • PLSQ4x8x8_Nqint8 : product local search quantization, 33 bytes per vector. Recall is on par with PRQ, but the usage of LSQ leads to longer training/encoding times. Appendix C.2.2. The 17-byte experiment group The following codecs were tested, using 16 bytes per vector for PQ and 17 bytes for the additive quantizers: • PQ16x8np 
+
+• RQ16x8_Nqint8 
+
+• LSQ16x8_Nqint8 
+
+• PRQ4x4x8_Nqint8 
+
+• PLSQ4x4x8_Nqint8 27 of 29     
+
+> Table A21. Training (Train) and encoding (EncTime) time, seconds. The upper group contains the 36-byte experiments, the lower group the 17-byte experiments. “–”: PQ24x12np cannot be trained on bigann and ssnpp.
+
+bigann contriever ssnpp Codec Train (s) EncTime (s) Train (s) EncTime (s) Train (s) EncTime (s) 
+
+PQ32x8np 3.023 3.22 6.210 4.185 5.478 3.641 
+
+PQ24x12np – – 15.915 52.630 – –
+
+PQ16x12np 4.18 20.941 23.683 21.229 7.352 22.268 
+
+RQ32x8_Nqint8 101.643 36.869 168.753 85.837 67.252 47.975 
+
+RQ24x12_Nqint8 264.029 97.590 868.898 343.367 397.141 143.568 
+
+RQ16x12_Nqint8 170.844 63.952 570.654 227.827 258.453 95.597 
+
+LSQ32x8_Nqint8 1791.234 1809.406 1808.013 1833.089 1753.363 1918.086 
+
+PRQ4x8x8_Nqint8 25.511 30.384 57.892 50.664 32.844 33.647 
+
+PLSQ4x8x8_Nqint8 355.876 392.378 373.034 394.123 342.381 368.918 
+
+PQ16x8np 3.783 2.291 5.474 2.518 3.988 1.516 
+
+RQ16x8_Nqint8 21.745 20.727 82.754 44.557 34.426 26.197 
+
+LSQ16x8_Nqint8 304.920 360.863 347.028 334.736 324.130 371.141 
+
+PRQ4x4x8_Nqint8 13.501 15.018 28.672 30.001 16.706 18.626 
+
+PLSQ4x4x8_Nqint8 119.448 119.408 131.413 115.583 119.597 117.89 Results are mostly consistent with the 36-byte experiment group. The most notable difference is that LSQ is better than RQ on the contriever dataset. Also, in terms of QPS, both LSQ and RQ are better than PQ for the same recall level on the contriever dataset. Appendix C.2.3. Training/encoding time Hardware: Xeon Gold 6126, 24 threads. AVX2/AVX-512 optimizations were enabled. The training dataset contains 100k vectors. The encoding dataset contains 1M vectors. Codec training and encoding times are given in Table A21. Appendix C.2.4. Comparison of RQ and PQ at comparable recall Fixed parameters: training size = 500k vectors, graph building algorithm = Vamana, LB = 300, R = 64. Every search was performed 3 times, and the result with the minimum QPS was kept as the final result. Recall@10 is used for evaluation. The L parameter is varied at search time to compare methods at comparable recall levels. RQ reduces disk reads in most tested configurations (Table A22). The exception is text2image with 42 code bytes, where RQ requires more reads than PQ. These searches prepare one query at a time on the CPU. RQ’s lower read count does not always translate into higher QPS. These comparisons use plain PQ, not OPQ. RQ also uses one additional byte per vector for the quantized norm. Appendix C.2.5. RQ search with batched query preparation Table A23 revisits the nine RQ operating points in Table A22, keeping the codec and search-list size L fixed. The batched implementation prepares lookup tables on the GPU for 256 queries at a time; 24 CPU search threads traverse the graph using unpacked codes. As in the preceding table, we report the minimum QPS of three runs. Recall@10 is unchanged to two decimal places, and logical reads differ by less than one per query. Throughput changes little on bigann, whereas on contriever with 65-byte codes it rises from 2460 to 6578 QPS. The difference is in how the implementation prepares queries and scores candidates, not in a shorter traversal. 28 of 29                                                                       
+
+> Table A22. Comparison of RQ and plain PQ at comparable recall@10, 1M vectors. RQ code sizes include one additional byte for the quantized norm.
+> Code size (bytes) Logical reads/q QPS Dataset Recall@10 (%) PQ RQ PQ RQ PQ RQ
+> bigann 98 16 17 102 76 2308 3281 99.5 32 33 77 71 3169 3620 contriever 52 32 33 115 52 2123 3390 63 64 65 113 37 2227 2460 88 96 97 106 80 2326 1324 sent_enc 83 32 33 107 77 2382 2631 91 64 65 111 96 2383 1538 text2image 81 42 43 105 110 2364 2240 94 70 71 110 99 2321 2103
+> Table A23. Batched RQ search on 1M vectors ( B
+
+= 256). Plain RQ throughput is repeated from Table A22; recall and logical reads are for the batched configuration. RQ bytes include the norm. Both sent_enc comparisons use the earlier dataset version.                                                   
+
+> Dataset RQ bytes Recall@10 (%) Logical reads/q Plain RQ QPS Batched RQ QPS
+> bigann 17 98.17 75.81 3281 3294 bigann 33 99.52 70.78 3620 3578 contriever 33 52.11 52.31 3390 4828 contriever 65 62.87 36.81 2460 6578 contriever 97 88.02 79.75 1324 3117 sent_enc 33 82.94 76.73 2631 3414 sent_enc 65 91.03 95.56 1538 2655 text2image 43 81.27 110.17 2240 2324 text2image 71 93.94 99.16 2103 2424
+
+Appendix C.3. Query-dependent selection of entry points: experiments 
+
+Appendix C.3.1. Comparison with baseline These comparisons use the same centroid-based entry-point selection as Section 3.2, but with the older, non-batched assignment method ( nns ). It collects nearest base points globally for each centroid, then processes centroids sequentially, selecting starters in distance order with optional pruning, without using graph adjacency. Query-time entry-point selection is unchanged. The baseline starts from the medoid. No vector compression was used during search, all search vectors were stored uncompressed in memory. Index-building hardware varied. Indexing was performed on different nodes (see the 100M section). Search hardware: RTX 3090 Ti, Intel Xeon Gold 6126 (24 CPU cores), NVMe SSD. The number of threads was set to the number of physical cores. Unless noted otherwise for 100M text2image, all base sizes used: no starter pruning, Cr = 64, Ck =10, max_cands = 512. Recall@10 is used for evaluation. The search-time L parameter is varied to compare methods at similar recall levels. The relevant benefit is fewer disk reads at a target final recall. 1M Fixed parameters: train_size = 1M, LB = 300, R = 64, batch size = 256, Cn = 20k. 10M Fixed parameters: train_size = 5M, LB = 600, R = 64, batch size = 256, Cn = 40k. 29 of 29 
+
+Table A24. 1M. 
+
+Logical reads/q QPS Dataset Graph Recall@10 (%) Base Starters Base Starters QPS gain 
+
+bigann Vamana 99.5 66 55 4849 5748 +18% CAGRA 99.5 71 59 4439 5257 +18% gist Vamana 95 92 75 2016 2250 +11.6% CAGRA 93.7 107 81 1732 2107 +21.6% contriever Vamana 92.5 99 55 2211 3704 +67.5% CAGRA 83.5 104 25 2153 7598 +252% sent_enc Vamana 91 75 50 2992 3986 +33% CAGRA 91 84 56 2601 3590 +38% text2image Vamana 95 74 41 4026 7133 +77% CAGRA 95 79 46 3578 5899 +64% 
+
+Table A25. 10M. For contriever, the CAGRA baseline had low recall. 
+
+Logical reads/q QPS Dataset Graph Recall@10 (%) Base Starters Base Starters QPS gain 
+
+bigann Vamana 99 88 74 3506 4052 +15% CAGRA 99 103 85 2333 2772 +18% contriever Vamana 90 108 41 1487 3953 +165% sent_enc Vamana 90 107 81 1753 2204 +25% CAGRA 88 112 81 1569 2021 +28% text2image Vamana 93 102 61 2361 3782 +60% CAGRA 93 113 71 1916 2970 +55% 
+
+Table A26. 100M. 
+
+Logical reads/q QPS Dataset Graph Recall@10 (%) Base Starters Base Starters QPS gain 
+
+bigann Vamana 97.4 88 75 2682 3100 +15% CAGRA 96 113 100 2215 2422 +9% sent_enc Vamana 86.5 113 86 1275 1558 +22% CAGRA 86.5 118 92 1193 1310 +10% text2image Vamana 87 167 116 1412 1885 +33% 
+
+100M Fixed parameters: train_size = 9M, LB = 900, R = 64, batch size = 256, Cn = 80k. Starter pruning was enabled for text2image. CAGRA index: the k-NN graph was built with IVF-PQ ( nlists = 10k, nprobes = 100). PQ dimensions: bigann – 64, sent_enc – 96, text2image – 128. Index-building hardware: Vamana used 20 CPU cores. CAGRA used an A100 80GB GPU. Index-building CPU for bigann: Xeon Gold 6338 (64 cores).

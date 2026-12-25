@@ -48,7 +48,7 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-24</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-25</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
     <strong class="dpr-home-dashboard-count">共 23 篇</strong>
@@ -58,7 +58,7 @@
     <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>9</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>14</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-24 23:28:21 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-25 23:24:40 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,9 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日完成 23 篇论文处理，其中精读 9 篇、速读 14 篇，重点关注智能体评测与多智能体系统故障归因；最值得看的是 Codar-Bio-Bench 用证据支撑的多模态评分来评估生物信息学自主智能体（8.0/10），以及 ModCue 为 LLM 多智能体系统做故障归因（8.0/10）；建议普通读者先浏览这两篇的摘要与评测设计，再按需查看 RAG 路由、长期对话记忆等速读条目。</p>
+<p>今日精选23篇论文，精读9篇，重点聚焦LLM智能体长期记忆与自主科学发现。</p>
+<p>最值得关注的是《T-MEM》提出的版本感知证据检索（9.0/10），它解决长期记忆因信息过时导致的检索失效问题；以及《LiveGeneBench》对AI智能体能否自主完成前瞻性人类遗传发现与机制转化的评测（9.0/10）。</p>
+<p>普通读者可以先从“AI记忆如何避免记住过期信息”这条线索读起，再沿“智能体能否真的做出科学发现”延伸到速读中的具身实验与冲突检测研究。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -81,9 +83,9 @@
     <strong class="dpr-home-dashboard-count">9 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Codar-Bio-Bench: Evaluating Autonomous Agents on Open-Ended Bioinformatics Studies with Evidence-Grounded Multimodal Scoring">Codar-Bio-Bench: Evaluating Autonomous Agents on Open-Ended Bioinformatics Studies with Evidence-Grounded Multimodal Scoring</span></li><li><span class="dpr-home-dashboard-paper-title" title="ModCue: Model-Based Failure Attribution for LLM-Based Multi-Agent Systems">ModCue: Model-Based Failure Attribution for LLM-Based Multi-Agent Systems</span></li><li><span class="dpr-home-dashboard-paper-title" title="Ageval: Composable and Durable Framework for Evaluating Long-Running Agents">Ageval: Composable and Durable Framework for Evaluating Long-Running Agents</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="T-MEM: Version-Aware Evidence Retrieval for Long-Term LLM Agent Memory">T-MEM: Version-Aware Evidence Retrieval for Long-Term LLM Agent Memory</span></li><li><span class="dpr-home-dashboard-paper-title" title="LiveGeneBench: Evaluating Autonomous AI Agents on Prospective Human Genetic Discovery and Mechanistic Translation">LiveGeneBench: Evaluating Autonomous AI Agents on Prospective Human Genetic Discovery and Mechanistic Translation</span></li><li><span class="dpr-home-dashboard-paper-title" title="Discovering Recurring Tasks in Language Model Agent Logs by Clustering Execution Traces">Discovering Recurring Tasks in Language Model Agent Logs by Clustering Execution Traces</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-bench <strong>4</strong></span><span class="dpr-home-dashboard-tag">agent <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>2</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-bench <strong>4</strong></span><span class="dpr-home-dashboard-tag">agent <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>1</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>1</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -94,9 +96,9 @@
     <strong class="dpr-home-dashboard-count">14 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="What Did You Retrieve? Recovering Query Routing from Shared RAG Vector Indices">What Did You Retrieve? Recovering Query Routing from Shared RAG Vector Indices</span></li><li><span class="dpr-home-dashboard-paper-title" title="IMPRINT: Rethinking Retrieval for Long-Term Conversational Agent Memory">IMPRINT: Rethinking Retrieval for Long-Term Conversational Agent Memory</span></li><li><span class="dpr-home-dashboard-paper-title" title="Benchmarking and Developing Optimized Agentic AI Workflows for Enterprise Customer Service in Dual-Control Environments">Benchmarking and Developing Optimized Agentic AI Workflows for Enterprise Customer Service in Dual-Control Environments</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Measuring progress in embodied AI for autonomous scientific experimentation">Measuring progress in embodied AI for autonomous scientific experimentation</span></li><li><span class="dpr-home-dashboard-paper-title" title="BeliefGraph: Query-Independent Conflict Detection and Resolution for Long-Term Agent Memory">BeliefGraph: Query-Independent Conflict Detection and Resolution for Long-Term Agent Memory</span></li><li><span class="dpr-home-dashboard-paper-title" title="A Lesson Is a Hypothesis: Gated Counterfactual Memory for Co-Evolving LLM Game Agents">A Lesson Is a Hypothesis: Gated Counterfactual Memory for Co-Evolving LLM Game Agents</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent <strong>5</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>5</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>2</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>2</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent <strong>7</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>4</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>2</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>1</strong></span></div>
 </section>
 </div>
 

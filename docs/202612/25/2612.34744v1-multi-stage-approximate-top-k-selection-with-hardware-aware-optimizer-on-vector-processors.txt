@@ -1,0 +1,592 @@
+Title: Multi-Stage Approximate Top-k Selection with Hardware-Aware Optimizer on Vector Processors
+
+URL Source: https://arxiv.org/pdf/2612.34744v1
+
+Published Time: Tue, 22 Dec 2026 06:53:44 GMT
+
+Number of Pages: 11
+
+Markdown Content:
+# Multi-Stage Approximate Top-k Selection with Hardware-Aware Optimizer on Vector Processors 
+
+Simon Haepers, Robin Geens, Chao Fang *, Marian Verhelst 
+
+MICAS, KU Leuven, Belgium 
+
+Abstract —Top-k selection is a critical bottleneck in workloads such as retrieval-augmented generation and long-context sparse attention, where AI accelerators must offload compare-and-swap operations to vector units that are orders of magnitude slower than matrix units. Prior two-stage approximate methods alleviate this bottleneck by partitioning the input into buckets, retaining a few candidates per bucket, and applying an exact top-k over the reduced pool. However, deploying two-stage approximate top-k on vector processors exposes three limitations: a steep recall–latency trade-off caused by the slow exact second stage, inefficient hardware mapping that leaves lanes idle and writes intermediate candidates to memory, and the lack of a general hardware-accurate model for parameter selection. Motivated by profiling on a Google TPU v6e, we present a hardware-aware framework for approximate top-k selection on vector processors. First, we propose a multi-stage algorithm that progressively narrows the candidate pool across inexpensive bucketing stages, making the final exact phase negligible. Second, we design a fused vector dataflow that vectorizes both across and within buckets while streaming intermediate values through registers. Third, we develop a joint algorithm-hardware model and optimizer to automatically select near-optimal configurations for a given vector processor and recall target. On the open-source Ara2 vector processor, our design runs 2.4–30 × faster than exact and 1.1–6.1 × faster than two-stage approximate top-k across 80–99% recall. On the TPU v6e at 90% recall, it runs 8.1–125 × faster than exact and 2.7–8.8 × faster than two-stage approximate top-k. 
+
+I. I NTRODUCTION 
+
+Top-k selection underlies many machine learning work-loads, including vector search [1], [2], retrieval-augmented generation [3], graph neural networks [4], [5], activation sparsity [6], [7], gradient sparsification [8], and federated learning [9], [10]. It has recently become critical to foundation-model inference [11]–[15], where sparse-attention mechanisms repeatedly select the most relevant tokens from long input sequences. As context lengths grow, top-k selection rather than attention itself dominates decode latency [16]. Profiling DeepSeek-V3.2 [11] sparse-attention decoding confirms this trend on a Google TPU v6e, where top-k accounts for 62% of the sparse-attention layer’s decode latency at a 1M-token context (Fig. 1, top left). On AI accelerators, top-k selection becomes a severe bot-tleneck compared to the preceding matrix product because its compare-and-swap operations run on vector processors (e.g., the VPU on Google TPUs [17]) rather than dedicated matrix units. Although vector processors are the standard hardware fallback for non-matrix operations across both cloud [17] and 
+
+> *
+
+Corresponding author: chao.fang@kuleuven.be Motivation Contributions                      
+
+> Exact Two-stage Ours
+> C.1 Algorithm C.2 Fused kernel
+> Work [Mops]
+> 00.5 1.0 1.5 13.8
+> 1.9×
+> TPU v6e latency [μs]
+> 024685
+> 2.3×
+> Footprint [kB]
+> 0100 200 300 1,024
+> 4.0×
+> C.1, C.2: N= 262,144, K= 8,192, recall 0.90
+> C.3 Modeling Joint model Algorithm
+> many variables: •S•Bi•′Ki
+> • dataflow • fusion • …
+> ≈ 10 10 possibilities Hardware
+> parameters: lanes, registers, memory bandwidth
+> Application
+> constraints:
+> N,K, recall, footprint
+> Optimizer Pareto front in ≈ 10 2scost recall partial chains recall, cost
+> Sparse attention layer
+> Indexer + attention Top-k
+> Accelerator (TPU v6e peak)
+> Matrix units
+> 918 Tops/s
+> Vector unit
+> 7.2 Tops/s
+> 128× lower
+> 00.2 0.4 0.6 215 217 219 220
+> TPU v6e decode latency [ms]
+> Top-k takes
+> 1.6×
+> as long as indexer + attention
+> Context length [tokens]
+> offloaded to
+
+Fig. 1: Top-k selection dominates sparse-attention decode latency as context length grows, limited by a vector processor’s lower throughput. We address this bottleneck with innovations in algorithm (C.1), kernel (C.2), and modeling (C.3). edge platforms [18], their peak throughput is far below that of matrix units (Fig. 1, bottom left). To alleviate this bottleneck, prior work introduces two-stage approximate top-k [19]–[21], which relaxes exactness to reduce computation and expose parallelism. The algorithm partitions the input into buckets, selects a small number of top elements from each bucket during the first stage, and runs an exact top-k over the reduced candidate pool in the second stage. Because early pruning can discard true top-k elements, approximation quality is measured by expected recall : the expected fraction of true top-k elements retrieved [19]. Despite delivering speedups, deploying two-stage approx-imate top-k efficiently on vector processors [18], [22], [23] exposes three fundamental limitations, requiring changes to the selection algorithm, kernel mapping, and parameter selection. First, two-stage selection faces a steep recall–latency trade-off because its second stage still performs an exact top-k. Specifically, achieving a target recall requires either retaining more elements per bucket, which increases the cost of the first stage, or passing a larger candidate pool to the slow final exact selection [20], [21] (Fig. 1, C.1). Second, existing implementations map poorly to vector processors: prior vector-processor designs assign one bucket per lane [19], [20], which limits parallelism to the bucket count and leaves lanes idle whenever fewer buckets are used. They also write intermediate 1
+
+Submitted to the IEEE International Symposium on Performance Analysis of Systems and Software (ISPASS 2027) arXiv:2612.34744v1 [cs.AR] 21 Dec 2026 candidates to memory between top-k stages [19]–[21], adding memory traffic and latency on cloud accelerators [17], [24], [25] while straining SRAM footprint and energy budgets on edge processors [18], [26] (Fig. 1, C.2). Third, prior parameter-selection methods either use only a recall bound [19] or rely on a coarse, TPU-specific roofline model [20]. Without a general, detailed hardware model, selecting configurations for a new processor or workload falls back to costly experimental sweeps [21] (Fig. 1, C.3). In this paper, we first profile top-k selection on a TPU to reveal its underlying inefficiencies. Guided by these insights, we propose a hardware-aware framework 1 for approximate top-k selection on vector processors that addresses the three limitations of prior two-stage methods. It combines a multi-stage algorithm that improves the recall–latency trade-off by progressively narrowing the candidate pool across multiple inexpensive selection stages, a fused dataflow that improves lane utilization and reduces intermediate memory traffic, and a joint algorithm-hardware model that replaces costly sweeps with automated parameter selection. Our contributions are as follows: 0) Hardware characterization of top-k (Sec. III). We profile top-k selection on a Google TPU v6e and show that frequent cross-lane data exchanges and shrinking parallelism keep ALU utilization low, motivating our next three contributions. 1) Multi-stage approximate top-k (Sec. IV). We formu-late approximate top-k as a chain of bucketing stages that progressively discard non-top-k elements, keeping every stage inexpensive, together with an upfront bit-reversal permutation for clustered inputs. 2) Fused vector processor dataflow (Sec. V). We design RVV [27] and Pallas [28] vector processor kernels that vectorize selection both across and within buckets and fuse consecutive selection stages, streaming intermediate values through registers instead of memory. 3) Automatic algorithm-hardware optimizer (Sec. VI). 
+
+We build a model coupling an analytical recall formu-lation with an accurate hardware model to select near-optimal multi-stage chains, lane mappings, and fusion boundaries for a given processor and recall target. We evaluate our framework via RTL simulation on open-source vector processors [18], [26], achieving 2.4–30 ×
+
+speedups over exact top-k and 1.1–6.1 × over two-stage ap-proximate top-k on Ara2 across 80–99% recall. We further evaluate it on a commercial Google TPU v6e, where our multi-stage method runs 8.1–125 × faster than exact top-k and 2.7–8.8 × faster than two-stage selection at 90% recall. II. B ACKGROUND 
+
+A. Exact Top-k Selection 
+
+Exact top-K selection [19], [21], [30] returns the K largest elements and their positions (in any order) from an N -element 
+
+> 1Code: https://github.com/multi-stage-approx-topk/Multi-Stage-Approximate-Top-k
+
+TABLE I: Recall targets of approximate top-k applications.        
+
+> Application Recall target(s) Nearest-neighbor search 95% [31]; 95–99.5% [32] Vector databases 80–99% [33]; 90–99% [2] Web search 90% [34]; 90.8%/71.9% [35] RAG 70–95% [36] Federated retrieval 67–97% [37] Sparse attention >95% [15]
+
+input. It is hard to parallelize because determining whether any element belongs in the global top-K depends on all inputs, e.g., forcing global synchronization on GPUs [21], [30]. Bitonic sort is widely used for parallel selection on vec-tor processors because its comparisons follow a fixed, data-independent schedule that maps directly onto vector lanes [29]. To select the top K without sorting all N inputs, Shanbhag et al. [29] partition the input into N/K segments of length K,sort each segment independently, and then iteratively merge pairs of sorted sequences across log 2(N/K ) levels. Each pairwise merge discards the K smaller elements and re-sorts the remaining K candidates via a bitonic merge, halving the active sequence count at each level until a single top-K
+
+sequence remains (Fig. 2(a)). 
+
+B. Approximate Top-k Selection 
+
+By relaxing exactness, approximate top-k methods allow a small fraction of true top-k elements to be missed in exchange for greater parallelism and lower latency. Prior work shows that LLMs are resilient to this approximation [7], [21], which we confirm on DeepSeek-V4-Flash’s perplexity in Sec. VII-E. One approach relies on value thresholding: RTop-K [38] iteratively refines a threshold via binary search to return exactly K elements, targeting large batches of short rows on GPUs. We distinguish approximate top-k from statistical top-k [6], [39], which instead applies a single estimated threshold without returning a fixed number of elements. Two-stage bucketed approximate top-k [19]–[21] avoids iterative searches by dividing the N inputs into B independent buckets processed in parallel without synchronization [21] (Fig. 3(a)). Instead of forwarding K values per bucket, each bucket retains only its K′ < K largest elements, and a final exact top-K reduces the resulting B · K′ candidates to K
+
+outputs. This relaxation is approximate because a true top-K
+
+element is discarded whenever at least K′ larger values land in its bucket. As a special case, SOFA [40] and HiRE’s DA-TOP-k [7] set B · K′ = K to skip the final exact top-K.Approximation quality is measured by expected recall, the fraction of true top-k elements retrieved [19]. Depend-ing on the application, required recall targets range from 70% to above 99% (Table I). For the bucketed methods above, under uniform input placement, the count X of true top-K elements in a bucket of size N/B follows X ∼
+
+Hypergeom( N, K, N/B ), and the expected recall is [20]: 
+
+E[recall ] = BK E[︁ min( X, K ′)]︁ , (1) which increases with both B and K′. Meeting a fixed recall target therefore forces a trade-off between stages 2(a) Workload                                                           
+
+> matrix product top-k
+> Bitonic top-k
+> KN/K
+> 1sort each sequence 2merge pairs, keep the top K
+> ∗ the x axis of (b)
+> ANM
+> ×BQCQNQK
+> 12
+> NMQK
+> ∗128 12,048 220 128 ∗100 13,824 1,024 1∗
+> 8,192 4,096 8,192 ∗216 217 218 219 220
+> N[tokens]
+> 00.2 0.4 0.6 0.8
+> Sparse attention
+> 2.4× 2.2× 2.2× 2.0× 2.0× 2832 128
+> Q[queries]
+> 010 20 30
+> Vector search
+> 1.8× 7.0× 21× 41× 64 256 1k 4k
+> K[activations]
+> 00.02 0.04
+> Activation sparsity
+> 0.3× 0.3× 0.4× 0.5×
+> 216 217 218 219
+> K[entries]
+> 020 40 60
+> Gradient sparsification
+> 27× 37× 35× 42× 110 100 1,000 10,000
+> Operations per HBM byte
+> 110 100 1,000
+> Throughput [Tops/s]
+> Matrix units 918 Tops/s Vector unit 7.2 Tops/s HBM, 1.64 TB/s
+> Sparse attention Vector search Activation sparsity Gradient sparsification Matrix products Bitonic top-k
+> 512 512 256 128 64 32 16 842
+> Sorted sequences of length K
+> 020 40 60 80
+> Utilization [%]
+> 12
+> Latency [ms]
+> (b) Latency breakdown (c) Roofline plot (d) Utilization per step
+> N= 2 20 ,K= 2,048, N/K= 512 Matrix product Top-k 2.0×: top-k ÷ product Cross-lane units ALU units
+
+Fig. 2: Comparing matrix products and bitonic top-k selection [29] on a Google TPU v6e: (a) profiled workloads and top-k network, (b) latency breakdown, (c) roofline plot, and (d) top-k ALU and cross-lane utilization per step. (Fig. 3(a)–(b)): a small K′ keeps per-bucket selection inex-pensive [20], [21] but requires a large B, enlarging the B · K′
+
+exact-stage pool; conversely, reducing B shrinks that pool only by raising K′ and per-bucket cost. Prior work selects (B, K ′)
+
+for a recall target using a closed-form bound for K′ = 1 [19], or minimizes the candidate pool B · K′ via Monte Carlo estimates of Eq. 1 and a TPU roofline model for K′ > 1 [20]. 
+
+C. Vector Units in Accelerators 
+
+AI accelerators pair high-throughput matrix units with a vector unit executing non-matrix operations such as elemen-twise operations, reductions, and top-k [17], [24], [25]. A vector unit applies each instruction across parallel lanes, using slide and permute instructions to exchange elements across lanes. Vector loads and stores achieve peak memory bandwidth on contiguous unit-stride accesses, whereas strided or indexed accesses incur significant throughput penalties (Fig. 6(b)). Crucially, peak vector throughput is orders of magnitude below matrix throughput [17], [41]. Top-k selection executes on these vector units as compare-and-swap networks, whose performance hinges on keeping all vector lanes occupied. III. P ROFILING OF TOP -K ON VECTOR PROCESSORS 
+
+To better understand the performance characteristics of top-k selection on vector processors, we profile four workloads on a Google TPU v6e: DeepSeek-V3.2 sparse-attention de-coding [11], batched vector search [1], feed-forward activation sparsity [6], [7], and gradient sparsification [8]. Each workload computes a matrix product C = AB with A ∈ RN ×M and 
+
+B ∈ RM ×Q, followed by top-K selection per column of C,or over all N Q entries for gradient sparsification (Fig. 2(a)). For a fair comparison, we isolate the indexer’s score matrix product and top-k selection for sparse attention, in contrast to the full attention layer in Fig. 1. As our baseline, we implement the bitonic top-k algorithm of Shanbhag et al. [29] in Pallas [28]. It sorts sequences of length K and pairwise merges sorted sequences while retaining the top K until K entries remain (Fig. 2(a)). We omit JAX’s built-in top_k [42] from this characterization because its XLA lowering varies unpredictably with input dimensions and underperforms our straightforward bitonic top-k implementation (by up to 4.8× in all but one tested configuration). Profiler traces measure latency, while hardware counters record HBM traffic and functional-unit utilization. 
+
+A. Profiling Results 
+
+Fig. 2(b) splits each workload’s latency into the matrix product and top-k selection. Top-k selection takes longer than the preceding matrix product in three of the four workloads. This gap widens because the matrix product scales efficiently on the matrix units as batch size or dimensions grow, whereas top-k selection scales linearly with the number of queries Q in vector search or must select across all N Q outputs at once in gradient sparsification. Only in single-token activation sparsity, where the matrix product streams a large weight matrix for one token, does top-k selection take less time. The roofline plot in Fig. 2(c) shows that every profiled top-k configuration lies to the right of the vector unit’s ridge point. Execution is therefore limited by the vector unit rather than by HBM memory bandwidth, consistent with prior TPU studies [20]. However, the vector unit’s peak throughput is orders of magnitude below the matrix units [17], [41], and top-k selection reaches less than half of even that vector peak. 
+
+Takeaway 1: Top-k selection is not memory-bandwidth-bound, but is restricted to a vector unit whose peak throughput is orders of magnitude below the matrix units, making top-k selection the dominant latency bottleneck. 
+
+Fig. 2(d) examines this low vector utilization across the sort and merge steps of bitonic top-k for the sparse-attention exam-ple ( N = 2 20 , K = 2 ,048 ). We identify three distinct regimes. First, sorting the independent segments achieves relatively high ALU utilization while relying less on the cross-lane units. Second, across the intermediate pairwise merges, heavy cross-lane data exchanges limit ALU throughput. Finally, in the last merge steps, having few active sequences limits available parallelism, leaving both units underutilized. Because ALU utilization remains low while cross-lane unit utilization is high, we conclude that bitonic top-k selection on vector units is limited by cross-lane data exchanges, analogous to thread synchronization in GPU top-k implementations [21], [30]. 3Takeaway 2: Bitonic top-k selection shifts between execu-tion regimes within a single operation, with ALU utilization severely limited by frequent cross-lane data exchanges and limited available parallelism. B. Motivation 
+
+Takeaways 1 and 2 directly motivate our three-part frame-work. First, accelerating top-k selection requires reducing total computation and minimizing the cross-lane exchanges of global merging. While two-stage approximate top-k [20], [21] reduces total computation, it still relies on a global final top-k that suffers the same cross-lane exchanges and low ALU utilization. Shrinking this final stage in a single bucketing step hits the recall–latency trade-off of Sec. II-B (Fig. 3(a)–(b)). We therefore propose multi-stage approximate top-k selection (Sec. IV), which progressively prunes candidates across par-allel bucketing stages so that every stage remains inexpensive and the low-utilization final top-k becomes negligible, or unnecessary depending on the recall target. Second, reducing candidate counts is insufficient if the remaining stages underutilize the ALUs or write intermediate pools to memory. Prior TPU kernels map one bucket per lane, idling lanes when B is small, and write intermediate pools to memory between stages [19], [20], as does prior GPU work [21]. An efficient vector processor dataflow must therefore pair across-bucket and within-bucket parallelism and fuse consecutive stages through registers (Sec. V). Third, Takeaway 2 shows that coarse roofline models [20] cannot accurately predict top-k latency: performance modeling must capture finer vector-processor details, particularly cross-lane exchanges and lane occupancy. Furthermore, because the execution profile evolves across steps of a single top-k operation, the hardware must be jointly modeled with the algorithm and dataflow. In addition, combining multi-stage chains, per-stage lane mappings, and fusion boundaries expands the design space to roughly 10 10 configurations at 
+
+N = 2 19 , requiring an automated joint-model optimizer to find near-optimal configurations without costly sweeps (Sec. VI). IV. M ULTI -S TAGE APPROXIMATE TOP -K
+
+Two-stage approximate top-k must trade off the cost of its first bucketing stage against the cost of its second, exact stage (Fig. 3(a)–(b)). Our insight is to keep the first stage inexpensive and replace the costly second stage with another approximate bucketing step. Iterating this replacement results in a chain of S parallel approximate stages followed by a much smaller final exact top-K (Fig. 3(c)). We first formalize this multi-stage chain and then model its expected recall. 
+
+A. The Multi-Stage Algorithm 
+
+We obtain the general algorithm by successively applying the bucketing stage of the two-stage formulation [20], [21] S
+
+times. Let N0 = N denote the input size. Stage i ∈ { 1, . . . , S }
+
+partitions its Ni−1 inputs into Bi contiguous buckets of ni =
+
+Ni−1/B i elements, keeps the K′ 
+
+> i
+
+largest of each bucket, and forwards those K′ 
+
+> i
+
+survivors: 
+
+Ni = Bi K′
+
+> i
+
+, N = N0 > N 1 > · · · > N S ≥ K. (2) 14 917 12811 615 13 16 4                             
+
+> N=12
+> top-K′top-K′top-K′top-K′top-K
+> 14 917 12811 615 13 16 417 14 8215 11 16 13 17 16 15 14
+> (a) Two-stage approx. (prior)
+> B=4 K′=2
+> Nf=8
+> top-K′top-K′top-K
+> 14 917 12811 615 13 16 417 14 916 15 13 17 16 15 14
+> (b) Two-stage approx. (prior)
+> B=2
+> K′=3
+> Nf=6
+> top-K′1top-K′1top-K′1top-K′1top-K′2top-K′2top-K
+> 14 917 12811 615 13 16 417 14 8215 11 16 13 17 14 816 15 13 17 16 15 14
+> (c) Multi-stage approx. (ours)
+> B1=4
+> N1=8, B2=2
+> K′1=2
+> K′2=3, N2=6
+> K=4 Parallelism high (large B)low (small B)high (large B1)Cost per bucket low (small K′) high (large K′) low (small K′1,N1/B2)Cost of final top-Khigh (large Nf)low (small Nf)low (small N2)
+
+Fig. 3: Approximate top-k keeps the K′ largest of each of B
+
+buckets, then reduces the Nf =K′B survivors with an exact top-K. At comparable recall, our multi-stage approach (c) combines the inexpensive stage of each of (a) and (b). Each stage’s parameters (Bi, K ′
+
+> i
+
+) are powers of two satisfying 
+
+K′ 
+
+> i
+
+< n i, and Bi divides Bi−1 so that every stage-i bucket merges Bi−1/B i whole buckets from stage i−1. After the 
+
+S approximate stages, an exact top-K over the remaining NS
+
+candidates produces the final output. When NS = K, this final exact top-K is omitted. The two-stage algorithm of Sec. II is the special case of S = 1 .Chaining achieves high recall with significantly less work. For N = 2 18 and K = 1 ,024 at a 0.99 target, a single 
+
+(256 , 8) stage yields 2,048 candidates but forces an expensive top-8 selection across the entire input. Conversely, chaining 
+
+(8192 , 4) followed by (256 , 8) matches the 0.992 recall and final pool size, while restricting the costly top-8 reduction to just one-eighth of the original input. For applications with varying N (e.g., sparse attention [11]), configuring Bi and K′ 
+
+> i
+
+for the maximum N prevents recall degradation for smaller inputs, allowing the dataflow (Sec. V) to naturally process fewer elements per bucket. 
+
+B. Expected Recall of a Stage Chain 
+
+A true top-K element is retrieved only if it survives every bucketing stage. Because contiguous rebucketing keeps sur-vivors from neighboring buckets grouped together, survival probabilities are coupled across stages and cannot be computed by multiplying independent per-stage survival probabilities. Instead, let Ri denote the number of true top-K elements surviving in a single stage-i bucket. Starting from X1 ∼
+
+Hypergeom( N, K, N/B 1) as in Eq. 1, each stage-i bucket merges ci = Bi−1/B i child buckets and retains at most 
+
+K′ 
+
+> i
+
+true top-K elements, giving the recurrence and overall expected recall: 
+
+R1 = min( X1, K ′
+
+> 1
+
+), Ri = min (︂∑︁ ci 
+
+> j=1
+
+R(j)
+
+> i−1
+
+, K ′
+
+> i
+
+)︂ ,
+
+E[recall] = BS
+
+K E[RS ],
+
+(3) 40.7 0.8 0.9 0.95 0.99   
+
+> Expected recall (model)
+> 0.4 0.7 0.9 0.95 0.99
+> Measured recall
+> y=x
+> N = 4,096–32,768, K = 512
+> Original score order Bit-reversal permutation (ours) Interlacing (prior) Measured ≥ expected
+
+Fig. 4: Measured versus expected recall on DeepSeek-V4-Flash indexer scores. The bit-reversal permutation restores uniformity and meets or exceeds expected recall. which generalizes Eq. 1 to S stages. Under sibling inde-pendence, the probability distribution of ∑︁ ci 
+
+> j=1
+
+R(j) 
+
+> i−1
+
+is the 
+
+ci-fold discrete convolution of Ri−1’s distribution, allowing us to propagate per-bucket survivor distributions analytically without expensive simulations. This analytical formulation relies on two assumptions. First, the sibling-independence assumption in the discrete convolu-tion ignores that a true top-K element landing in one bucket cannot appear in another (a weak negative correlation). We validate this approximation against 100 empirical trials across 1,671 configurations, confirming that it yields a conservative yet accurate estimate whose worst-case empirical average is only 0.004 below the analytical expectation. Second, stage 1 assumes that true top-K elements are uni-formly distributed across input positions. Real workloads can violate this assumption when top-K scores cluster spatially, such as in LLM sparse attention [11]. Prior two-stage work addresses clustering with interlacing [20], [21], which breaks on deeper chains (Fig. 4). To impose near-uniform placement throughout the chain, we introduce an inexpensive bit-reversal permutation mapping position p to bitrev( p). Intuitively, this is equivalent to interlacing candidates before every stage, yet requires only a single permutation at the start of the algorithm, which the preceding matrix product can produce directly in its output layout. Fig. 4 validates this bit-reversal permutation on the inputs of the top-k in DeepSeek-V4-Flash [43]. In the original score order, clustering degrades recall well below expectation, and interlacing as in prior work breaks on chains with two or more bucketing stages as later stages regroup clustered survivors, whereas the bit-reversal permutation meets or exceeds expected recall across all 96 chains. Unlike expected recall, execution cost depends on both these parameters and the hardware dataflow detailed next. V. F USED ELEMENT -P ARALLEL DATAFLOW 
+
+Keeping the ALUs utilized requires exposing sufficient par-allelism even in the later stages of a top-k chain, where fewer buckets remain (Takeaway 2). At the same time, passing candi-dates across stages must avoid excessive intermediate memory traffic. A bucketing stage exposes two parallel dimensions: across its Bi buckets and within the elements of each bucket. On a vector processor, the mapping of these dimensions onto its L vector lanes [18] determines both hardware utilization 1 2 3 45                    
+
+> top-K′1
+> reshape
+> top-K′2
+> x1 (B1,n1/K′1,K′1) = (4, 3, 2)
+> R1 (B1,K′1) = (4, 2)
+> x2 (B2,n2/K′2,K′2) = (1, 2, 4)
+> R2 (B2,K′2) = (1, 4)
+> (a) Bucket-parallel
+> ld/st alu alu ld/st ld/st alu alu ld/st
+> 0123lane
+> 12345
+> time
+> low utilization, round-trip through memory
+> for g ∈ 1..B1/L R ← ∅ parfor b ∈ 1..L for j ∈ 1..n1 R[b] ← serial_insert (x1[b,j], R[b])
+> R1 ← R
+> (b) Element-parallel
+> ld/st alu alu ld/st ld/st alu alu ld/st
+> 0123lane  123455
+> time work split over lanes
+> round-trip through memory
+> for g ∈ 1..B1*K1'/L R ← ∅ parfor b ∈ 1..L/K1' for c ∈ 1..n1/K1' R[b] ← par_merge( x1[b,c], R[b])
+> R1 ← R
+> (c) Fused element-parallel (ours)
+> ld/st alu alu ld/st ld/st alu alu ld/st
+> 0123lane  12553455
+> time no round-trip through memory
+> for t ∈ 1..B2*K2'/L for c2 ∈ 1..n2/K2' R1 ← ∅ parfor b1 ∈ 1..L/K1' for c1 ∈ 1..n1/K1' R1[b1] ← par_merge( x1[b1,c1], R1[b1]) x2 ← reshape(R1) parfor b2 ∈ 1..L/K2' R2[t,b2] ← par_merge( x2[b2], R2[t,b2])
+> in registers
+
+Fig. 5: Execution timelines of the three dataflows for a two-stage chain on an L = 4 -lane vector processor; the colors in the top illustration serve as the legend. and data movement. Fig. 5 contrasts the execution timelines of three such dataflows, where each lane pairs a load/store port ( ld/st ) for streaming memory with an arithmetic logic unit ( alu ) for selection, letting computation overlap with memory transfers. We examine two existing dataflows and their inefficiencies, then propose our fused dataflow. 
+
+A. Baseline Unfused Dataflows 
+
+The bucket-parallel dataflow [20] assigns one bucket per lane, as Fig. 5(a) shows, each maintaining a running top-K′
+
+> i
+
+selection through sequential insertion, leaving the execution depth equal to the bucket size. While common in prior vector-processor two-stage methods [19], [20], this approach suffers from two limitations. First, register file capacity bounds the choice of K′
+
+> i
+
+. Second, the bucket count Bi limits the number of active lanes. While batching independent problems can fill idle lanes, doing so expands the on-chip working set without reducing single-problem latency. Later stages with fewer buckets thus underutilize the processor, and the final top-K reduction collapses onto a single lane, whose registers cannot hold the entire selection. The element-parallel dataflow [29] exploits intra-bucket parallelism on vector lanes by applying exact bitonic selec-tion [29], [30] to distribute the running selection across K′
+
+> i
+
+lanes, as illustrated in Fig. 5(b). When K′ 
+
+> i
+
+< L , we batch 
+
+L/K ′ 
+
+> i
+
+buckets into one vector instruction, combining across-bucket and within-bucket parallelism to keep all L lanes active. 5A truncated bitonic network ( par_merge ) sorts each vector-width chunk and merges it into the running selection, reducing execution depth compared to sequential insertion. Moreover, since the preceding stage already emits sorted runs, redundant compare-exchange levels are skipped. Inter-lane exchanges use register-to-register slide instructions, though selections wider than a vector register require staging through on-chip memory. Despite keeping all lanes utilized within a stage, this unfused dataflow still writes every intermediate candidate pool to memory between stages, which fusion eliminates next. 
+
+B. Proposed Fused Element-Parallel Dataflow 
+
+Executing the stages one after the other keeps each inter-mediate candidate pool in memory until the next stage reads it. An edge vector processor must fit these pools into its small on-chip memory or send them off chip. Our fused element-parallel dataflow, as Fig. 5(c) shows, eliminates this overhead by streaming survivors directly between stages via registers. Prior work fuses the initial selection stage into the preceding GEMM [19], [20], overlapping that stage with the matrix units while still writing intermediate values between selection stages to memory. Our cross-stage fusion is orthogonal: rather than fusing selection into the score producer, we fuse consecutive selection stages with each other so intermediate values remain in registers instead of passing through memory. For each merged chunk, the producer computes only the necessary survivors and aligns them in registers for the consumer (reshape ). Because no intermediate pools reach memory, the on-chip footprint is restricted to the active chunk, keeping the occupied lanes continuously utilized. However, fusion can reduce parallelism because a fused group’s parallel width is limited by its narrowest (final) stage. Rather than imposing a fixed penalty, our joint model (Sec. VI) treats this trade-off as an optimization objective. It automatically sets fusion boundaries for a given processor, executing early stages independently to saturate lanes when necessary, and fusing the chain otherwise. We quantify the latency and on-chip memory benefits of our fused dataflow against both unfused baselines in Secs. VII-C and VII-D. VI. J OINT ALGORITHM -H ARDWARE MODELING 
+
+Takeaway 2 shows that simple roofline models cannot predict execution time accurately, making a more detailed hardware model critical for latency and energy efficiency. Recall depends only on the algorithm, whereas execution cost depends on the algorithm, dataflow, and hardware together. We therefore jointly model them, coupling our recall formulation (Sec. IV) with a hardware cost model to find Pareto-optimal chain depths, stage shapes, dataflows, and fusion boundaries. 
+
+A. Hardware Model 
+
+We represent a vector processor using a hardware preset 
+
+(L, r, V, μ, μ strided ), detailed in Fig. 6(a). The L vector lanes execute instructions in parallel using a vector register file (VRF) of r vector registers. Each register holds a V -word vector, striped as V /L words per lane. Slide instructions exchange elements between lanes directly within the regis-ters. Lanes transfer μ words per cycle to and from on-chip memory, while strided accesses may operate at a reduced rate, μstrided . This compact representation generalizes across vector architectures (instantiated for nine vector machines in Fig. 6(b)) while remaining accurate enough to identify near-optimal configurations (Sec. VII). 
+
+B. Cost Model 
+
+Given a hardware preset, the model evaluates a chain of multiple stages (its stage parameters {(Bi, K ′
+
+> i
+
+)}, per-stage dataflows, and fusion boundaries) along three dimensions: cycles, memory traffic, and on-chip footprint. 
+
+Cycles. A stage’s dataflow dictates its parallel workload, 
+
+Wi. The L lanes process these Wi units in ⌈Wi/L ⌉ waves. Because arithmetic and memory transfers overlap within a wave, the execution cost is governed by the slower op-eration. Additionally, every vector instruction (compute or memory) carries a fixed issue overhead. Since one instruction covers up to V elements, stage i issues Mi = ⌈mi/V ⌉
+
+memory instructions and, in the element-parallel dataflows, 
+
+Ii = ⌈2Biei/V ⌉ compute instructions for the ei compare-exchanges of each bucket. The total chain latency is t =∑︁ 
+
+> i
+
+[︁ max( ci⌈Wi/L ⌉, ⌈mi/L ⌉/μ ) + ocIi + omMi]︁ , where the unit’s compute cost ci = ucmp -swap  
+
+> i
+
+ccmp -swap + uslide  
+
+> i
+
+cslide 
+
+weights its compare-and-swap and cross-lane slide counts by their per-operation costs ( uslide  
+
+> i
+
+= 0 for same-lane and bucket-parallel operations), mi is the moved memory words, and oc,
+
+om are the per-instruction issue overheads. The final exact top-K reduction enters the sum as a single-bucket stage. 
+
+Memory traffic. The dataflow dictates the memory words moved per stage: mi = w (Ni−1 + Bi K′ 
+
+> i
+
++ si), where elements occupy w = 2 words (index + value). A stage loads Ni−1 inputs (allowing layout rearrangement, potentially at the reduced rate μstrided ) and stores Bi K′ 
+
+> i
+
+survivors. As long as a stage’s working set fits in the vector registers, compare-exchanges and cross-lane slides incur no memory traffic, but selections exceeding the r registers incur spill traffic (si). Cross-stage fusion reduces traffic solely by eliminating boundary accesses, omitting the producer’s store ( w B i K′
+
+> i
+
+)and the consumer’s load ( w N i). 
+
+Footprint. The footprint represents the chain’s peak on-chip SRAM requirement per batch element: F = max i(Dlive  
+
+> i
+
++
+
+Dspill  
+
+> i
+
+), where Dlive  
+
+> i
+
+is the resident SRAM pool size during stage i and Dspill  
+
+> i
+
+is the SRAM for candidates that overflow the registers. We exclude the fixed vector register file because it is dedicated core storage that does not scale with batch size. Input elements stream in tiles from the preceding operator and never enter F , and fusion shrinks Dlive  
+
+> i
+
+by streaming intermediate values through registers so only the active chunk and fused-group output buffer occupy SRAM. 
+
+C. Branch-and-Bound Optimizer 
+
+To navigate this design space, our optimizer uses a branch-and-bound search that constructs chains one stage at a time, enumerating valid stage parameters (Bi, K ′
+
+> i
+
+), dataflows, and 6Vector Processor On-chip Memory      
+
+> 12Lane L
+> ALU cross-lane
+> …
+> μ,μstrided
+> VRF VRF  Vector Reg. File
+> …
+> rregs
+> VL
+
+(a) Hardware model.                                               
+
+> Processor L V/L μμstrided Mem Ara2 [18] 832 1 0.125 †*AraXL [22] 64 32 1?*Ocelot3 [26] 810.25 0.036 †*SiFive X280 [23] 442?256 kB Vitruvius+ [44] 864 2?*Golden Cove [45] 16 120.17 2 MB Zen 5 [46] 16 120.08 1 MB A64FX [47] 16 120.25 8 MB TPU v6e [41] 1,024 1 1.1 †0.16 †128 MB
+
+(b) Processor features. 
+
+Fig. 6: (a) Hardware model and (b) processor parame-ters: L lanes, V/L [words/lane/register], bandwidth μ, μ strided 
+
+[words/cycle/lane], and on-chip SRAM (*: configurable; ?: not reported; †: measured). Our TPU kernels never access memory with a stride, so the TPU preset sets μstrided = μ.1× 2× 5× 10× 20×      
+
+> Model-predicted speedup
+> 0.5× 1× 2× 5× 10× 20×
+> RTL-simulated speedup
+> Correct order Ara2: 91% Ocelot3: 91% 24816 80.25× 0.5× 1× 2× 4× 8×
+> Speedup vs. best of 12 samples
+> Ara2 lanes Ocelot3
+> Optimizer faster median
+
+Fig. 7: Joint-model validation on unseen chains: (left) pairwise ranking; (right) speedup over random sampling. fusion boundaries. Appending a stage to a partial chain strictly decreases expected recall (Eq. 3) and can only increase total hardware cost. We therefore maintain a lower bound on the final cost of any completion of a partial chain: it sums the costs of the stages chosen so far and counts a stage’s output store only once the following stage is not fused with it. Using this bound, the branch-and-bound optimizer prunes any partial chain that already misses the recall target, exceeds a resource budget, or has a lower-bound cost worse than a complete solution found so far. Likewise, if two partial chains reach the same intermediate state (same pool size, sorted-run length, and fusion state), any remaining stages add the same hardware cost to both. The optimizer therefore discards any strictly worse partial chains. Because neither pruning rule drops an optimal chain, the resulting Pareto fronts are globally optimal under the cost model. Strictly speaking, exact state matching requires the two partial chains to share the same per-bucket survivor distribution (Sec. IV). For speed on large problems, we instead compare only their expected recall. We validate this approximation against exhaustive enumeration on problems of up to 4.2 million configurations, confirming identical Pareto fronts. Across roughly 10 10 possibilities at 
+
+N = 2 19 , this search completes in ∼ 10 2 s on a CPU, yielding Pareto fronts of cycles against traffic or footprint at fixed recall, or cycles against recall under a footprint budget. VII. E VALUATION 
+
+A. Experimental Setup 
+
+Because commercial accelerators such as the TPU expose their microarchitecture only through their compiler, we first calibrate and validate the joint model via cycle-accurate RTL simulation on two open-source RISC-V Vector (RVV) 1.0 [27] processors, Ara2 [18] and Ocelot3 [26], before confirming our speedups on the TPU v6e. The hardware model is configured with the parameters in Fig. 6(b). Every reported RTL cycle count is derived from simulating our custom RVV kernel on the RTL implementations of Ara2 and Ocelot3. While RTL cycles are measured empirically, recall and memory footprint are evaluated analytically, as both are inherently design-time quantities. We report expected recall (Eq. 3) instead of measuring a single random input vector in RTL, providing a statistical baseline across all inputs after applying the bit-reversal permutation of Sec. IV. Similarly, memory footprint is calculated as described in Sec. VI. To calibrate the cost model, we fit its per-operation constants (ccmp -swap , cslide , oc, and om) via a one-time grid search over randomly sampled multi-stage kernel configurations (chains). For each (N, K ) problem and dataflow, we sample four valid power-of-two chains of up to six stages with an expected recall of at least 0.90 , giving up to 12 kernels per problem. In total, we simulate 816 kernels across 68 problems on Ara2 (2–16 lanes, N = 16 ,384 –262 ,144 , K = 512 –4,096 ) and 
+
+293 kernels across 25 problems on Ocelot3 ( N = 4 ,096 –
+
+65 ,536 , K = 64 –1,024 ). Half of the chains are used to fit the constants, and the other half is held out for validation. The search balances a log-ratio error across all dataflows to ensure no single configuration dominates the fit. A single calibrated set of constants serves all lane configurations of Ara2, while another single set serves Ocelot3. We also port our kernels to the TPU v6e of Sec. III in Pallas [28]. All evaluated kernels, including the exact bitonic baseline of Sec. III, run with inputs resident in VMEM, as if fused with the preceding matrix product, and we report device time without fixed call overhead. One TPU vector instruction covers 8 × 128 32-bit words (sublanes × lanes), so the joint model counts L = 1 ,024 .
+
+B. Optimizer Validation 
+
+Since the optimizer generates all evaluated chains, we first validate its search efficacy. On the 408 validation chains, cycle predictions show a 12% median error. However, the search fundamentally relies on pairwise comparisons, requiring the model to correctly rank configurations rather than predict absolute costs. For each (N, K ) problem, we pair every two validation chains and check whether the model correctly ranks the faster one. As Fig. 7 (left) shows, it achieves 91% 
+
+pairwise accuracy on Ara2. Crucially, the two chains of a misordered pair differ by a median of only 10% in RTL-simulated latency, rendering such ranking errors inexpensive. The validation transfers to Ocelot3, where the model orders 
+
+91% of held-out pairs correctly, with misordered pairs 14% 
+
+apart. We also evaluate how well the optimizer outperforms random sampling. Fig. 7 (right) shows the speedup of the fastest of the three chains our model selects (one per dataflow) over the best chain found by random sampling with a budget of 12 simulated samples per problem. The model outperforms 7030 60 90                   
+
+> N = 16,384 RTL-simulated latency [kCycles]  K/N = 1/128
+> K=128 040 80 120
+> K/N = 1/64
+> K=256 060 120 180
+> K/N = 1/32
+> K=512 080 160 240
+> K/N = 1/16
+> K=1,024 10.99 0.95 0.90 0.80
+> E[recall]
+> 0600 1,200 1,800
+> N = 262,144 RTL-simulated latency [kCycles]
+> K=2,048 10.99 0.95 0.90 0.80
+> E[recall]
+> 0800 1,600 2,400 K=4,096 10.99 0.95 0.90 0.80
+> E[recall]
+> 01,500 3,000 4,500 K=8,192 10.99 0.95 0.90 0.80
+> E[recall]
+> 02,000 4,000 6,000 K=16,384
+> highway (exact) exact bitonic, elem. two-stage (prior), bucket (prior) two-stage (prior), dataflow chosen by our model multi-stage (ours), dataflow chosen by our model
+
+Fig. 8: RTL-simulated latency on 8-lane Ara2 [18] comparing selection algorithms (exact, two-stage, multi-stage) and dataflows (bucket-parallel, element-parallel, and fused element-parallel; Sec. V) across problem sizes N , K/N ratios, and recall targets. Our multi-stage approach outperforms exact [29], [48] and two-stage [20] baselines. 0 5                    
+
+> Peak SRAM per batch element [kB]
+> 0.7 0.8 0.9 0.95 0.99
+> Expected recall
+> latency ≤ 100 kCycles 050
+> RTL-simulated latency [kCycles]
+> SRAM ≤ 8 kB 05
+> Peak SRAM per batch element [kB]
+> latency ≤ 100 kCycles 050 100
+> RTL-simulated latency [kCycles]
+> SRAM ≤ 8 kB 050 100 150 200
+> Peak SRAM per batch element [kB]
+> latency ≤ 10,000 kCycles 01,000 2,000
+> RTL-simulated latency [kCycles]
+> SRAM ≤ 128 kB
+> N = 16,384, K = 128 N = 16,384, K = 256 N = 262,144, K = 4,096
+> two-stage, bucket multi-stage (ours), bucket two-stage, elem. (ours) multi-stage (ours), fused elem. (ours) ≥ 0.99 better
+
+Fig. 9: Pareto fronts of expected recall versus peak SRAM under a fixed latency budget (left of each pair) and versus RTL-simulated latency under a peak SRAM budget (right) on 8-lane Ara2 [18]. this 12-sample random baseline in most cases, winning on 67 
+
+of 68 problems on Ara2 and 21 of 25 on Ocelot3. 
+
+C. Latency 
+
+Having validated the search, we evaluate the multi-stage algorithm to determine if increased depth improves uncon-strained latency. Fig. 8 demonstrates that our approach consis-tently outperforms all baselines across all evaluated problem sizes, K/N ratios, and recall targets. Against the strongest exact baseline, the fastest measured exact chain of our joint model, our multi-stage chain is 2.4× to 30 × faster ( 5.3× to 
+
+127 × over the bitonic kernel [29] alone); against Highway’s VQSelect [48], 12 × to 412 ×, reflecting the high cost of exact selection. The two-stage bucket-parallel baseline, which runs the method of Samaga et al. [20] on our kernels with its (B, K ′)
+
+parameters likewise chosen by our joint model at S = 1 ,is 1.1× to 6.1× slower. This gap highlights the single-stage trade-off: a single bucketing stage either leaves a large candi-date pool for the final exact reduction or requires an expensive deep selection. Conversely, our multi-stage chain distributes this reduction across inexpensive, high-recall stages. Relaxing the recall target widens our advantage in most cases, as a longer chain leverages this slack across multiple stages to further shrink the final pool. Smaller K/N ratios also generally widen our advantage by requiring a larger reduction, peaking at a 6.1× speedup at the largest N . The final exact top-K takes 38% to 83% of the two-stage baseline’s latency, whereas 26 of our 32 chains end exactly at K and skip it. To isolate the two sources of these speedups (algorith-mic depth and dataflow fusion), we first apply our dataflow choice to a standard two-stage method (yellow bars). At 
+
+N = 262 ,144 , K/N = 1 /128 , and a recall target of 0.90 ,this yields a modest 1.3× speedup. Its single stage has no neighbor to fuse with: fusion pays off between stages, keeping intermediate elements on-chip to make deeper chains practical. By enabling additional stages without a memory bottleneck, the fused multi-stage approach achieves a further 
+
+3.9× speedup over the two-stage chain with our dataflow. Ultimately, the significant unconstrained latency gains stem from algorithmic depth unlocked by the fused dataflow. 
+
+D. Pareto-Optimal Recall under Resource Budgets 
+
+Evaluating the fused dataflow requires strict memory con-straints. While unconstrained comparisons permit arbitrary memory usage, deployed selectors share SRAM with upstream operators. Fig. 9 therefore constrains either latency or peak on-chip SRAM to determine the maximum reachable recall. 80.7 0.8 0.9 0.95 0.99 1.0 
+
+> Expected recall
+> −0.02 00.02 0.04 0.06
+> Perplexity change [%]  Two-stage Multi-stage (ours) Exact top-512, 3 runs
+
+Fig. 10: DeepSeek-V4-Flash perplexity change on PG-19 (95% book-bootstrap CIs) relative to exact top-512. Across all six panels of Fig. 9, our fused multi-stage chain dominates the Pareto front and is the only method that reaches 0.99 recall in every case. Under a fixed cycle budget (left panels), the bucket-parallel baselines reach 0.99 recall only at N = 262 ,144 , where they need 1.4× more peak SRAM. Under a strict SRAM cap (right panels), both bucket-parallel baselines saturate below 0.99 recall, whereas both element-parallel designs reach 0.99, with our fused multi-stage chain running up to 1.8× faster than the two-stage baseline. This scaling stems from combining multi-stage reduction and fused execution. Unfused bucket-parallel stages material-ize entire intermediate pools in memory, exhausting on-chip SRAM at larger sizes. Conversely, fused stages stream data through registers, buffering only the active chunk. Neither technique suffices alone: deep bucket-parallel chains exceed the SRAM budget, and two-stage element-parallel chains must pass large candidate pools through memory to preserve recall, costing cycles. Our fused multi-stage chain keeps wide interior pools on-chip and reduces the final memory handoff. 
+
+E. Application-Level Evaluation: Sparse-Attention LLM 
+
+Our framework optimizes kernels for a given recall tar-get, but how much recall loss is acceptable depends on the downstream application. To evaluate end-task sensitivity, we replace the exact top-512 in every sparse-attention layer of DeepSeek-V4-Flash [43] with our chains, using the bit-reversal permutation. We evaluate ten two-stage chains and ten multi-stage chains from the 8-lane Ara2 joint model’s Pareto front, spanning expected recalls from 0.70 to 0.99. We evaluate teacher-forced perplexity via chunked prefill in vLLM [49] across the full PG-19 test set [50] (100 books, 10.97M tokens split into 141 contiguous chunks of up to 131k tokens). We retain exact selection on each chunk’s first 4,096 tokens and score perplexity over all subsequent tokens, where every selection uses our approximate chain. The whiskers in Fig. 10 are 95% bootstrap confidence intervals over 2,000 resamples of the 100 books. Ideally, approximate selection introduces zero perplexity degradation beyond the baseline sparse-attention model. Both two-stage and multi-stage chains change perplexity about as much as repeated runs of the unmodified model differ (Fig. 10). In all 20 configurations, measured recall exceeds expected recall. 
+
+F. Real-World Deployment on TPU v6e 
+
+To validate our framework on commercial hardware, we evaluate the eight (N, K ) problems of Fig. 8 at recall 0.90 128 256 512 1,024       
+
+> K
+> 0123N = 16,384
+> 2,048 4,096 8,192 16,384
+> K
+> 0510
+> N = 262,144 Latency [μs]
+> bitonic top-k (exact) two-stage multi-stage (ours)
+
+Fig. 11: TPU v6e kernel latency at recall 0.90 comparing the exact bitonic baseline of Sec. III against joint-model-selected two-stage and multi-stage chains. on the TPU v6e (Fig. 11). Using the same calibration flow as Ara2, the joint model selects both the two-stage baseline and our multi-stage chain, which we compare against the exact bitonic baseline of Sec. III. Across all eight problems, our chains run 8.1× to 125 × faster than exact selection and 2.7×
+
+to 8.8× faster than the two-stage baseline. Fig. 1 (C.2) instead shows a fused chain: slower, but with an 8× smaller footprint. These speedups stem from addressing both bottlenecks iden-tified in Sec. III: reducing compare-exchange work and raising ALU utilization by avoiding cross-lane stalls (Takeaway 2). In all eight configurations, the two-stage baseline still requires a cross-lane-heavy final exact top-K, which our multi-stage chains eliminate by progressively narrowing the candidate pool to K. Hardware counters confirm that this also raises ALU utilization: for instance, at N = 262 ,144 and K = 4 ,096 ,our multi-stage chain reaches 76% ALU utilization with zero cross-lane wait cycles, compared to 32% for exact bitonic selection and 36% for the two-stage baseline. VIII. C ONCLUSION 
+
+We presented a hardware-aware framework for approximate top-k selection on vector processors that overcomes the recall– latency, mapping, and modeling limitations of prior two-stage methods. Guided by profiling on a Google TPU v6e, our design combines a multi-stage algorithm that progres-sively narrows the candidate pool across inexpensive buck-eting stages, a fused element-parallel dataflow that streams intermediate values through registers to sustain lane utilization and shrink on-chip SRAM footprint, and a joint algorithm-hardware model and optimizer that automatically select near-optimal configurations for a given processor and recall target. Across open-source RISC-V vector processors and a Google TPU v6e, our framework runs up to 125 × faster than exact top-k and up to 8.8× faster than two-stage baselines, raises TPU ALU utilization to 76% , and preserves LLM perplexity. ACKNOWLEDGMENT 
+
+This project has been partly funded by the European Re-search Council (ERC) under grant agreement No. 101088865, the Flanders AI Research Program, and long-term structural Methusalem funding by the Flemish Government. The re-sources and services used in this work were provided by the VSC (Flemish Supercomputer Center), funded by the Research Foundation – Flanders (FWO) and the Flemish Government. 9REFERENCES [1] J. Johnson, M. Douze, and H. J´ egou, “Billion-scale similarity search with GPUs,” IEEE Transactions on Big Data (TBD) , vol. 7, no. 3, pp. 535–547, 2021. [2] J. Mohoney, D. Sarda, M. Tang, S. R. Chowdhury, A. Pacaci, I. F. Ilyas, T. Rekatsinas, and S. Venkataraman, “Quake: Adaptive indexing for vector search,” in 19th USENIX Symposium on Operating Systems Design and Implementation (OSDI) , 2025, pp. 153–169. [3] P. Lewis, E. Perez, A. Piktus, F. Petroni, V. Karpukhin, N. Goyal, H. K¨ uttler, M. Lewis, W.-t. Yih, T. Rockt¨ aschel, S. Riedel, and D. Kiela, “Retrieval-augmented generation for knowledge-intensive NLP tasks,” in 
+
+Advances in Neural Information Processing Systems (NeurIPS) , vol. 33, 2020, pp. 9459–9474. [4] H. Peng, X. Xie, K. Shivdikar, M. A. Hasan, J. Zhao, S. Huang, O. Khan, D. Kaeli, and C. Ding, “MaxK-GNN: Extremely fast GPU kernel design for accelerating graph neural networks training,” in Proceedings of the 29th ACM International Conference on Architectural Support for Programming Languages and Operating Systems (ASPLOS), Volume 2 ,2024, pp. 683–698. [5] J. De Schouwer, H. S´ aez de Oc´ ariz Borde, and X. Dong, “ k-maximum inner product attention for graph transformers and the expressive power of GraphGPS,” in Proceedings of the Geometry-grounded Representa-tion Learning and Generative Modeling Workshop (GRaM) at ICLR 2026 , 2026, pp. 145–183. [6] C. You, K. Wu, Z. Jia, L. Chen, S. Bhojanapalli, J. Guo, U. Evci, J. Wassenberg, P. Netrapalli, J. J. Willcock, S. Subramanian, F. Chern, A. Andreev, S. Pathak, F. Yu, P. Jain, D. E. Culler, H. M. Levy, and S. Kumar, “Spark Transformer: Reactivating sparsity in transformer FFN and attention,” in Advances in Neural Information Processing Systems (NeurIPS) , vol. 38, 2025. [7] Y. Samaga B. L., V. Yerram, C. You, S. Bhojanapalli, S. Kumar, P. Jain, and P. Netrapalli, “HiRE: High recall approximate top-k estimation for efficient LLM inference,” arXiv preprint arXiv:2402.09360 , 2024. [8] Y. Lin, S. Han, H. Mao, Y. Wang, and W. J. Dally, “Deep gradient compression: Reducing the communication bandwidth for distributed training,” in International Conference on Learning Representations (ICLR) , 2018. [9] F. Sattler, S. Wiedemann, K.-R. M¨ uller, and W. Samek, “Robust and communication-efficient federated learning from non-i.i.d. data,” IEEE Transactions on Neural Networks and Learning Systems (TNNLS) ,vol. 31, no. 9, pp. 3400–3413, 2020. [10] D. Rothchild, A. Panda, E. Ullah, N. Ivkin, I. Stoica, V. Braverman, J. Gonzalez, and R. Arora, “FetchSGD: Communication-efficient feder-ated learning with sketching,” in Proceedings of the 37th International Conference on Machine Learning (ICML) , 2020, pp. 8253–8265. [11] DeepSeek-AI, “DeepSeek-V3.2: Pushing the frontier of open large language models,” arXiv preprint arXiv:2512.02556 , 2025. [12] X. Lai, W. Xu, Y. Yang, Q. Chen, Y. Xu, L. Zeng, X. Li, H. Sun, H. Zhu, V. Zhang, J. Hu, J. Li, R. Gao, Z. Li, S. Zhu, J. Zhou, and P. Zhao, “MiniMax sparse attention,” arXiv preprint arXiv:2606.13392 , 2026. [13] J. Yuan, H. Gao, D. Dai, J. Luo, L. Zhao, Z. Zhang, Z. Xie, Y. Wei, L. Wang, Z. Xiao, Y. Wang, C. Ruan, M. Zhang, W. Liang, and W. Zeng, “Native sparse attention: Hardware-aligned and natively trainable sparse attention,” in Proceedings of the 63rd Annual Meeting of the Association for Computational Linguistics (ACL) , 2025, pp. 23 078–23 097. [14] J. Tang, Y. Zhao, K. Zhu, G. Xiao, B. Kasikci, and S. Han, “QUEST: Query-aware sparsity for efficient long-context LLM inference,” in 
+
+Proceedings of the 41st International Conference on Machine Learning (ICML) , 2024, pp. 47 901–47 911. [15] D. Liu, M. Chen, B. Lu, H. Jiang, Z. Han, Q. Zhang, Q. Chen, C. Zhang, B. Ding, K. Zhang, C. Chen, F. Yang, Y. Yang, and L. Qiu, “RetrievalAttention: Accelerating long-context LLM inference via vector retrieval,” in Advances in Neural Information Processing Systems (NeurIPS) , vol. 38, 2025, pp. 54 358–54 385. [16] L. Cheng, R. Zhao, T. Liu, M. Li, X. Qiao, K. Duan, Y.-J. Chen, X. Chen, B. D. Rouhani, and J. Yang, “Guess-Verify-Refine: Data-aware top-k for sparse-attention decoding on Blackwell via temporal correlation,” arXiv preprint arXiv:2604.22312 , 2026. [17] N. Jouppi, G. Kurian, S. Li, P. Ma, R. Nagarajan, L. Nai, N. Patil, S. Subramanian, A. Swing, B. Towles, C. Young, X. Zhou, Z. Zhou, and D. A. Patterson, “TPU v4: An optically reconfigurable supercomputer for machine learning with hardware support for embeddings,” in 50th Annual International Symposium on Computer Architecture (ISCA) ,2023, pp. 1–14. [18] M. Perotti, M. Cavalcante, R. Andri, L. Cavigelli, and L. Benini, “Ara2: Exploring single- and multi-core vector processing with an efficient RVV 1.0 compliant open-source processor,” IEEE Transactions on Computers (TC) , vol. 73, no. 7, pp. 1822–1836, 2024. [19] F. Chern, B. Hechtman, A. Davis, R. Guo, D. Majnemer, and S. Kumar, “TPU-KNN: K nearest neighbor search at peak FLOP/s,” in Advances in Neural Information Processing Systems (NeurIPS) , vol. 35, 2022, pp. 15 489–15 501. [20] Y. Samaga, V. Yerram, S. R. Babbula, P. Jain, and P. Netrapalli, “A faster generalized two-stage approximate top-k,” Transactions on Machine Learning Research (TMLR) , 2026. [21] O. Key, L. Ribar, A. Cattaneo, L. Hudlass-Galley, and D. Orr, “Approx-imate top-k for increased parallelism,” in NeurIPS 2024 Workshop on Adaptive Foundation Models: Evolving AI for Personalized and Efficient Learning , 2024. [22] N. K. Purayil, M. Perotti, T. Fischer, and L. Benini, “AraXL: Aphysically scalable, ultra-wide RISC-V vector processor design for fast and efficient computation on long vectors,” in 2025 Design, Automation & Test in Europe Conference (DATE) , 2025, pp. 1–7. [23] SiFive Inc., “SiFive Intelligence X280 data sheet,” Release 21G3, 2022. [24] A. Firoozshahian, J. Coburn, R. Levenstein, R. Nattoji, A. Kamath, O. Wu, G. Grewal, H. Aepala, B. Jakka, B. Dreyer, A. Hutchin, U. Diril, K. Nair, E. K. Aredestani, M. Schatz, Y. Hao, R. Komuravelli, K. Ho, S. Abu Asal, J. Shajrawi, K. Quinn, N. Sreedhara, P. Kansal, W. Wei, D. Jayaraman, L. Cheng, P. Chopda, E. Wang, A. Bikumandla, A. Karthik Sengottuvel, K. Thottempudi, A. Narasimha, B. Dodds, C. Gao, J. Zhang, M. Al-Sanabani, A. Zehtabioskuie, J. Fix, H. Yu, R. Li, K. Gondkar, J. Montgomery, M. Tsai, S. Dwarakapuram, S. Desai, N. Avidan, P. Ramani, K. Narayanan, A. Mathews, S. Gopal, M. Nau-mov, V. Rao, K. Noru, H. Reddy, P. Venkatapuram, and A. Bjorlin, “MTIA: First generation silicon targeting Meta’s recommendation sys-tems,” in 50th Annual International Symposium on Computer Architec-ture (ISCA) , 2023, pp. 1–13. [25] H. Liao, J. Tu, J. Xia, H. Liu, X. Zhou, H. Yuan, and Y. Hu, “Ascend: A scalable and unified architecture for ubiquitous deep neural network computing,” in 2021 IEEE International Symposium on High-Performance Computer Architecture (HPCA) , 2021, pp. 789–801. [26] K. Senthil Kumar and K.-Y. Chen, “Ocelot3: Full vector “V” extension for BOOM,” RISC-V International blog, 2025. [27] RISC-V International, RISC-V “V” Vector Extension , 2021, version 1.0. [Online]. Available: https://github.com/riscv/riscv-v-spec/releases/ tag/v1.0 [28] The JAX Authors, “Pallas: A JAX kernel language,” https://docs.jax.dev/ en/latest/pallas/index.html, 2024, accessed: Nov. 24, 2026. [29] A. Shanbhag, H. Pirk, and S. Madden, “Efficient top-k query processing on massively parallel hardware,” in Proceedings of the 2018 Interna-tional Conference on Management of Data (SIGMOD) , 2018, pp. 1557– 1570. [30] J. Zhang, A. Naruse, X. Li, and Y. Wang, “Parallel top-k algorithms on GPU: A comprehensive study and new methods,” in Proceedings of the International Conference for High Performance Computing, Networking, Storage and Analysis (SC) , 2023, pp. 1–13. [31] S. Jayaram Subramanya, Devvrit, H. V. Simhadri, R. Krishnaswamy, and R. Kadekodi, “DiskANN: Fast accurate billion-point nearest neighbor search on a single node,” in Advances in Neural Information Processing Systems (NeurIPS) , vol. 32, 2019. [32] J. Ren, M. Zhang, and D. Li, “HM-ANN: Efficient billion-point nearest neighbor search on heterogeneous memory,” in Advances in Neural Information Processing Systems (NeurIPS) , vol. 33, 2020, pp. 10 672– 10 684. [33] M. Chatzakis, Y. Papakonstantinou, and T. Palpanas, “DARTH: Declar-ative recall through early termination for approximate nearest neighbor search,” Proceedings of the ACM on Management of Data (PACMMOD) ,vol. 3, no. 4, pp. 242:1–242:26, 2025. [34] Q. Chen, B. Zhao, H. Wang, M. Li, C. Liu, Z. Li, M. Yang, and J. Wang, “SPANN: Highly-efficient billion-scale approximate nearest neighborhood search,” in Advances in Neural Information Processing Systems (NeurIPS) , vol. 34, 2021, pp. 5199–5212. [35] P. Adams, M. Li, S. Zhang, L. Tan, Q. Chen, M. Li, Z. Li, K. M. Risvik, and H. V. Simhadri, “DistributedANN: Efficient scaling of a single DiskANN graph across thousands of computers,” in The 1st Workshop 
+
+10 on Vector Databases at the 2025 International Conference on Machine Learning (ICML) , 2025. [36] A. Leto, C. Aguerrebere, I. Bhati, T. Willke, M. Tepper, and V. A. Vo, “Toward optimal search and retrieval for RAG,” in Second NeurIPS Workshop on Attributing Model Behavior at Scale (ATTRIB) , 2024. [37] A. Prayoonwong, Y.-C. Hsu, X.-J. Ye, P.-K. Lu, C.-H. Wang, and C.-Y. Chiu, “Dense vector retrieval in data federation,” in 2025 Asia Pacific Signal and Information Processing Association Annual Summit and Conference (APSIPA ASC) , 2025, pp. 1317–1322. [38] X. Xie, Y. Luo, H. Peng, and C. Ding, “RTop-K: Ultra-fast row-wise top-k selection for neural network acceleration on GPUs,” in The Thirteenth International Conference on Learning Representations (ICLR) , 2025, pp. 81 200–81 214. [39] Hugging Face, “Gemma 3n: Model documentation of the Transformers library,” https://huggingface.co/docs/transformers/model doc/gemma3n, 2025, accessed: Dec. 9, 2026. [40] H. Wang, J. Fang, X. Tang, Z. Yue, J. Li, Y. Qin, S. Guan, Q. Yang, Y. Wang, C. Li, Y. Hu, and S. Yin, “SOFA: A compute-memory optimized sparsity accelerator via cross-stage coordinated tiling,” in 
+
+Proceedings of the 57th IEEE/ACM International Symposium on Mi-croarchitecture (MICRO) , 2024, pp. 1247–1263. [41] Google Cloud, “TPU v6e,” https://cloud.google.com/tpu/docs/v6e, 2024, accessed: Nov. 24, 2026. [42] J. Bradbury, R. Frostig, P. Hawkins, M. J. Johnson, Y. Katariya, C. Leary, D. Maclaurin, G. Necula, A. Paszke, J. VanderPlas, S. Wanderman-Milne, and Q. Zhang, “JAX: Composable transformations of Python+NumPy programs,” https://github.com/jax-ml/jax, 2018. [43] DeepSeek-AI, “DeepSeek-V4: Towards highly efficient million-token context intelligence,” arXiv preprint arXiv:2606.19348 , 2026. [44] F. Minervini, O. Palomar, O. Unsal, E. Reggiani, J. Quiroga, J. Marimon, C. Rojas, R. Figueras, A. Ruiz, A. Gonzalez, J. Mendoza, I. Vargas, C. Hernandez, J. Cabre, L. Khoirunisya, M. Bouhali, J. Pavon, F. Moll, M. Olivieri, M. Kovaˇ c, M. Kovaˇ c, L. Dragi´ c, M. Valero, and A. Cristal, “Vitruvius+: An area-efficient RISC-V decoupled vector coprocessor for high performance computing applications,” ACM Transactions on Architecture and Code Optimization (TACO) , vol. 20, no. 2, pp. 1–25, 2023. [45] Intel Corp., “Intel 64 and IA-32 architectures optimization reference manual,” Order no. 248966, Golden Cove / Sapphire Rapids chapters, 2023. [46] B. Cohen, M. Subramony, and M. Clark, “Next generation “Zen 5” core,” in 2024 IEEE Hot Chips 36 Symposium (HCS) , 2024, pp. 1–27. [47] Fujitsu Ltd., “A64FX microarchitecture manual,” v1.8.1, 2022. [48] Google, “Highway: Performance-portable, length-agnostic SIMD with runtime dispatch,” https://github.com/google/highway, 2026, accessed: Jul. 16, 2026. [49] W. Kwon, Z. Li, S. Zhuang, Y. Sheng, L. Zheng, C. H. Yu, J. E. Gonzalez, H. Zhang, and I. Stoica, “Efficient memory management for large language model serving with PagedAttention,” in Proceedings of the 29th Symposium on Operating Systems Principles (SOSP) , 2023, pp. 611–626. [50] J. W. Rae, A. Potapenko, S. M. Jayakumar, C. Hillier, and T. P. Lill-icrap, “Compressive transformers for long-range sequence modelling,” in International Conference on Learning Representations (ICLR) , 2020. 
+
+11
