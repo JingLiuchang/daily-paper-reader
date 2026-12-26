@@ -1,0 +1,776 @@
+Title: PocketGraph: Just-in-Time Knowledge Graphs for Efficient RAG
+
+URL Source: https://arxiv.org/pdf/2612.31845v1
+
+Published Time: Tue, 22 Dec 2026 01:50:26 GMT
+
+Number of Pages: 28
+
+Markdown Content:
+# PocketGraph: Just-in-Time Knowledge Graphs for Efficient RAG 
+
+Senem Işık *
+
+Stanford University 
+
+Nina Mishra 
+
+Amazon AWS 
+
+Supriya Nagesh 
+
+Amazon AWS 
+
+Amin Saberi 
+
+Stanford University 
+
+Tal Wagner 
+
+Tel Aviv University Amazon AWS 
+
+Abstract 
+
+Graph retrieval-augmented generation (GraphRAG) has emerged as a powerful paradigm for equip-ping large language models with relational knowledge stored in graphs to support multi-hop reasoning. A central challenge is how to construct these knowledge graphs efficiently. Most methods build the graph upfront, before observing a single user query, incurring substantial costs to extract and store knowledge that subsequent queries may never use. We present PocketGraph, a lightweight GraphRAG method that requires no upfront graph construction and builds a lean graph on the fly, deciding when to build, use, and adapt it based on the query demand. To do so, a query router inspired by online caching, together with a simple rule that grows the graph around its most central entities, maintains a compact memory of highly reusable knowledge and controls the cumulative cost across graph construction, retrieval, and query answering. On query streams derived from diverse multi-hop question-answering benchmarks and real-world timestamped search logs, PocketGraph maintains competitive answer quality while storing at least 71% fewer relations than established graph construction methods and reduces total tokens for answering, retrieval, and online graph construction combined by up to 23% relative to standard RAG. Its savings grow as queries concentrate on recurring topics and adapt as user interests shift, enabling progressively more token-efficient GraphRAG over time with a small, slowly growing storage overhead. 1
+
+Keywords: Retrieval-Augmented Generation · GraphRAG · Knowledge Graphs. 
+
+# 1 Introduction 
+
+Retrieval-augmented generation (RAG) has become the de facto approach for grounding large language models in domain-specific knowledge, helping them answer specialized queries with reduced risk of hallucination. It does so by retrieving relevant evidence from an external corpus at query time and adding it to the model’s context window to guide answer generation. Knowledge-graph-based RAG, often referred to as GraphRAG, extends this approach by organizing the corpus into a graph whose nodes represent important entities (people, organizations, locations, key terms, concepts, . . . ) and whose edges (or hyperedges) encode relations among them. By linking facts across documents, this data structure brings together evidence that no single document contains in full. These relations are particularly useful for complex queries that require combining specific information from seemingly unrelated passages, which may have low embedding similarity to the query or to each other and, therefore, be overlooked by traditional vector-based retrieval [36]. This potential to support multi-hop reasoning has motivated much interest in GraphRAG over the past few years [8–10, 13–16, 22–24, 26, 34, 41–43]. 
+
+*Corresponding author: senemi@stanford.edu. Work done while at Amazon Web Services (AWS).  
+
+> 1All experimental code is available at https://github.com/senemashak/pocketgraph .
+
+1arXiv:2612.31845v1 [cs.IR] 19 Dec 2026 Offline Graphs POCKETGRAPH Stream of queries         
+
+> When was the Golden Gate Bridge built?
+> LLM Retrieve Build
+> What is the climate like in San Francisco?
+> LLM Retrieve Build
+> Why is the Golden Gate Bridge painted orange?
+> LLM Retrieve Build
+> Why is San Francisco so foggy in summer?
+> LLM Retrieve Build LLM
+> &Documents retrieved &Documents retrieved &Documents retrieved Stored edge Newly added edge Retrieved edge
+> Build
+> Empty graph Document corpus
+> Offline Graphs POCKETGRAPH
+
+Stream of queries       
+
+> When was the Golden Gate Bridge built?
+> LLM Retrieve Build
+> What is the climate like in San Francisco?
+> LLM Retrieve Build
+> Why is the Golden Gate Bridge painted orange?
+> LLM Retrieve Build
+> Why is San Francisco so foggy in summer?
+> LLM Retrieve Build LLM
+> &Documents retrieved &Documents retrieved &Documents retrieved Stored edge Newly added edge Retrieved edge
+> Empty graph
+> Entire document corpus
+
+Figure 1: Left: Offline GraphRAG methods build the knowledge graph for the entire corpus in advance, incurring substantial upfront costs. Right: PocketGraph builds a compact graph as queries arrive, processing relevant documents on demand. The graph grows richer over time, lowering the cost of answering future queries. 
+
+Despite this interest, constructing and retrieving from knowledge graphs efficiently remains an open problem. Many existing methods incur substantial upfront latency and token costs to build a graph offline before seeing a single user query. Moreover, recent benchmarks show that graph-based retrieval does not consistently improve answer quality and can even hurt on queries that require retrieving a single atomic fact [36]. Recent work has sought to reduce this cost [8, 10], but methods often shift costs between offline corpus indexing (including graph construction) and query answering (including graph retrieval) without necessarily improving the Pareto frontier of indexing cost and query answering cost while preserving answer quality. This is where our first contribution lies: PocketGraph makes GraphRAG efficient across both graph construction and answer generation .A second challenge is the high noise-to-signal ratio: static graphs built offline can be wasteful because they are oblivious to query workloads and, hence, aim for broad corpus coverage. For example, Figure 6 (left) shows the knowledge graph of a book from GraphRAG-Bench [36] built using a prominent GraphRAG method, where high-degree hubs include generic entities and many entities are cut off from the rest of the graph. Such artifacts can make important relational information harder to retrieve and distract the model during reasoning [19], motivating our second main contribution: PocketGraph builds a lean graph that is granular only for the most useful parts of the corpus. 
+
+Our starting observation is that user queries provide a valuable signal for identifying these parts. It is well known that queries to search engines and conversational agents often follow a power-law distribution [2, 30, 31]. Examples of specific domains where this phenomenon has been observed include image retrieval, recommendation systems, and video streaming [11, 12, 29]. User queries can also change over time, reflecting seasonal patterns and major one-off events that may not be represented in historical data. TripClick, a dataset of approximately 5.2 million user interactions with the Trip health search engine collected between 2013 and 2020, illustrates both patterns [28]: many distinct topics (e.g., antimicrobial activity of medicinal plants) occur only a few times, while a small number (e.g., asthma pregnancy) recur frequently (Figure 7). In fact, Bergman et al. [2] find that TripClick’s exact-match query frequencies fit a Zipfian distribution with an exponent of approximately 0 .627. Beyond exact duplicates, Bergman et al. [2] also show that differently worded queries in TripClick cluster in embedding space, since paraphrases, spelling variants, and synonym substitutions preserve the semantic meaning of the query and, therefore, are likely to preserve its approximate embedding as well. Moreover, TripClick data show that, while COVID-19-related queries were uncommon before February 2020, they increased sharply, peaking in April (Figure 7 in Appendix C), closely tracking global interest in the COVID-19 pandemic. Together, these patterns motivate caching and reusing evidence for semantically similar queries [1, 2], with a bias toward recency to track changing information needs. 2Centering graph construction on user queries unifies our two contributions. PocketGraph (Figure 1) starts with an empty knowledge graph, eliminating upfront graph-construction costs. Instead, it builds the graph online from retrieved corpus information, guided by queries that are frequent across the stream or recently popular. This creates a rent-or-buy trade-off: repeatedly process long passages for these queries, or invest in adding edges representing the relational information found in the associated passages to the online graph, where future use may outweigh the immediate storage and construction costs. This leads to our main research question: What is the minimum that an online knowledge graph should remember to answer future queries effectively and efficiently? 
+
+Our key insight is that the topology of the online graph itself can guide what to store in it even when future queries are unknown. Since every relation was extracted for an earlier query, frequently queried entities tend to become central in the online graph. A new relation between central entities, e.g., those with high PageRank (see Definition 1), is therefore more likely to be reused than one involving entities new to the graph. Using these essentially free signals within the online knowledge graph, our algorithm surgically decides which additional relations to keep by weighing their expected future reuse against their immediate graph-construction cost. Naturally, the system heavily relies on traditional vector retrieval early in the query stream but in-creasingly retrieves from the graph as the knowledge graph matures. Subgraphs retrieved from the online knowledge graph later in the stream provide cheaper, faster, and cleaner access to relational information that an LLM would otherwise have to repeatedly extract from longer passages. This amortizes the construction costs and improves efficiency over time. 
+
+# 2 Related Work 
+
+(Graph)RAG is a rich and rapidly developing area, where much of the literature so far has focused on retrieval over knowledge graphs constructed offline, with growing attention to construction efficiency and online adaptation. It first gained momentum with Microsoft (MS) GraphRAG, which extracts entities and relations, detects communities, and generates community summaries to support corpus-wide queries [9]. LightRAG is a simpler, faster variant that finds relevant entities with vector search and retrieves their one-hop neighborhoods [13]. Taking a memory-inspired approach, HippoRAG and HippoRAG 2 use personalized PageRank for retrieval [14, 15]. FlowRAG uses frequency-aware graph flow [42], while HyperRAG captures facts involving multiple entities through hyperedges [21]. Complementary work studies retrieval over existing graphs: G-Retriever selects compact evidence through a prize-collecting Steiner tree formulation [16], while GNN-RAG uses a GNN to identify paths connecting the relevant entities [26]. These methods can be fast at query time, but constructing graphs from a corpus upfront can still incur substantial costs. Agentic approaches, such as IRCoT [33], allow intermediate reasoning and evidence to guide subsequent searches. Youtu-GraphRAG additionally coordinates graph construction and retrieval through a shared schema and query decomposition [8]. The trade-off is additional query-time work. Reinforcement learning further enables agents to learn when and how to retrieve: Search-R1, Graph-R1, and KG-R1 train models to coordinate reasoning with search or graph access [20, 23, 24]. GraphRAG-R1 explicitly balances answer quality against retrieval calls [40], while EvoGraph-R1 also learns to refine an evolving multimodal hyper-graph [22]. These approaches can improve query-time decisions, but training with reinforcement learning requires repeatedly sampling and evaluating retrieval trajectories, adding heavy computational cost before deployment. Reward design also remains challenging, as illustrated by reward hacking in KG-R1’s PPO ablation, where the agent fabricated retrieved evidence [23]. As briefly noted for EvoGraph-R1, online adaptation offers another direction. In this setting, CrackIVF is the closest work in spirit to our method and a key inspiration: it incrementally builds a vector index for 3approximate nearest-neighbor search around the query workload, aiming to minimize both time-to-query 
+
+and cumulative cost [25]. We apply this principle to build an online knowledge graph. Within GraphRAG, several methods likewise reconsider what to construct upfront and what to compute at query time. LogicRAG avoids upfront graph construction by building dependency graphs to guide reasoning within a single query, but it discards the graph once the query is answered [5]. As such, it cannot improve efficiency over time by treating the graph as a shared memory, a key feature of PocketGraph. LazyGraphRAG constructs a lightweight concept graph upfront, deferring slow LLM relevance assessment and claim extraction to query time [10]. 2 CompactRAG extracts a large number of atomic query–answer pairs upfront and then uses lightweight models for intermediate reasoning and multiple calls to the main LLM per query [37]. Relink advocates a “reason-and-construct” paradigm over “build-then-reason” [19]. However, it also incurs substantial costs at both stages of the pipeline: it constructs a knowledge graph offline and adapts it at query time through multiple additional LLM calls to rerank candidates, extract missing relations... LinearRAG reduces upfront construction costs by avoiding LLM-based relation extraction. It then uses this light graph to guide passage retrieval at query time, improving retrieval quality without reducing query-time token costs, since it still retrieves the same number of passages as standard RAG [43]. Conversational memory systems such as Mem0 𝑔 also build graphs incrementally, but use multiple LLM calls for entity extraction, relationship generation, and conflict resolution, adding substantial cost to online graph construction [6]. These approaches redistribute work between construction and answering, but reducing their combined cost below standard RAG remains an especially demanding target: standard RAG requires no graph construction and answers each query with a single LLM call. PocketGraph does so while also building its graph over the same query stream. Our results show that PocketGraph’s savings can more than repay construction costs. This yields our key distinction: PocketGraph answers queries while building an online graph at a lower combined cost than standard RAG as user demand concentrates on important parts of the corpus, with a small, slowly growing storage footprint. Table 2 in the appendix compares our contributions with existing methods. 
+
+# 3 Our Method: PocketGraph 
+
+Let G = (𝑉 , 𝐸 ) be the initially empty knowledge graph that PocketGraph builds online, treating it as 
+
+shared memory across the query stream (𝑞 𝑡 )𝑇 𝑡 =1. Here, 𝑉 is the set of entities, and each edge 𝑒 = (𝑠, 𝑟, 𝑜 ) ∈ 𝐸 
+
+represents a relational fact with subject entity 𝑠 , relation 𝑟 , and object entity 𝑜 . For each query 𝑞 𝑡 , relevant passages are retrieved from corpus C through traditional vector search. (We use dense vector retrieval, ranking items by the cosine similarity of their unit-normalized embeddings to the query embedding.) Algorithm 1 gives the full procedure for one query, and Figure 2 illustrates it. We next dive deeper into each component (Appendix F discusses parameter selection). 
+
+3.1 When should we build & use the graph? 
+
+Investing in a memory system—in our case, a knowledge graph—is worthwhile only when its information is likely to be reused. We therefore build and use the graph for queries that resemble recurring or recently surging topics, and answer all others with standard RAG (Lines 1–3). To do so, the query router (Algorithm 2) acts as a wrapper around our method and keeps two complementary caches of past queries: least-frequently-used (LFU) and least-recently-used (LRU), each holding up to 𝑚 queries. (Streaming heavy-hitter methods, such as Space-Saving [27], could also be used to track frequent query representatives.) An incoming query produces a hit if its cosine similarity to any cached query is at least 𝜏 route . A query with no match in a cache 
+
+> 2LazyGraphRAG moves the LLM processing of graph communities from indexing to query time but does not remove it. This step, the most expensive in MS GraphRAG, remains costly wherever it is performed.
+
+4Query qt  
+
+> 1
+
+Query router   
+
+> Cache: recent and frequent queries Hit if qt is similar to a cached query. Otherwise, miss.
+
+Standard RAG Answer 
+
+Miss & add qt to cache Hit & update the frequency and recency of qt 
+
+&Retrieve Build the graph    
+
+> Add important edges and filter unneeded ones. (Relations are linked to their source documents during construction.) 2
+
+LLM      
+
+> Use full text until edges from the document have been added to the graph ρtimes; then retrieve its linked relations. 3
+
+×  
+
+> Documents retrieved
+> Stored edge Newly added edge Retrieved edge Filtered-out candidate edge
+
+Figure 2: A single query’s journey through the PocketGraph pipeline. 1⃝ The query router routes queries similar to recent or frequent cached queries to PocketGraph. On a miss, it caches the new query and uses standard RAG. 2⃝ On a hit, the cache is updated. Then, we retrieve relevant documents and subgraphs using standard RAG and a graph retrieval algorithm, respectively. After 𝜌 rounds of relation extraction from a document, we retrieve its compact stored relations in place of its full text, reducing input-token costs. One LLM call then answers the query and extracts new relations. 3⃝ The edge filter adds the used relations and, of the other extracted relations, those attached to the graph’s most central entities (by PageRank), up to a fixed share, balancing their potential value for future queries against immediate graph-construction cost. 
+
+Algorithm 1 PocketGraph: processing query 𝑞 𝑡 
+
+Require: corpus C, graph G, past retrieval counts c𝑑 , retrieval budgets 𝑘 doc and 𝑘 edge , count threshold 𝜌 , deduplication threshold 𝜏 dedup , edge score 𝜋 (sum of the PageRank percentiles of the edge’s endpoints) and keep share 𝛾 (filter); scores 𝑆 of the candidate edges proposed so far 
+
+1: if not Router( 𝑞 𝑡 , 𝑡 ) then 
+
+2: return StandardRAG( 𝑞 𝑡 , C)
+
+3: end if 
+
+4: documents ← VectorRetrieve( 𝑞 𝑡 , C, 𝑘 doc )
+
+5: context-docs ← retrieved documents 𝑑 with c𝑑 < 𝜌 
+
+6: doc-graphs ← past relations extracted from (i.e., linked to) retrieved 𝑑 with c𝑑 ≥ 𝜌 
+
+7: retrieved-edges ← GraphRetrieve( G, 𝑞 𝑡 , 𝑘 edge ) ∪ doc-graphs 
+
+8: (answer , used-edges , other-edges ) ← LLM (𝑞 𝑡 , retrieved-edges , context-docs )
+
+9: for each candidate 𝑒 in used-edges ∪ other-edges do 
+
+10: 𝑒 ← Deduplicate (G , 𝑒, 𝜏 dedup )
+
+11: if 𝑒 ∈ other-edges then 𝑆 ← 𝑆 ∪ { 𝜋 (𝑒 )} 
+
+12: if 𝑒 ∈ used-edges or 𝜋 (𝑒 ) is in the top share 𝛾 of 𝑆 then 
+
+13: Add( G, {𝑒 })
+
+14: end if 
+
+15: end for 
+
+16: Increment the count c𝑑 of every document 𝑑 in context-docs 
+
+17: return answer 
+
+is inserted into that cache. When a cache is full, the least-frequently-used (LFU) cache evicts the query with the fewest hits, capturing popular topics that recur over the whole stream, while the least-recently-used (LRU) cache evicts the query whose last hit is oldest, capturing recent surges such as COVID-19 queries in 5TripClick. A hit in either cache routes the query to PocketGraph. Falling back to standard RAG otherwise is by design: unlike other GraphRAG methods, we avoid building a graph we are unlikely to use when similar queries rarely recur! In this case, the overhead is very small (only cache lookup and maintenance, since standard RAG already computes the query embedding). 
+
+Algorithm 2 Query router 
+
+Require: LRU cache 𝑄 𝑅 , LFU cache 𝑄 𝐹 , capacity 𝑚 , threshold 𝜏 route  
+
+> 1:
+
+function Router( 𝑞 𝑡 , 𝑡 ) 
+
+> 2:
+
+𝑀 ← { 𝑞 ∈ 𝑄 𝑅 ∪ 𝑄 𝐹 : cos (𝜙 (𝑞 𝑡 ), 𝜙 (𝑞 )) ≥ 𝜏 route } 
+
+> 3:
+
+for 𝑄 ∈ { 𝑄 𝑅 , 𝑄 𝐹 } do  
+
+> 4:
+
+if 𝑀 ∩ 𝑄 ≠ ∅ then  
+
+> 5:
+
+Update the closest match: time 𝑡 (LRU), count +1 (LFU)  
+
+> 6:
+
+else  
+
+> 7:
+
+If full, evict 𝑄 ’s least recently (LRU) or frequently used (LFU) entry  
+
+> 8:
+
+Insert 𝑞 𝑡 : time 𝑡 (LRU) or count 1 (LFU)  
+
+> 9:
+
+end if  
+
+> 10:
+
+end for  
+
+> 11:
+
+return 𝑀 ≠ ∅ 
+
+> 12:
+
+end function 
+
+3.2 What should the graph remember? 
+
+For a query that hits either cache, PocketGraph returns two lists of relations stated in the passages (Line 8; see the prompt in Appendix H): the used relations that supported the answer and every other relation, whether or not it helped answer the current query. 3 The used relations enable explicit evidence attribution without an additional LLM call. As related queries arrive, used relations accumulate around popular entities, allowing high-degree nodes, i.e., hubs , to emerge in the graph. Storing used relations alone, however, may omit important relations encountered in the passages. Figure 5 shows the trade-off: Used only, which stores only used relations, has lower filter recall (defined in Appendix D), so it misses relations later queries need; All, which stores every extracted relation, reaches full recall but costs more, even exceeding standard RAG on some streams (vertical lines mark standard RAG’s cost). We therefore design a filter to select which of these additional relations to keep, as described next. 
+
+Edge Filter. We use PageRank to measure how central each entity is in the graph: 
+
+Definition 1 (PageRank) . For 𝛽 ∈ ( 0, 1), the PageRank of an entity 𝑣 is its stationary probability under the following random walk on the current undirected graph. At each step, the walker moves to a uniformly chosen neighbor with probability 𝛽 and to a uniformly chosen entity with probability 1 − 𝛽 .4
+
+When a candidate edge 𝑒 = (𝑠, 𝑟, 𝑜 ) is proposed, we score it by 𝜋 (𝑒 ) = pr (𝑠 ) + pr (𝑜 ), where pr (𝑥 ) is the PageRank percentile of entity 𝑥 among the entities currently in the graph, and pr (𝑥 ) = 0 if 𝑥 is not in the graph yet. We keep 𝑒 if its score is in the top 𝛾 fraction of all candidate scores observed so far in the stream, or if the graph is still empty (Lines 10–14 of Algorithm 1). Because this cutoff adapts to each stream, it keeps roughly the same fraction of candidates on every corpus, which helps the filter generalize across corpora. This filter reflects our view that graph structure provides an important signal for deciding which relations to store, beyond its role in retrieving relevant information from the corpus. Indeed, a relation    
+
+> 3We store individual relations rather than whole answers: a new query may need only a few facts from several previous answers, and individual relations are more compact to store and let us include only the relevant facts in the LLM’s context window.
+> 4We use the standard PageRank damping factor 𝛽 =0.85 [4].
+
+6is more likely to be needed again when it attaches to an entity that earlier queries have already brought into the graph, and more so when that entity has become central. PageRank is a natural measure of this centrality: it reflects how often a random walk on the graph visits an entity, which is high when the entity has many neighbors or is linked to frequently visited ones. Before filtering, Deduplicate matches a candidate’s endpoints to existing entities; on insertion, a candidate is dropped if a matching relation already connects them. Both steps use cosine similarity above 
+
+𝜏 dedup (Appendix F). This step is key to connecting information across passages through shared entities and relations. 
+
+3.3 How should we retrieve and answer based on the graph? 
+
+It remains to specify the retrieval algorithm we use. For GraphRetrieve (Line 7), we use Cosine, which returns the top-𝑘 edge edges by cosine similarity between the query embedding and each edge’s relation-statement embedding. All main results use the default budget of 𝑘 edge = 15 edges. Appendix E describes two graph-aware alternatives inspired by LightRAG [13] and G-Retriever [16], which we adapt to keep the retrieved evidence compact and to use temporal and query-frequency signals. In our ablations, they yield only marginal gains over Cosine (Table 3). 
+
+3.3.1 Cheaper, faster, and cleaner access to information over time 
+
+Once a corpus item has been retrieved 𝜌 times and thus repeatedly processed to extract relations into the knowledge graph, we switch to its graph representation : subsequent retrievals provide the LLM with its stored edges in place of its text. This is possible because every relation the LLM extracts cites (is linked to) the passage it was read from (the source field, e.g., “Doc 2”, of Prompt 1 in Appendix H), and the graph keeps, for each passage, the relations linked to it. When vector search retrieves a switched passage, its text is left out of the Passages block of the prompt and its stored relations are added to the Graph facts 
+
+block, next to the edges returned by GraphRetrieve; when every retrieved passage has been switched, the prompt omits the two relation lists, and the LLM only answers. This replacement is key to reducing input-token costs while supporting multi-hop reasoning , as answers increasingly reuse compact, connected 
+
+relations rather than long passages. It also lets the graph stop growing naturally : as user interests stabilize, the same passages recur, and once they have been read 𝜌 times, we reuse their stored relations without extracting new ones from them! Thus, even as queries on these topics keep being routed to PocketGraph, the graph stops growing. In fact, once every retrieved passage has been switched, we do not even ask the LLM to report relations, maximizing efficiency in this case. Retrieval also stays scalable: cosine retrieval can use the same highly scalable vector indexes as standard RAG, and the retrieval budget limits the relations supplied to the LLM, keeping its context window in check. PocketGraph answers the query and extracts new relations in a single LLM call (Line 8 of Algorithm 1), matching standard RAG’s one call per query, so graph construction adds no LLM calls by design. It does add output tokens for the extracted relations, and since output tokens are generated sequentially whereas input tokens are processed in parallel, these can take more time than the input tokens the graph saves. Importantly, however, the user need not wait for them ! The prompt asks for the answer first, followed by the relations (Prompt 1 in Appendix H), so with streaming, the user receives the complete answer before relation extraction finishes, and the graph is updated afterwards. The latency we report includes this extra work. If one instead considers user latency , defined as the time from the arrival of a query to the last token of its answer, PocketGraph is expected to be faster than standard RAG whenever it reads fewer input tokens, since until the last token of the answer, it has no reason to generate more tokens than standard RAG. 74 Datasets & Query Generation 
+
+We evaluate PocketGraph on query streams generated from two datasets from GraphRAG-Bench [36]: Novel, containing 20 pre-20th-century novels from the Project Gutenberg library (hereafter NovelBench), and Medical, integrating domain data from the National Comprehensive Cancer Network (NCCN) clinical guidelines (hereafter MedicalBench). We also use three standard Wikipedia-based multi-hop QA bench-marks, MuSiQue [32], 2WikiMultihopQA [18], and HotpotQA [38], and TripClick [28], a real-world dataset of timestamped query and click logs collected from a health Web search engine from 2013 to 2020. We divide the GraphRAG-Bench and Wikipedia corpora into chunks of about 140 tokens (about 95 words) on average. TripClick’s documents are abstracts of medical articles, which are relatively short, so we use them as given without further chunking (about 450–490 tokens on average). GraphRAG-Bench and the Wikipedia benchmarks give a set of queries that require graph reasoning, but do not reflect real-world query streams, where topic popularity fluctuates over time and query frequencies tend to follow a skewed distribution across topics. We therefore construct query streams that combine recurring information needs with new multi-hop compositions, following the popularity-based generation of Falchi et al. [11] and the Zipfian query sampling of MedRAG-Zipf [2]. For each benchmark, we first build a gold graph whose gold edges are the entity (subject)–relation–entity (object) facts needed to answer its queries. 5 This step follows the established practice of generating multi-hop questions around relational requirements sampled from a graph [35]. Then, we rank entities by their number of linked queries. 6 Each stream position samples an entity rank 𝑟 from the 𝐾 entities with Zipfian probability 𝑃 (𝑟 ) ∝ 𝑟 −𝑠 , normalized over 𝑟 = 1, . . . , 𝐾 , and then one of that entity’s queries uniformly at random. The exponent 𝑠 is set per stream: a larger 𝑠 concentrates the stream on fewer entities and gives high concentration , a smaller 𝑠 gives 
+
+low concentration . Each position then applies one of four operations to the sampled query, drawn uniformly among those available for it: 7 (1) Original: asks the query as is, for example, “Who wrote Frankenstein?” (2) Paraphrase: rewords a query while preserving its answer and supporting evidence, for example, “Who is the author of Frankenstein ?” (3) Merge: selects a related query (one sharing an entity) and combines the two into one requiring information from both, for example, combining publication-date queries into “Which was published first, Frankenstein or Dracula?” (4) Bridge: selects a related query and connects the two through a shared entity to form a reasoning chain, for example, combining “Who wrote Frankenstein?” and “Where was Mary Shelley born?” into “Where was the author of Frankenstein born?” 8 Streams have 3,000 queries for each Wikipedia benchmark and MedicalBench, and 1,000 per novel in NovelBench. The base queries are all original queries of each NovelBench novel (about 100-200 per novel, 71–137), nearly all of the 2,062 queries of the released MedicalBench subset, and about 5,300 queries subsampled from each Wikipedia benchmark (out of 112,779 HotpotQA, 192,606 2WikiMultihopQA, and 24,814 MuSiQue queries across all published splits). Fitting a Zipf law to the query frequencies of each of our final streams gives exponents of about 0.4–0.65 at low concentration and 0.7–1.0 at high concentration , the latter approaching the classic Zipf law (exponent 1). 9 As noted before, prior caching work models request popularity with Zipf exponents between 0 and 1 [2, 39], as observed in real logs. Our streams cover both regimes: TripClick query logs have an exponent of 0.627 [2], within our low-concentration range, and page requests in Web-access traces have exponents of 0.64–0.83 [3], mostly within our high-concentration range.   
+
+> 5NovelBench and 2WikiMultihopQA provide these edges directly; for MedicalBench, HotpotQA, and MuSiQue, we derive them from the annotated evidence with Claude Haiku 4.5.
+> 6Each query is linked to the most specific entity of its gold edges, the one mentioned in the fewest passages. Entities that appear in more than 20% of the passages, such as a novel’s narrator, are skipped. A query with no other entity is ranked last, as if it were an entity of its own.
+> 7A query that shares no entity with another query has no merge or bridge.
+> 8Merge and bridge create new combinations of evidence requirements, so related queries may need relations that earlier queries did not use.
+> 9NovelBench spans the widest range: its fitted exponents are about 0.4 at low and about 1 at high concentration, while those of MedicalBench and the Wikipedia benchmarks lie between about 0.55 and 0.8.
+
+81M 2M 4M 8M 16M 32M 64M 128M 256M  
+
+> total tokens : offline + online (log scale)
+> 48% 49% 50% 51% 52%
+> answer quality
+> (ACC - LLM-based)
+> LightRAG Microsoft GraphRAG HippoRAG 2 Youtu-GraphRAG
+> PocketGraph
+> answer quality
+> (ACC - LLM-based)
+> answer quality
+> (ROUGE-L)
+> online tokens per query
+> (building & answering)
+> offline cost
+> (tokens)
+> 50% 52% 20% 23% 10K 2K
+> Average of 4 streams generated from GraphRAG-Bench
+> PocketGraph
+> Youtu-GraphRAG HippoRAG 2 Microsoft GraphRAG LightRAG
+
+Figure 3: PocketGraph improves the Pareto frontier, averaged over 4 GraphRAG-Bench streams: NovelBench and MedicalBench at high and low concentration, each NovelBench stream first averaged over its 20 novels. Left: total tokens per stream (offline cost plus online tokens for every query) versus ACC (an LLM-based answer-quality metric introduced in GraphRAG-Bench [36]); the offline cost is building the stream’s corpus graph before any query for the offline baselines, and zero for PocketGraph, which builds its graph online while answering. Right: ACC, ROUGE-L (an answer-quality metric based on text overlap for GraphRAG-Bench [36]), offline cost (tokens), and online tokens spent per query, including PocketGraph’s online graph construction (outward is better; token axes on a log scale; zero offline cost lies on the rim). Other metrics: Tables 1 and 4. Metric definitions: Appendix D. 
+
+From the approximately 5.2 million interactions logged in the TripClick dataset, we select searches whose keyword query (e.g., “mirror therapy phantom limb pain”) has at least two relevant abstracts, yielding 18,478 queries from 2013–2020 and 17,042 from 2020. For each selected search, an LLM uses the keyword query and its relevant abstracts to write a fully formulated question, as a user would ask it, whose supporting evidence spans one to three abstracts. Although the questions are LLM-generated, topic recurrence and chronological order come directly from real search logs. 10 To reflect a real-life setting, in which a corpus contains far more information than its queries need, the 2020 corpus also contains about 107K distractors :abstracts of other TripClick articles that are not evidence for any query in the stream. They make up about 91% of its 118K abstracts and make retrieval harder, since the needed passages must be found among many topically similar ones that are not needed. The 2013–2020 corpus contains 31K abstracts. 
+
+# 5 Results 
+
+We compare PocketGraph against standard RAG and four prominent GraphRAG methods, which we call 
+
+offline baselines : unlike PocketGraph, they build their knowledge graph from the entire corpus before any query arrives. LightRAG [13], MS GraphRAG [9] with local search, 11 and HippoRAG 2 [15], 12 like PocketGraph, use one-shot reasoning : each generates its answer with a single LLM call. Their retrieval algorithms may make additional LLM calls, for example, to extract keywords from the query (LightRAG) or to rerank retrieved facts (HippoRAG 2). Youtu-GraphRAG [8] is a lightweight agentic method that decomposes queries and can make several LLM calls per query during reasoning. None of these methods trains the LLM with reinforcement learning, so all of them, including PocketGraph, run the same off-the-shelf models: Claude Haiku 4.5 for generation and Titan v2 for embeddings (Appendix D). We therefore exclude RL-trained methods, 13 whose training would make the comparison uneven. We run the offline 
+
+> 10
+
+To our knowledge, no public multi-hop QA benchmark provides both real user queries and their original timestamps. 
+
+> 11
+
+Local search answers a query from the entities it mentions and their neighborhoods in the graph, with one LLM call. Global search instead aggregates summaries of all graph communities over many LLM calls and targets corpus-wide queries. We use local search because our queries are specific multi-hop queries and it matches the one-shot setting of PocketGraph. 
+
+> 12
+
+HippoRAG 2 improves on HippoRAG [14], so we compare against the stronger of the two. 
+
+> 13
+
+Prominent examples include Graph-R1 [24], KG-R1 [23], GraphRAG-R1 [40], and EvoGraph-R1 [22]. 
+
+90 20 40 60 80 100 
+
+% of queries   
+
+> −400
+> −300
+> −200
+> −100 0100 200 300 400
+> Δ tokens / query vs standard RAG
+> ↑pays more
+> ↓saves
+
+High concentration      
+
+> 020 40 60 80 100
+
+% of queries   
+
+> −400
+> −300
+> −200
+> −100 0100 200 300 400
+> ↑pays more
+> ↓saves
+
+Low concentration    
+
+> Mar May Jul Sep
+
+query date (2020)   
+
+> −2000
+> −1500
+> −1000
+> −500 0
+> Δ tokens / query vs standard RAG  ↑pays more
+> ↓saves COVID-19 surge (Mar –May 2020)
+
+TripClick 2020       
+
+> 2014 2015 2016 2017 2018 2019 2020
+
+query date   
+
+> −1000
+> −800
+> −600
+> −400
+> −200 0200
+> ↑pays more
+> ↓saves
+
+TripClick 2013 –2020 
+
+> NovelBench MedicalBench MuSiQue 2WikiMultihopQA HotpotQA TripClick 2020 TripClick 2013 –2020 Standard RAG
+
+Figure 4: PocketGraph becomes cheaper than standard RAG as similar queries arrive. Each curve is PocketGraph’s tokens per query minus standard RAG’s along the stream (5%-window rolling mean). The dashed zero line is standard RAG: below it (green), PocketGraph saves tokens; above it (red), it pays more. Savings appear as the graph captures reusable information and deepen over the stream. On TripClick 2020, they peak during the COVID-19 surge (shaded). Latency and routing: Figure 8. 
+
+baselines on NovelBench, MedicalBench, and MuSiQue, the corpora on which building a full graph upfront is feasible for us. 14 
+
+PocketGraph makes GraphRAG efficient across both graph construction and answer gener-ation. 15 Per query, PocketGraph uses 23% and 14% fewer tokens than standard RAG, the cheapest and fastest baseline, on high- and low-concentration NovelBench, respectively, 18% and 8% fewer on TripClick 2020 and 2013–2020, respectively, and 10% fewer on high-concentration MuSiQue. On high-concentration MedicalBench, 2WikiMultihopQA and HotpotQA and low-concentration MuSiQue it is within 1% of stan-dard RAG, and on low-concentration MedicalBench, 2WikiMultihopQA and HotpotQA it uses 5–10% more (Table 1). PocketGraph has no offline phase, and even counting the tokens it spends building its graph while answering, it uses at least 74% fewer tokens and 54% less time per query than each of the four 
+
+> 14
+
+Every offline baseline builds its MuSiQue graph in under 13 hours of wall-clock time with up to 48 concurrent LLM calls (LightRAG is the slowest, at 12.5 hours). The 2WikiMultihopQA and HotpotQA corpora have 4.1 and 8.4 times as many passages (29,798 and 60,882 vs. 7,223). 
+
+> 15
+
+We compare graph construction cost in tokens only, since the latency of an offline build depends on how much it is parallelized. 
+
+10 Table 1: Cost and answer quality. PocketGraph has no offline phase: it builds its graph while answering, so its construction tokens are all the tokens of its query stream. Answer F1 uses our LLM judge; ACC and ROUGE-L follow GraphRAG-Bench [36]. Token breakdown into LLM input, output, and embedding tokens and further metrics: Table 4. Green: the best method. Percentages: PocketGraph vs. standard RAG, or vs. the best offline baseline in the graph columns. 
+
+Graph ↓ Query answering ↓ Answer quality (%) ↑
+
+Method Edges Construction tokens (M) Tokens / query Latency / query (s) ACC ROUGE-L Answer F1 NovelBench 
+
+High concentration 
+
+Standard RAG — — 1,062 0.99 46.5 21.6 21.3 LightRAG 58,950 78.85 18,365 4.70 43.7 12.9 22.2 MS GraphRAG (local) 29,691 90.49 10,030 2.82 41.5 13.4 19.1 HippoRAG 2 290,597 16.00 4,304 2.63 43.7 17.3 19.5 Youtu-GraphRAG 467,813 112.44 78,012 43.65 44.8 14.3 23.3 PocketGraph 5,392 (−82% ) 16.37 (+2% ) 818 (−23% ) 0.92 (−7% ) 47.4 (+2% ) 22.9 (+6% ) 22.2 (+4% )
+
+Low concentration 
+
+Standard RAG — — 1,043 0.79 49.8 23.0 29.9 LightRAG 58,950 78.85 17,922 4.52 46.2 13.7 30.8 MS GraphRAG (local) 29,691 90.49 9,823 2.60 43.7 14.0 26.6 HippoRAG 2 290,597 16.00 4,266 2.39 47.2 19.2 28.8 Youtu-GraphRAG 467,813 112.44 67,393 36.62 47.5 15.6 32.0 PocketGraph 8,543 (−71% ) 17.98 (+12% ) 899 (−14% ) 0.87 (+10% ) 50.0 (+0% ) 23.9 (+4% ) 29.8 (−0% )
+
+MedicalBench 
+
+High concentration 
+
+Standard RAG — — 1,097 0.90 54.0 22.7 25.0 LightRAG 9,509 16.93 19,156 6.52 55.0 14.9 14.8 MS GraphRAG (local) 7,891 4.97 10,429 2.77 53.4 14.6 12.5 HippoRAG 2 68,184 3.45 4,380 2.65 51.3 17.5 15.8 Youtu-GraphRAG 14,783 12.82 105,687 63.64 55.8 15.6 15.0 PocketGraph 1,664 (−79% ) 3.29 (−5% ) 1,096 (−0% ) 1.08 (+20% ) 53.5 (−1% ) 21.2 (−7% ) 25.2 (+1% )
+
+Low concentration 
+
+Standard RAG — — 1,090 0.86 55.6 24.8 30.7 LightRAG 9,509 16.93 19,186 6.44 55.4 15.6 20.3 MS GraphRAG (local) 7,891 4.97 10,351 2.69 53.2 15.4 18.0 HippoRAG 2 68,184 3.45 4,357 2.54 53.7 20.0 23.1 Youtu-GraphRAG 14,783 12.82 95,929 58.34 56.0 16.8 20.9 PocketGraph 1,593 (−80% ) 3.43 (−0% ) 1,144 (+5% ) 1.04 (+21% ) 55.2 (−1% ) 24.3 (−2% ) 30.7 (−0% )
+
+MuSiQue 
+
+High concentration 
+
+Standard RAG — — 1,024 0.54 46.8 24.0 29.6 LightRAG 57,409 57.87 16,588 24.64 44.6 8.7 35.2 MS GraphRAG (local) 54,571 99.68 8,709 1.48 42.5 9.2 30.7 HippoRAG 2 297,346 12.56 4,216 1.51 48.2 17.5 32.6 Youtu-GraphRAG 259,534 435.14 202,539 30.82 52.3 15.4 48.6 PocketGraph 639 (−99% ) 2.76 (−78% ) 919 (−10% ) 0.65 (+21% ) 48.0 (+3% ) 26.5 (+11% ) 33.1 (+12% )
+
+Low concentration 
+
+Standard RAG — — 1,031 0.56 46.8 25.6 29.9 LightRAG 57,409 57.87 16,462 23.52 43.7 8.8 34.5 MS GraphRAG (local) 54,571 99.68 8,521 1.61 42.8 10.7 30.7 HippoRAG 2 297,346 12.56 4,214 1.50 47.7 18.7 32.8 Youtu-GraphRAG 259,534 435.14 204,569 32.60 51.1 15.7 45.4 PocketGraph 786 (−99% ) 3.10 (−75% ) 1,034 (+0% ) 0.69 (+23% ) 48.6 (+4% ) 27.5 (+8% ) 32.6 (+9% )
+
+2WikiMultihopQA 
+
+High concentration 
+
+Standard RAG — — 1,050 0.45 64.5 54.3 60.2 PocketGraph 1,660 3.17 1,056 (+1% ) 0.71 (+57% ) 59.3 (−8% ) 45.6 (−16% ) 58.3 (−3% )
+
+Low concentration 
+
+Standard RAG — — 1,051 0.46 59.0 47.5 52.8 PocketGraph 1,460 3.30 1,101 (+5% ) 0.65 (+42% ) 56.0 (−5% ) 42.2 (−11% ) 52.0 (−1% )
+
+HotpotQA 
+
+High concentration 
+
+Standard RAG — — 1,023 0.48 67.0 51.0 57.7 PocketGraph 2,189 3.10 1,035 (+1% ) 0.81 (+68% ) 64.4 (−4% ) 46.5 (−9% ) 58.0 (+0% )
+
+Low concentration 
+
+Standard RAG — — 1,028 0.49 66.6 50.8 56.8 PocketGraph 1,855 3.38 1,126 (+10% ) 0.76 (+57% ) 64.0 (−4% ) 46.4 (−9% ) 56.6 (−0% )
+
+TripClick 
+
+2020 
+
+Standard RAG — — 2,724 0.68 60.9 37.6 50.8 PocketGraph 8,853 38.04 2,232 (−18% ) 0.89 (+30% ) 59.6 (−2% ) 35.0 (−7% ) 49.4 (−3% )
+
+2013–2020 
+
+Standard RAG — — 2,673 0.68 64.9 45.2 64.3 PocketGraph 13,647 45.25 2,449 (−8% ) 1.01 (+50% ) 63.5 (−2% ) 41.5 (−8% ) 62.3 (−3% )
+
+11 offline baselines, whose per-query costs do not include their offline graph construction. Even its whole run, answering every query while building its graph, costs about as many tokens as or fewer than the offline graph construction alone of each of the four other GraphRAG baselines. Figure 3 shows the same results as a trade-off between total tokens and answer quality. 16 
+
+PocketGraph’s graphs are much smaller! On all three corpora with offline baselines, its graphs have at least 71% fewer edges than theirs. Appendix B provides further quantitative and qualitative analysis by comparing PocketGraph and LightRAG on a NovelBench book. Briefly, the example shows that PocketGraph builds a graph with fewer connected components, centered on the entities the queries ask about. Meanwhile, LightRAG’s graph contains generic hubs such as Protagonist , He , and She , which can distract the model during reasoning. Moreover, about 13% of its entities are isolated or connected to only one other entity. 
+
+PocketGraph self-improves in efficiency. Token savings increase as similar queries arrive (Fig-ure 4). On NovelBench, per-query token savings rise from 14% at low concentration to 23% at high concen-tration, and to 28% and 34%, respectively, over the last quarter of the stream. On the high-concentration MedicalBench and Wikipedia streams, token savings increase from −1 to 10% over the full stream to 9–19% over the last quarter. Latency improves more slowly because each query still requires one LLM call. Within each call, output tokens are generated sequentially, whereas input tokens can be processed in parallel. Reading fewer tokens therefore saves little time, while writing out new relations adds some, so latency drops only once we stop extracting new relations from passages we have already processed multiple times. Still, PocketGraph is faster than standard RAG on high-concentration NovelBench, by 7% over the full stream and 20% over its last quarter, and over the last quarter of low-concentration NovelBench, by 9% (Figure 8, top). Moreover, the latency we report also includes relation extraction, which users need not wait for: the LLM writes the answer first and the relations afterwards, so with streaming, users receive the complete answer before the graph is updated. In terms of user latency, i.e., the time until the last token of the answer, PocketGraph is expected to be faster than standard RAG whenever it reads fewer input tokens (see Section 3.3.1 for more details). 
+
+Concentrated demand saves more! As queries become more concentrated, token savings grow because the router can send more queries to the graph (Figure 8). On NovelBench, the final routed share rises from 68% at low concentration to 83% at high concentration, with similar patterns across the other synthetic benchmarks. Conversely, PocketGraph is less effective on low-concentration streams, where fewer queries repeat: there it saves tokens only on NovelBench, where savings are largest. The reason is that each NovelBench stream asks about a single book, often with a handful of main characters, rather than many different topics, so its queries reuse the graph more often. On TripClick, routing follows changing user interest: during the COVID-19 surge, about 56% of queries are routed to PocketGraph, mostly through matches to recent queries in the least recently used (LRU) cache. This illustrates the recency mechanism in Section 3.1. During this surge, token savings reach about 1,800 tokens per query, while latency stays close to or above standard RAG’s (Figure 8). Over the longer TripClick stream, savings deepen in later years as the graph accumulates reusable relations. 
+
+Answer quality remains competitive. Answer-quality metrics are defined in Appendix D. On ACC, the key answer-quality metric for complex reasoning in GraphRAG-Bench [36], PocketGraph improves the Pareto frontier of total cost and answer quality against the offline baselines (Figure 3): averaged over the NovelBench and MedicalBench streams, it has the highest ACC at the lowest total cost, while the offline baselines use 5–93 times its total tokens. Compared with standard RAG, its ACC is 0.4–4% higher on NovelBench and MuSiQue, within 1% on MedicalBench, 2% lower on TripClick, and 4–8% lower on 2WikiMultihopQA and HotpotQA (Table 1). On answer F1, PocketGraph improves over standard RAG 
+
+> 16 GraphRAG-Bench is more favorable to offline construction than the other datasets evaluated here. Larger corpora require covering more text that the query stream may never touch.
+
+12 by 9–12% on MuSiQue and 4% on high-concentration NovelBench, and stays within about 3% of it on all other streams. Similar patterns hold for the other answer-quality metrics and other datasets (Table 4); on MuSiQue, Youtu-GraphRAG scores higher than PocketGraph on every LLM-judged metric, and other baselines score higher on some, but they use 4–220 times as many tokens per query as PocketGraph. 
+
+# 6 Ablation Studies 
+
+We vary the edge filter and retrieval algorithm to examine the role of graph structure in deciding what to add to and retrieve from the online graph. 
+
+Graph structure helps the filter keep more useful relations at the same cost. A natural question is whether a simple online memory that stores extracted relations without consulting the graph would do as well. We answer it with an ablation over what PocketGraph keeps (Figure 5; filter recall defined in Appendix D). 17 We compare two simple graph-free memories: keeping only used relations (Used only) is cheapest but misses 23–46% of the extracted relations later queries need, while storing all of them (All) misses none but incurs a higher cost, exceeding even standard RAG on every MedicalBench and Wikipedia stream except high-concentration MuSiQue. Their random mix, Random, applies All with probability 
+
+𝑥 ∈ [ 0, 1] and Used only otherwise; varying 𝑥 over [0, 1] traces the straight line segment between them in expectation. Any gain above this line at the same cost is therefore the value of using the graph to decide what to remember (shaded in Figure 5). At the same cost, the PageRank filter lies above Random on eleven of the twelve streams, by up to 12.6 percentage points (TripClick 2020), and 2.0 points below it on high-concentration MedicalBench. For instance, on low-concentration NovelBench, it stores 87% of needed relations for 26 more tokens per query than the used-only filter (71%), compared with 119 more for storing everything. 
+
+How to build the knowledge graph is as important as how to retrieve from it. Across the retrieval methods we evaluate on the same online graph, retrieval edge recall differs by at most 2.0 percentage points (Table 3; see Appendix D for definition of edge recall and other metrics). Many already approach gold in graph ,18 which approximately bounds the recall of the best retrieval algorithm from above. Thus, improving retrieval alone has limited scope to help when the online graph omits the needed relations. Yet, storing more relations does not necessarily make more useful evidence retrievable: topically similar but unhelpful relations can compete for the retrieval budget. Indeed, on high-concentration NovelBench, the All filter places 5.5 percentage points more gold evidence in the graph than the PageRank filter, but retrieval recovers only 2.3 points more. On five of the twelve streams (both MedicalBench streams, low-concentration MuSiQue and HotpotQA, and TripClick 2020), the PageRank filter even achieves higher retrieval edge recall than the All filter. These results motivate selective graph construction: preserve useful relations while limiting content that competes with them during retrieval. Increasing the retrieval budget also helps more than the graph-aware alternatives we test. Simply increasing Cosine’s budget from 15 to 24 edges yields higher recall than those alternatives using about 15 edges, or within 0.1 points of them (Table 3). Together with the filter ablation in Figure 5, these findings suggest that, in our setting, graph structure is more valuable for deciding what to store than for deciding how to retrieve it. 
+
+> 17 We chose filter recall as a metric here since it measures the performance of the filter more directly than answer quality, which also depends on retrieval effectiveness, the LLM’s ability to recall facts from pretraining. Indeed, we show in Table 3 that keeping the right relations does not guarantee retrieving them.
+> 18 The share of a query’s ground-truth relations matched by edges in the graph when it arrives, averaged over graph-routed queries (Appendix D).
+
+13 800 900 1,000 1,100 1,200 60 70 80 90 100    
+
+> fi lter recall (%)
+> RANDOM RANDOM RANDOM RANDOM RANDOM RANDOM RANDOM RANDOM RANDOM RANDOM
+> 2,200 2,300 2,400 2,500
+> RANDOM RANDOM
+> average tokens per query
+> Dataset
+> NovelBench MedicalBench MuSiQue 2WikiMultihopQA HotpotQA TripClick 2020 TripClick 2013 –2020
+> Frontier
+> high concentration low concentration
+> Filter
+> Used only PageRank All
+> Markings
+> standard RAG, where cheaper than All RANDOM improvement over RANDOM
+
+Figure 5: Filter ablation: the PageRank filter keeps more of the relations later queries need than Random, a graph-free online memory, at almost no extra cost. Filter recall (the share of extracted relations needed by a later graph-routed query that the filter stores in the graph) versus average tokens spent per query. Dotted lines join Used only and All: Random, which applies All with probability 𝑥 and Used only otherwise for 𝑥 ∈ [ 0, 1], lies on this line in expectation. The shaded region between this line and each dataset’s Pareto frontier is the value added by our PageRank filter over Random. Dashed: high concentration. Solid: low concentration or TripClick. Vertical lines mark standard RAG where it is cheaper than All: the filter trades off some edges for fewer tokens, bringing PocketGraph closer to standard RAG in terms of token-efficiency. Metrics: Appendix D. 
+
+# 7 Conclusion 
+
+What a knowledge graph stores determines what can be retrieved, so building a GraphRAG system should begin with deciding what goes into the graph. PocketGraph does so online and produces a substantially smaller graph. The system self-improves : as queries concentrate on particular parts of the information corpus, PocketGraph spends progressively fewer tokens than standard RAG while maintaining competitive answer quality. 
+
+# 8 Future Work 
+
+Our methodology has so far focused on selectively growing the online knowledge graph to reduce future query costs. In dynamic settings, where user interests and information needs evolve, an equally important question is what to remove as information becomes outdated or less relevant. This motivates a promising direction for future work: adapting our methods to build knowledge graphs that grow selectively while also pruning content that becomes stale over time. Another extension could be to learn policies for when to build, use, adapt, and prune the graph using lightweight decision models, such as Jev [7]. These models could offer inexpensive yet capable alternatives to our current methodology. More broadly, query-driven knowledge graphs offer a path toward agents that build on what they learn. Beyond single-shot RAG, they could help agents reuse discoveries across reasoning steps and interactions; an important next step is to quantify whether this reduces the number of turns needed to answer a query. Another interesting direction is to extend our methods beyond a single corpus by building graphs that span structured and unstructured data, and ultimately multiple modalities. This could enable richer multi-hop reasoning across data sources that would otherwise remain disconnected. 14 References 
+
+[1] Ricardo Baeza-Yates, Aristides Gionis, Flavio Junqueira, Vanessa Murdock, Vassilis Plachouras, and Fabrizio Silvestri. The impact of caching on search engines. In Proceedings of the 30th Annual International ACM SIGIR Conference on Research and Development in Information Retrieval , SIGIR ’07, page 183–190, New York, NY, USA, 2007. Association for Computing Machinery. ISBN 9781595935977. doi: 10.1145/1277741.1277775. URL 
+
+https://doi.org/10.1145/1277741.1277775 .[2] Shai Bergman, Anne-Marie Kermarrec, Diana Petrescu, Rafael Pires, Mathis Randl, Martijn de Vos, and Ji Zhang. Leveraging approximate caching for faster retrieval-augmented generation. In Proceedings of the 26th International Middleware Conference , Middleware ’25, page 340–353, New York, NY, USA, 2025. Association for Computing Machinery. ISBN 9798400715549. doi: 10.1145/3721462.3770776. URL https://doi.org/10.1145/3721462.37 70776 .[3] L. Breslau, Pei Cao, Li Fan, G. Phillips, and S. Shenker. Web caching and zipf-like distributions: evidence and implications. In IEEE INFOCOM ’99. Conference on Computer Communications. Proceedings. Eighteenth Annual Joint Conference of the IEEE Computer and Communications Societies. The Future is Now (Cat. No.99CH36320) ,volume 1, pages 126–134 vol.1, 1999. doi: 10.1109/INFCOM.1999.749260. [4] Sergey Brin and Lawrence Page. The anatomy of a large-scale hypertextual web search engine. Computer Networks and ISDN Systems , 30:107–117, 1998. URL https://snap.stanford.edu/class/cs224w-readings/ Brin98Anatomy.pdf .[5] Shengyuan Chen, Chuang Zhou, Zheng Yuan, Qinggang Zhang, Zeyang Cui, Hao Chen, Yilin Xiao, Jiannong Cao, and Xiao Huang. You don’t need pre-built graphs for rag: Retrieval augmented generation with adaptive reasoning structures. Proceedings of the AAAI Conference on Artificial Intelligence , 40:30270–30278, 03 2026. doi: 10.1609/aaai.v40i36.40278. [6] Prateek Chhikara, Dev Khant, Saket Aryan, Taranjeet Singh, and Deshraj Yadav. Mem0: Building production-ready ai agents with scalable long-term memory, 2025. URL https://arxiv.org/abs/2504.19413 .[7] Tobias Deußer, Rajkumar Ramamurthy, Lorenz Sparrenberg, and Rafet Sifa. Evaluating and benchmarking the system one model jev, 2026. URL https://arxiv.org/abs/2609.37647 .[8] Junnan Dong, Siyu An, Yifei Yu, Qian-Wen Zhang, Linhao Luo, Xiao Huang, Yunsheng Wu, Di Yin, and Xing Sun. Youtu-GraphRAG: Vertically unified agents for graph retrieval-augmented complex reasoning. In The Fourteenth International Conference on Learning Representations , 2026. URL https://openreview.net/forum ?id=yCtgZ2G39E .[9] Darren Edge, Ha Trinh, Newman Cheng, Joshua Bradley, Alex Chao, Apurva Mody, Steven Truitt, Dasha Metropolitansky, Robert Osazuwa Ness, and Jonathan Larson. From local to global: A graph RAG approach to query-focused summarization. arXiv preprint arXiv:2404.16130 , 2024. URL https://arxiv.org/abs/2404.161 30 .[10] Darren Edge, Ha Trinh, and Jonathan Larson. LazyGraphRAG: Setting a new standard for quality and cost. Microsoft Research Blog, November 2024. URL https://www.microsoft.com/en-us/research/blog/lazy graphrag-setting-a-new-standard-for-quality-and-cost/ .[11] Fabrizio Falchi, Claudio Lucchese, Salvatore Orlando, Raffaele Perego, and Fausto Rabitti. A metric cache for similarity search. In Proceedings of the 2008 ACM Workshop on Large-Scale Distributed Systems for Information Retrieval , LSDS-IR ’08, page 43–50, New York, NY, USA, 2008. Association for Computing Machinery. ISBN 9781605582542. doi: 10.1145/1458469.1458473. URL https://doi.org/10.1145/1458469.1458473 .[12] Ophir Frieder, Ida Mele, Cristina Ioana Muntean, Franco Maria Nardini, Raffaele Perego, and Nicola Tonellotto. Caching historical embeddings in conversational search. ACM Trans. Web , 18(4), October 2024. ISSN 1559-1131. doi: 10.1145/3578519. URL https://doi.org/10.1145/3578519 .
+
+15 [13] Zirui Guo, Lianghao Xia, Yanhua Yu, Tu Ao, and Chao Huang. LightRAG: Simple and fast retrieval-augmented generation. In Christos Christodoulopoulos, Tanmoy Chakraborty, Carolyn Rose, and Violet Peng, editors, 
+
+Findings of the Association for Computational Linguistics: EMNLP 2025 , pages 10746–10761, Suzhou, China, November 2025. Association for Computational Linguistics. ISBN 979-8-89176-335-7. doi: 10.18653/v1/2025.fin dings-emnlp.568. URL https://aclanthology.org/2025.findings-emnlp.568/ .[14] Bernal Jiménez Gutiérrez, Yiheng Shu, Yu Gu, Michihiro Yasunaga, and Yu Su. Hipporag: neurobiologically inspired long-term memory for large language models. In Proceedings of the 38th International Conference on Neural Information Processing Systems , NIPS ’24, Red Hook, NY, USA, 2024. Curran Associates Inc. ISBN 9798331314385. [15] Bernal Jiménez Gutiérrez, Yiheng Shu, Weijian Qi, Sizhe Zhou, and Yu Su. From rag to memory: non-parametric continual learning for large language models. In Proceedings of the 42nd International Conference on Machine Learning , ICML’25. JMLR.org, 2025. [16] Xiaoxin He, Yijun Tian, Yifei Sun, Nitesh V. Chawla, Thomas Laurent, Yann LeCun, Xavier Bresson, and Bryan Hooi. G-retriever: retrieval-augmented generation for textual graph understanding and question answering. In 
+
+Proceedings of the 38th International Conference on Neural Information Processing Systems , NIPS ’24, Red Hook, NY, USA, 2024. Curran Associates Inc. ISBN 9798331314385. [17] Chinmay Hegde, Piotr Indyk, and Ludwig Schmidt. A nearly-linear time framework for graph-structured sparsity. In Proceedings of the 32nd International Conference on Machine Learning - Volume 37 , ICML’15, page 928–937. JMLR.org, 2015. [18] Xanh Ho, Anh-Khoa Duong Nguyen, Saku Sugawara, and Akiko Aizawa. Constructing a multi-hop QA dataset for comprehensive evaluation of reasoning steps. In Donia Scott, Nuria Bel, and Chengqing Zong, editors, Proceedings of the 28th International Conference on Computational Linguistics , pages 6609–6625, Barcelona, Spain (Online), December 2020. International Committee on Computational Linguistics. doi: 10.18653/v1/2020.coling-main.580. URL https://aclanthology.org/2020.coling-main.580/ .[19] Manzong Huang, Chenyang Bu, Yi He, Xingrui Zhuo, and Xindong Wu. Relink: constructing query-driven evidence graph on-the-fly for graphrag. In Proceedings of the Fortieth AAAI Conference on Artificial Intelligence and Thirty-Eighth Conference on Innovative Applications of Artificial Intelligence and Sixteenth Symposium on Educational Advances in Artificial Intelligence , AAAI’26/IAAI’26/EAAI’26. AAAI Press, 2026. ISBN 978-1-57735-906-7. doi: 10.1609/aaai.v40i37.40382. URL https://doi.org/10.1609/aaai.v40i37.40382 .[20] Bowen Jin, Hansi Zeng, Zhenrui Yue, Jinsung Yoon, Sercan O. Arik, Dong Wang, Hamed Zamani, and Jiawei Han. Search-r1: Training llms to reason and leverage search engines with reinforcement learning. In Second Conference on Language Modeling , 2025. URL https://arxiv.org/abs/2503.09516 .[21] Wen-Sheng Lien, Yu-Kai Chan, Hao-Lung Hsiao, Bo-Kai Ruan, Meng-Fen Chiang, Chien-An Chen, Yi-Ren Yeh, and Hong-Han Shuai. Hyperrag: Reasoning n-ary facts over hypergraphs for retrieval augmented generation. In 
+
+Proceedings of the ACM Web Conference 2026 , WWW ’26, page 2465–2476, New York, NY, USA, 2026. Association for Computing Machinery. ISBN 9798400723070. doi: 10.1145/3774904.3792710. URL https://doi.org/10.1 145/3774904.3792710 .[22] Jiashi Lin, Changhong Jiang, Xiangru Lin, Ruifei Zhang, Xinyi Zhu, Jiyao Liu, Cheng Tang, Ye Du, Shujian Gao, Junzhi Ning, Lihao Liu, Ziyan Huang, Tianbin Li, Jin Ye, and Junjun He. EvoGraph-R1: Self-evolving multimodal knowledge hypergraphs for agentic retrieval. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition , pages 756–765, 2026. URL https://openaccess.thecvf.com/content/CVPR2026/html/ Lin_EvoGraph-R1_Self-Evolving_Multimodal_Knowledge_Hypergraphs_for_Agentic_Retrieval_CVP R_2026_paper.html .[23] Junhong Lin, Shicheng Liu, Jinyeop Song, Song Wang, Julian Shun, and Yada Zhu. Efficient and transferable agentic knowledge graph RAG via reinforcement learning. arXiv preprint arXiv:2509.26383 , 2025. URL https: //arxiv.org/abs/2509.26383 .
+
+16 [24] Haoran Luo, Haihong E, Guanting Chen, Qika Lin, Yikai Guo, Fangzhi Xu, Zemin Kuang, Meina Song, Xiaobao Wu, Yifan Zhu, and Anh Tuan Luu. Graph-r1: Towards agentic GraphRAG framework via end-to-end reinforcement learning. In Proceedings of the 43rd International Conference on Machine Learning ,volume 306 of Proceedings of Machine Learning Research , pages 82220–82240. PMLR, 06–11 Jul 2026. URL 
+
+https://proceedings.mlr.press/v306/luo26c.html .[25] Vasilis Mageirakos, Bowen Wu, and Gustavo Alonso. Cracking vector search indexes. Proc. VLDB Endow. , 18 (11):3951–3964, July 2025. ISSN 2150-8097. doi: 10.14778/3749646.3749666. URL https://doi.org/10.14778 /3749646.3749666 .[26] Costas Mavromatis and George Karypis. GNN-RAG: Graph neural retrieval for efficient large language model reasoning on knowledge graphs. In Wanxiang Che, Joyce Nabende, Ekaterina Shutova, and Mohammad Taher Pilehvar, editors, Findings of the Association for Computational Linguistics: ACL 2025 , pages 16682–16699, Vienna, Austria, July 2025. Association for Computational Linguistics. ISBN 979-8-89176-256-5. doi: 10.18653/v1/2025.f indings-acl.856. URL https://aclanthology.org/2025.findings-acl.856/ .[27] Ahmed Metwally, Divyakant Agrawal, and Amr El Abbadi. Efficient computation of frequent and top-k elements in data streams. In Proceedings of the 10th International Conference on Database Theory , ICDT’05, page 398–412, Berlin, Heidelberg, 2005. Springer-Verlag. ISBN 3540242880. doi: 10.1007/978-3-540-30570-5_27. URL 
+
+https://doi.org/10.1007/978-3-540-30570-5_27 .[28] Navid Rekabsaz, Oleg Lesota, Markus Schedl, Jon Brassey, and Carsten Eickhoff. Tripclick: The log files of a large health web search engine. In Proceedings of the 44th International ACM SIGIR Conference on Research and Development in Information Retrieval , pages 2507–2513, 2021. doi: 10.1145/3404835.3463242. [29] Anirudh Sabnis, Tareq Si Salem, Giovanni Neglia, Michele Garetto, Emilio Leonardi, and Ramesh K. Sitaraman. Grades: Gradient descent for similarity caching. In IEEE INFOCOM 2021 - IEEE Conference on Computer Communications , page 1–10. IEEE Press, 2021. doi: 10.1109/INFOCOM42981.2021.9488757. URL https: //doi.org/10.1109/INFOCOM42981.2021.9488757 .[30] Amanda Spink, Dietmar Wolfram, B. J. Jansen, and Tefko Saracevic. Searching the web: The public and their queries. Journal of the American Society for Information Science and Technology , 52:226–234, 02 2001. doi: 10.1002/1097-4571(2000)9999:9999<::AID-ASI1591>3.0.CO;2-R. [31] Jaime Teevan, Eytan Adar, Rosie Jones, and Michael A. S. Potts. Information re-retrieval: repeat queries in yahoo’s logs. In Proceedings of the 30th Annual International ACM SIGIR Conference on Research and Development in Information Retrieval , SIGIR ’07, page 151–158, New York, NY, USA, 2007. Association for Computing Machinery. ISBN 9781595935977. doi: 10.1145/1277741.1277770. URL https://doi.org/10.1145/1277741.1277770 .[32] Harsh Trivedi, Niranjan Balasubramanian, Tushar Khot, and Ashish Sabharwal.  MuSiQue: Multihop questions via single-hop question composition. Transactions of the Association for Computational Linguistics , 10:539–554, 2022. doi: 10.1162/tacl_a_00475. URL https://aclanthology.org/2022.tacl-1.31/ .[33] Harsh Trivedi, Niranjan Balasubramanian, Tushar Khot, and Ashish Sabharwal. Interleaving retrieval with chain-of-thought reasoning for knowledge-intensive multi-step questions. In Anna Rogers, Jordan Boyd-Graber, and Naoaki Okazaki, editors, Proceedings of the 61st Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers) , pages 10014–10037, Toronto, Canada, July 2023. Association for Computational Linguistics. doi: 10.18653/v1/2023.acl-long.557. URL https://aclanthology.org/2023.acl-long.557 .[34] Nengbo Wang, Tuo Liang, Vikash Singh, Chaoda Song, Van Yang, Yu Yin, Jing Ma, Jagdip Singh, and Vipin Chaudhary. CausalRAG2: Hierarchical causal knowledge graph design for RAG. In Tong Zhang, Miroslav Dudik, Martin Jaggi, Alekh Agarwal, Sharon Li, Dale Schuurmans, Jerry Zhu, Felix Berkenkamp, Hanze Dong, and Alberto Bietti, editors, Proceedings of the 43rd International Conference on Machine Learning , volume 306 of Proceedings of Machine Learning Research , pages 127971–127995. PMLR, 06–11 Jul 2026. URL https: //proceedings.mlr.press/v306/wang26ea.html .
+
+17 [35] Shirley Wu, Shiyu Zhao, Michihiro Yasunaga, Kexin Huang, Kaidi Cao, Qian Huang, Vassilis N. Ioannidis, Karthik Subbian, James Zou, and Jure Leskovec. STaRK: Benchmarking LLM retrieval on textual and relational knowledge bases. In Advances in Neural Information Processing Systems , volume 37, 2024. URL https://procee dings.neurips.cc/paper_files/paper/2024/file/e607b1419e9ae7cd5cb5b5bb60c2ad5c-Paper-Datas ets_and_Benchmarks_Track.pdf .[36] Zhishang Xiang, Chuanjie Wu, Qinggang Zhang, Shengyuan Chen, Zijin Hong, Xiao Huang, and Jinsong Su. When to use graphs in RAG: A comprehensive analysis for graph retrieval-augmented generation. In Carl Vondrick, Bharath Hariharan, Colin Raffel, Lerrel Pinto, Diyi Yang, and Aleksandra Faust, editors, The Fourteenth International Conference on Learning Representations, ICLR 2026, Rio de Janeiro, Brazil, April 23-27, 2026 . proceedings.iclr.cc, 2026. URL https://proceedings.iclr.cc/paper_files/paper/2026/hash/6c9e 01d6cefbbf4cdd265032550e767f-Abstract-Conference.html .[37] Hao Yang, Zhiyu Yang, Xupeng Zhang, Wei Wei, Yunjie Zhang, and Lin Yang. Compactrag: Reducing llm calls and token overhead in multi-hop question answering. In Proceedings of the ACM Web Conference 2026 , WWW ’26, page 2240–2251, New York, NY, USA, 2026. Association for Computing Machinery. ISBN 9798400723070. doi: 10.1145/3774904.3792512. URL https://doi.org/10.1145/3774904.3792512 .[38] Zhilin Yang, Peng Qi, Saizheng Zhang, Yoshua Bengio, William Cohen, Ruslan Salakhutdinov, and Christopher D. Manning. HotpotQA: A dataset for diverse, explainable multi-hop question answering. In Ellen Riloff, David Chiang, Julia Hockenmaier, and Jun’ichi Tsujii, editors, Proceedings of the 2018 Conference on Empirical Methods in Natural Language Processing , pages 2369–2380, Brussels, Belgium, October-November 2018. Association for Computational Linguistics. doi: 10.18653/v1/D18-1259. URL https://aclanthology.org/D18-1259/ .[39] Liangzhong Yin and Guohong Cao. Supporting cooperative caching in ad hoc networks. IEEE Transactions on Mobile Computing , 5(1):77–89, January 2006. ISSN 1536-1233. doi: 10.1109/TMC.2006.15. URL https: //doi.org/10.1109/TMC.2006.15 .[40] Chuanyue Yu, Kuo Zhao, Yuhan Li, Heng Chang, Mingjian Feng, Xiangzhe Jiang, Yufei Sun, Jia Li, Yuzhi Zhang, Qingyun Sun, Jianxin Li, and Ziwei Zhang. Graphrag-r1: Graph retrieval-augmented generation with process-constrained reinforcement learning. In Proceedings of the ACM Web Conference 2026 , WWW ’26, page 1398–1409, New York, NY, USA, 2026. Association for Computing Machinery. ISBN 9798400723070. doi: 10.1145/3774904.3792589. URL https://doi.org/10.1145/3774904.3792589 .[41] Hong Qing Yu and Frank McQuade. RAG-KG-IL: A multi-agent hybrid framework for reducing hallucinations and enhancing LLM reasoning through RAG and incremental knowledge graph learning integration. arXiv preprint arXiv:2503.13514 , 2025. URL https://arxiv.org/abs/2503.13514 .[42] Bihao Zhan, Zongsheng Cao, Jie Zhou, Bo Zhang, and Liang He. FlowRAG: Synergizing explicit reasoning via frequency-aware multi-granularity graph flow. In Maria Liakata, Viviane P. Moreira, Jiajun Zhang, and David Jurgens, editors, Findings of the Association for Computational Linguistics: ACL 2026 , pages 20926–20936, San Diego, California, United States, July 2026. Association for Computational Linguistics. ISBN 979-8-89176-395-1. doi: 10.18653/v1/2026.findings-acl.1050. URL https://aclanthology.org/2026.findings-acl.1050/ .[43] Luyao Zhuang, Shengyuan Chen, Yilin Xiao, Huachi Zhou, Yujing Zhang, Hao Chen, Qinggang Zhang, and Xiao Huang. LinearRAG: Linear graph retrieval augmented generation on large-scale corpora. In The Fourteenth International Conference on Learning Representations , 2026. URL https://arxiv.org/abs/2510.10114 .
+
+18 A Ours vs. Related Work                                                                                                                     
+
+> Method
+> Total savings (including construction) No offline construction Query-driven construction Persistent graph updates No LLM RL training
+> MS GraphRAG [9] ◦◦◦◦•
+> LightRAG [13] ◦◦◦◦•
+> HippoRAG [14] ◦◦◦◦•
+> FlowRAG [42] ◦◦◦◦•
+> HyperRAG [21] ◦◦◦◦•
+> LinearRAG [43] ◦◦◦◦•
+> G-Retriever [16] ◦◦◦◦•
+> GNN-RAG [26] ◦◦◦◦•
+> HippoRAG 2 [15] ◦◦◦◦•
+> Youtu-GraphRAG [8] ◦◦◦◦•
+> Graph-R1 [24] ◦◦◦◦◦
+> KG-R1 [23] ◦◦◦◦◦
+> GraphRAG-R1 [40] ◦◦◦◦◦
+> EvoGraph-R1 [22] ◦◦••◦
+> LogicRAG [5] ◦••◦•
+> LazyGraphRAG [10] ◦◦•••
+> Relink [19] ◦◦•••
+> Mem0 𝑔 [6] ◦••••
+> Not a GraphRAG method
+> IRCoT [33] ◦•◦◦•
+> CompactRAG [37] ◦◦◦◦•
+> Search-R1 [20] ◦•◦◦◦
+> CrackIVF [25] –•••–
+> PocketGraph •••••
+
+Table 2: Ours vs. Related Work ( • yes, ◦ no). 
+
+# B Online vs. Offline Knowledge Graphs 
+
+Figure 6 compares the graph LightRAG [13] builds offline from Dragon’s Blood (a book from NovelBench [36]) with the graph PocketGraph has built after answering its 1,000 high-concentration queries. PocketGraph’s graph has 91% fewer edges (300 nodes and 341 edges vs. 2,683 nodes and 3,802 edges) and differs in two further ways. (a) Connectivity. LightRAG’s graph has 331 connected components. Its largest component holds 83% of its nodes, but 304 of the others are isolated nodes (257) or pairs (47): facts that no path connects to the rest of the book. PocketGraph’s graph has 16 components, with 85% of its nodes in the largest and no isolated nodes, since every entity enters the graph as an endpoint of a relation. (b) Generic entities. 
+
+Many of LightRAG’s largest hubs are not entities of the story: the role Protagonist is its third-largest hub (84 relations), and River (68), Captain (40), Boat (37), and the pronouns He (38) and She (36) are among its 12 largest, followed by Speaker , Woman , Character , Man , and Narrator . Such a node merges many entities: 
+
+He holds facts about whichever man a sentence refers to, from Rudolph and Chantel to a Ladder and a 
+
+Cigar , so a retriever that reaches it returns facts about many people, not only the one the query asks about. PocketGraph’s four largest hubs are the novel’s main characters, Heywood, Wutzler, Chantel, and Rudolph (30–112 relations each), while its generic entities (e.g., companions ) have at most five relations. 19 Figure 6: Graphs for Dragon’s Blood : offline LightRAG (left) and PocketGraph after 1,000 high-concentration queries (right). Node size depends on degree. The 12 largest hubs are named. 
+
+# C TripClick Dataset 
+
+Figure 7 shows two statistics of the TripClick query logs [28], which we recompute from the released logs from 2013–2020. Of 1.67 million distinct queries, 89% are submitted only once, while the most frequent ones (e.g., diabetes, hypertension, asthma) recur thousands of times. We identify COVID-19-related submissions by matching covid, coronavirus, SARS-CoV, or nCoV. These queries were almost absent in 2018 and 2019 (two submissions each year), rose to about 1,900 in March 2020, peaked at about 4,600 in April, and then declined.   
+
+> (a) Query frequency (b) COVID-19 queries
+> Figure 7: Query frequencies (left, log scale) and COVID-19-related query logs (right).
+
+# D Metrics 
+
+Evaluation protocol. All methods (including evaluation) use Claude Haiku 4.5 and Titan v2 embeddings. The baseline is standard (dense vector-search retrieval) RAG, which retrieves passages by embedding similarity for every query. 
+
+Efficiency. Total tokens are the sum of LLM input tokens, LLM output tokens, and embedding tokens (the text sent to the embedding model). Table 4 breaks total tokens down by type. Graph size counts the nodes and edges added offline or online to the knowledge graph. Latency is the time spent computing: for every LLM and embedding call, the processing time reported by the model server, which excludes network 20 transfer and client-side retries, plus the CPU time of local operations such as vector search, graph updates, and the edge filter. Embedding calls that are issued in parallel count once per parallel batch. 
+
+Answer quality. We report standard answer-quality metrics from prior work alongside our own. For the multi-hop QA benchmarks (MuSiQue, 2WikiMultihopQA, and HotpotQA), we follow prior work [18, 32, 38] and report exact match (EM) and token F1 , which Table 4 shows for all benchmarks. 19 For NovelBench and MedicalBench from GraphRAG-Bench, Xiang et al. [36] score fact-retrieval and complex-reasoning queries with ACC and ROUGE-L .20 EM, token F1, and ROUGE-L rely heavily on token and word overlap and, hence, may underestimate semantically correct responses. ACC uses three LLM calls per query: two break the generated answer and the ground-truth answer into individual statements, and a third labels all statements at once as true positives (TP; generated statements supported by the ground truth), false positives (FP; generated statements not supported by it), or false negatives (FN; ground-truth statements missing from the generated answer). ACC then combines the resulting statement-level F1 with the cosine similarity of the two answers’ embeddings vgenerated and vground −truth , rescaled to [0, 1]:ACC = 0.75 · 2 TP 2 TP + FP + FN + 0.25 · 1 + cos (vgenerated , vground −truth )
+
+2 .
+
+We compute ACC and ROUGE-L for every query of a stream and average them over the stream. Building on ACC and prior work [8, 36, 37], we also design an LLM-based answer-quality judge that evaluates answers at a finer granularity than these prior approaches. In particular, we split the generated answer and the ground-truth answer into unit facts, such as individual sentences in a paragraph or items in a list; a ground-truth unit with several accepted aliases (MuSiQue, 2WikiMultihopQA) is matched if any alias matches. Given the query, an LLM judges each pair of a generated unit and a ground-truth unit in a separate call, instead of a single call (Prompt 3). Answer F1 is the harmonic mean of Answer Recall (the share of ground-truth units matched by at least one generated unit) and Answer Precision (the share of generated units that match at least one ground-truth unit). 
+
+Graph retrieval quality. A query’s gold edges are the ground-truth relations needed to answer it. To match an edge 𝑒 against a set F of gold edges, we first screen candidate–gold pairs by cosine similarity, keeping only M ( 𝑒, F ) = {𝑔 ∈ F : cos (𝜙 (𝑒 ), 𝜙 (𝑔 )) > 0.6}, where 𝜙 embeds an edge’s “subject relation object” statement. An edge 𝑒 matches a gold edge 𝑔 if 𝑔 ∈ M ( 𝑒, F ) and an LLM judge determines that the two edges express the same relational fact (Prompt 4). The following metrics are computed per query and averaged over the query stream. 
+
+Filter recall considers edges that the LLM extracts while answering a query and that match a gold edge of a later graph-routed query. It is the share of these edges stored by the edge filter, averaged over the queries that extract at least one such edge. Retrieval edge recall is the share of a graph-routed query’s gold edges matched by the retrieved edges, averaged over graph-routed queries. Gold in graph is the share of a graph-routed query’s gold edges matched by an edge in the graph when the query arrives, whether or not retrieval returns those matching edges, averaged over graph-routed queries. It approximately bounds from above the retrieval edge recall of the best graph retrieval algorithm; the bound is not strict, since edge matching relies on a nondeterministic LLM judge. 
+
+> 19 After the strings are standardized (lowercased, stripped of punctuation, etc.), EM is the share of generated answers that exactly match the ground-truth answer string. Token F1 is the harmonic mean of the fractions of overlapping tokens in the generated answer and the ground-truth answer.
+> 20 ROUGE-L is the harmonic mean of the fractions of words in the generated answer and the ground-truth answer covered by their longest common subsequence.
+
+21 E Retrieval Algorithms 
+
+We consider Cosine (Section 3.3) at the default 𝑘 edge = 15, which all main results use, and at 𝑘 edge = 24 alongside the following graph algorithms. Seed & Expand (S&E). Inspired by LightRAG [13], we combine two kinds of seeds. Edge seeds are the edges with the highest cosine similarity to the query; each adds its two most similar unselected neighboring edges, reached through either endpoint. Entity seeds are the entities the query refers to, those named in the query first and then those most similar to it; each adds its three most similar unselected incident edges. We use two variants that match the two Cosine budgets: S&E 15 uses three edge seeds and two entity seeds (3 · ( 1 + 2) + 2 · 3 = 15 edges), and S&E 24 uses five edge seeds and three entity seeds (5 · ( 1 + 2) + 3 · 3 = 24 edges). If the expansion yields fewer edges, the next edges by cosine similarity fill the budget, so each variant returns exactly 15 or 24 edges. Unlike LightRAG, which brings in the neighbors of matched entities, we explicitly cap this expansion so that hub entities do not contribute all of their neighbors and clutter the LLM’s context window. Steiner starts from the same seeds and uses the same budgets as Seed & Expand (Steiner 15 and Steiner 24), but spends the remaining budget on edges that connect the seeds through the graph. Following G-Retriever [16], we use the Hegde et al. solver [17] separately on each connected component to approximate a prize-collecting Steiner tree graph 𝑇 := (𝑉 𝑇 , 𝐸 𝑇 ) minimizing ∑︁  
+
+> 𝑒 ∈𝐸 𝑇
+
+𝑤 (𝑒 ) + ∑︁ 
+
+> 𝑣 ∉𝑉 𝑇
+
+𝑝 (𝑣 ),
+
+with node prizes and edge costs 
+
+𝑝 (𝑣 ) = 𝑓 𝑡 (𝑣 )/ 𝑡 + max {0, cos (𝑞 𝑡 , 𝑣 )} + 10 · 1[𝑣 ∈ 𝑉 ★],𝑤 (𝑒 ) = max {0, 1 − cos (𝑞 𝑡 , 𝑒 )} + 𝜆, 
+
+where the terminal set 𝑉 ★ contains the entity seeds and the endpoints of the edge seeds, 𝑡 is the number of past graph-routed queries, and 𝑓 𝑡 (𝑣 ) counts those whose seeds include 𝑣 . Unlike G-Retriever, whose prizes and costs depend only on the current query, our prizes also reward entities that past queries asked about frequently. Each edge seed is already selected, so its two endpoints are merged into one node and every edge of the tree brings all parallel relations between its endpoints. The constant 𝜆 ≥ 0 controls the size of the tree: we use the smallest 𝜆 , found by binary search, for which the tree fits in the budget left after the edge seeds, so that the solver drops the least useful connections while the ones it keeps stay connected. Remaining budget for edges is filled as in Seed & Expand. Table 3 compares these algorithms on the same graphs, constructed using Used only, the PageRank filter, or All. It reports retrieval edge recall alongside gold in graph, which approximately upper bounds the best retrieval edge recall one can attain (definitions: Appendix D). Comparing Cosine with budgets of 15 and 24 edges isolates the effect of retrieval budget from the choice of retrieval algorithm. 22 Table 3: Retrieval algorithm ablation: retrieval edge recall of the retrieval algorithms of Appendix E (Cos. 15 and Cos. 24: Cosine with 𝑘 edge = 15, used to answer, and 𝑘 edge = 24; S&E 15 and Steiner 15: Seed & Expand and Steiner with a budget of 15 edges) and gold in graph, the approximate upper bound on the retrieval edge recall of any algorithm, in %, for PocketGraph with three filters: Used only, the PageRank filter, and All. Metric definitions: Appendix D.                                                                                                                                                                                          
+
+> Retrieval edge recall Gold in graph Used only PageRank All Cos. 15 Cos. 24 S&E 15 Steiner 15 Cos. 15 Cos. 24 S&E 15 Steiner 15 Cos. 15 Cos. 24 S&E 15 Steiner 15 Used only PageRank All
+> NovelBench
+> High concentration 33.2 34.9 33.7 34.0 33.0 34.9 33.9 33.8 35.3 37.3 35.7 36.5 38.5 42.2 47.7
+> Low concentration 30.0 31.1 30.3 30.2 33.4 34.5 33.7 33.4 35.2 36.5 35.5 35.5 33.1 38.7 41.9
+> MedicalBench
+> High concentration 20.5 21.9 20.4 20.2 21.6 22.9 21.6 21.5 19.2 20.3 18.6 18.4 24.7 28.1 28.1
+> Low concentration 17.4 18.1 17.6 17.5 24.2 25.0 24.8 24.5 20.3 21.1 20.0 19.6 19.7 29.6 27.0
+> MuSiQue
+> High concentration 29.8 30.1 30.0 30.0 37.0 38.0 37.0 37.0 42.2 42.6 42.3 42.1 30.3 39.9 45.6
+> Low concentration 33.4 33.7 33.4 33.4 39.6 40.4 39.9 39.9 36.9 38.3 37.3 37.3 33.6 43.7 41.2
+> 2WikiMultihopQA
+> High concentration 41.4 41.5 41.8 41.8 45.1 46.1 45.4 45.4 54.3 55.0 54.4 54.5 42.0 46.9 56.0
+> Low concentration 29.7 30.0 29.9 29.9 42.6 42.9 42.6 42.6 46.0 46.7 45.9 45.8 30.2 43.3 47.8
+> HotpotQA
+> High concentration 37.6 37.7 37.8 37.8 39.8 40.0 39.8 39.8 43.4 43.6 43.5 43.4 37.7 40.2 44.1
+> Low concentration 28.0 28.0 28.1 28.1 34.7 34.9 34.9 34.9 32.8 33.4 33.1 33.1 28.1 35.0 33.8
+> TripClick
+> 2020 35.8 36.4 36.5 36.5 37.6 38.1 36.8 37.0 34.2 34.7 33.4 33.2 36.9 39.3 38.3
+> 2013–2020 22.9 23.0 23.0 22.9 29.9 30.3 29.4 29.0 34.1 34.5 33.8 33.7 23.2 31.0 35.6
+
+# F Parameter Selection 
+
+The count threshold 𝜌 should depend on the chunk size and, in particular, how many repeated LLM calls are needed to capture all relevant information from a chunk as relations before switching to its graph representation. In practice, one can assess extraction coverage on a few chunks, either by manual inspection or with an LLM judge that flags missing information. Our GraphRAG-Bench and Wikipedia chunks hold about 140 tokens on average and TripClick passages are whole abstracts of about 450–490 tokens (Section 4); we use the same 𝜌 on every benchmark. The similarity thresholds for cache matching (𝜏 route ) and entity/relation deduplication ( 𝜏 dedup ) depend on the embedding model: one should first check the embedder’s similarity metric and typical score range, then set them accordingly. Deduplication typically requires a stricter threshold than routing: wrongly merging two entities damages the graph permanently, whereas different but semantically related queries can reasonably be expected to require the same evidence. The cache size 𝑚 depends on the anticipated length of the query stream and how soon savings should appear. When the stream length is unknown, as in deployment, one can instead specify an absolute capacity, choose it from historical query logs, or adjust it online through adaptive caching. Since the graph is used only on cache hits, a larger cache can increase opportunities for reuse and savings, but also increases storage overhead. The keep share 𝛾 sets how much of the graph’s growth goes beyond the used relations: a larger 𝛾 keeps more of the relations later queries need, at a higher token cost, between Used only ( 𝛾 = 0) and All ( 𝛾 = 100%) in Figure 5. In an application, it should follow the token budget one is willing to trade for filter recall, and the concentration of the query stream (its Zipf exponent 𝑠 ), which changes how many of the extracted relations later queries need. In our experiments, we retrieve 𝑘 doc = 5 passages and 𝑘 edge = 15 edges per query (the stored relations of retrieved passages that have already been read 𝜌 times come on top of the 𝑘 edge edges), and use 𝜌 = 2, 𝜏 route = 0.75, 𝜏 dedup = 0.90, 𝑚 is 5% of the stream length, and keep share 
+
+𝛾 = 25% for both concentration levels. We did not tune these parameters. 23 G Additional Results 0 20 40 60 80 100 
+
+% of queries 
+
+−0.2 0.0 0.2 0.4 0.6 0.8   
+
+> Δ latency / query vs standard RAG (s)
+> ↑slower
+> ↓faster
+
+Mar May Jul Sep 
+
+query date (2020) 
+
+0.0 0.1 0.2 0.3 0.4   
+
+> ↑slower
+> ↓faster
+
+TripClick 2020 
+
+2014 2015 2016 2017 2018 2019 2020 
+
+query date 
+
+0.0 0.1 0.2 0.3 0.4 0.5 0.6   
+
+> ↑slower
+> ↓faster
+
+TripClick 2013 –2020 
+
+0 20 40 60 80 100 
+
+% of queries 
+
+020 40 60 80 100 
+
+> routed to PocketGraph (cumulative %)
+
+Mar May Jul Sep 
+
+query date (2020) 
+
+020 40 60 80 100 
+
+> COVID-19 surge (Mar –May 2020) routed to PocketGraph least-frequently-used (LFU) cache hit least-recently-used (LRU) cache hit
+
+2014 2015 2016 2017 2018 2019 2020 
+
+query date 
+
+020 40 60 80 100 routed to PocketGraph least-frequently-used (LFU) cache hit least-recently-used (LRU) cache hit 
+
+NovelBench MedicalBench MuSiQue 2WikiMultihopQA HotpotQA TripClick 2020 TripClick 2013 –2020 high concentration low concentration Standard RAG 
+
+Figure 8: Top: PocketGraph’s latency per query minus standard RAG’s. The dashed zero line is standard RAG, so below it, PocketGraph is faster, and above it, PocketGraph is slower. Bottom: cumulative share of queries routed to PocketGraph, which is higher under concentrated demand and jumps during the COVID-19 surge (shaded). TripClick: dashed and dotted lines split routing into LFU and LRU hits. 
+
+24 Table 4: Further cost and answer-quality metrics for the streams of Table 1. Graph construction: LLM input, LLM output, and embedding tokens (millions) of building the graph; PocketGraph’s include answering every query of its stream. Answer Recall and Answer Precision use our LLM judge; EM and token F1 follow [18, 32, 38]. Definitions of all metrics: Appendix D. Green: the best method in that stream and column. Percentages: PocketGraph vs. standard RAG, or vs. the best offline baseline in the graph columns. 
+
+Graph construction ↓ Query answering: tokens / query ↓ Answer quality (%) ↑
+
+Method Nodes Input (M) Output (M) Embedding (M) Input Output Embedding Answer Recall Answer Precision EM Token F1 NovelBench 
+
+High concentration 
+
+Standard RAG — — — — 970 84 8 23.7 20.7 3.8 23.3 LightRAG 41,300 56.53 8.72 13.61 18,059 255 50 35.8 18.9 0.4 15.0 MS GraphRAG (local) 16,258 67.89 14.42 8.18 9,818 184 29 30.0 16.4 0.6 15.1 HippoRAG 2 76,619 10.27 2.60 3.12 4,043 203 58 24.8 18.0 2.0 19.1 Youtu-GraphRAG 395,532 86.09 9.01 17.34 65,801 3,890 8,321 36.1 20.1 0.7 16.3 PocketGraph 4,776 (−71% ) 13.77 (+34% ) 2.26 (−13% ) 0.33 (−89% ) 688 (−29% ) 113 (+34% ) 17 (+114% ) 24.8 (+5% ) 21.5 (+4% ) 4.3 (+13% ) 24.8 (+6% )
+
+Low concentration 
+
+Standard RAG — — — — 966 67 10 32.7 29.2 3.8 24.6 LightRAG 41,300 56.53 8.72 13.61 17,641 235 46 48.1 26.5 0.6 15.6 MS GraphRAG (local) 16,258 67.89 14.42 8.18 9,633 164 26 40.0 23.1 0.7 15.6 HippoRAG 2 76,619 10.27 2.60 3.12 4,035 178 53 36.2 26.6 2.2 21.0 Youtu-GraphRAG 395,532 86.09 9.01 17.34 57,654 3,082 6,657 47.3 28.1 1.1 17.5 PocketGraph 7,524 (−54% ) 15.46 (+51% ) 2.05 (−21% ) 0.47 (−85% ) 773 (−20% ) 102 (+53% ) 23 (+122% ) 32.5 (−1% ) 29.2 (−0% ) 4.2 (+10% ) 25.6 (+4% )
+
+MedicalBench 
+
+High concentration 
+
+Standard RAG — — — — 982 97 18 31.4 23.1 0.6 27.4 LightRAG 4,828 11.57 1.84 3.51 18,811 290 55 28.9 11.9 0.1 20.1 MS GraphRAG (local) 2,968 3.15 0.74 1.08 10,182 219 28 24.5 10.1 0.0 19.7 HippoRAG 2 14,869 2.03 0.79 0.63 4,077 247 56 24.0 13.7 0.4 22.7 Youtu-GraphRAG 12,045 10.49 1.53 0.80 86,102 7,294 12,291 28.6 12.2 0.2 20.8 PocketGraph 1,415 (−52% ) 2.75 (+35% ) 0.43 (−42% ) 0.10 (−84% ) 918 (−6% ) 144 (+48% ) 34 (+87% ) 31.6 (+0% ) 23.4 (+1% ) 0.5 (−12% ) 26.1 (−5% )
+
+Low concentration 
+
+Standard RAG — — — — 981 89 21 37.3 28.7 0.9 28.6 LightRAG 4,828 11.57 1.84 3.51 18,857 278 51 37.1 16.5 0.1 19.9 MS GraphRAG (local) 2,968 3.15 0.74 1.08 10,116 209 26 32.9 14.9 0.1 19.7 HippoRAG 2 14,869 2.03 0.79 0.63 4,072 233 52 32.4 20.5 0.7 24.5 Youtu-GraphRAG 12,045 10.49 1.53 0.80 78,557 6,436 10,936 37.5 17.3 0.3 21.1 PocketGraph 1,416 (−52% ) 2.92 (+44% ) 0.40 (−46% ) 0.11 (−83% ) 974 (−1% ) 133 (+50% ) 36 (+76% ) 37.3 (+0% ) 28.7 (−0% ) 0.7 (−23% ) 28.3 (−1% )
+
+MuSiQue 
+
+High concentration 
+
+Standard RAG — — — — 980 32 13 30.0 29.5 19.2 25.6 LightRAG 44,198 39.01 7.67 11.19 16,382 165 41 53.7 29.4 2.6 8.8 MS GraphRAG (local) 33,579 67.43 20.33 11.92 8,594 91 23 42.6 26.5 4.1 9.7 HippoRAG 2 68,177 7.06 2.72 2.77 4,050 120 46 39.4 30.5 13.1 18.8 Youtu-GraphRAG 228,806 419.17 5.91 10.06 193,451 2,191 6,898 68.6 41.4 7.5 15.8 PocketGraph 635 (−98% ) 2.51 (−64% ) 0.18 (−93% ) 0.06 (−98% ) 837 (−15% ) 61 (+92% ) 21 (+69% ) 33.6 (+12% ) 32.9 (+12% ) 21.8 (+14% ) 28.0 (+9% )
+
+Low concentration 
+
+Standard RAG — — — — 979 34 17 30.3 29.8 20.3 27.1 LightRAG 44,198 39.01 7.67 11.19 16,255 166 40 52.3 29.0 2.6 9.0 MS GraphRAG (local) 33,579 67.43 20.33 11.92 8,406 92 23 42.1 26.8 5.7 11.3 HippoRAG 2 68,177 7.06 2.72 2.77 4,049 120 46 39.0 30.8 14.0 20.2 Youtu-GraphRAG 228,806 419.17 5.91 10.06 195,038 2,235 7,296 64.6 38.8 8.6 16.4 PocketGraph 799 (−98% ) 2.83 (−60% ) 0.19 (−93% ) 0.08 (−97% ) 942 (−4% ) 64 (+86% ) 28 (+59% ) 33.0 (+9% ) 32.6 (+10% ) 22.0 (+9% ) 29.0 (+7% )
+
+2WikiMultihopQA 
+
+High concentration 
+
+Standard RAG — — — — 1,019 18 13 60.3 60.6 54.3 55.6 PocketGraph 1,243 2.82 0.26 0.09 940 (−8% ) 87 (+387% ) 29 (+117% ) 58.8 (−3% ) 58.7 (−3% ) 44.8 (−18% ) 47.0 (−15% )
+
+Low concentration 
+
+Standard RAG — — — — 1,014 21 17 53.0 52.9 46.6 48.7 PocketGraph 1,173 3.01 0.21 0.09 1,002 (−1% ) 69 (+231% ) 30 (+78% ) 52.4 (−1% ) 52.2 (−1% ) 40.7 (−13% ) 43.5 (−11% )
+
+HotpotQA 
+
+High concentration 
+
+Standard RAG — — — — 984 27 12 59.5 57.1 45.6 51.0 PocketGraph 2,121 2.71 0.29 0.10 904 (−8% ) 98 (+264% ) 33 (+170% ) 59.7 (+0% ) 57.4 (+1% ) 40.1 (−12% ) 46.3 (−9% )
+
+Low concentration 
+
+Standard RAG — — — — 984 26 18 58.1 56.3 45.0 50.5 PocketGraph 1,866 3.01 0.26 0.11 1,003 (+2% ) 87 (+236% ) 36 (+104% ) 57.9 (−0% ) 56.1 (−0% ) 40.0 (−11% ) 46.1 (−9% )
+
+TripClick 
+
+2020 
+
+Standard RAG — — — — 2,657 38 29 52.4 50.2 17.3 35.6 PocketGraph 8,479 35.74 1.46 0.84 2,097 (−21% ) 86 (+126% ) 49 (+69% ) 51.1 (−3% ) 48.9 (−3% ) 13.5 (−22% ) 33.5 (−6% )
+
+2013–2020 
+
+Standard RAG — — — — 2,610 37 26 67.1 63.5 24.6 44.2 PocketGraph 13,615 42.29 1.94 1.02 2,289 (−12% ) 105 (+187% ) 55 (+108% ) 65.1 (−3% ) 61.4 (−3% ) 22.5 (−8% ) 40.7 (−8% )
+
+25 H LLM Harnesses 
+
+Prompt 1: LLM prompt to answer and extract relations. 
+
+You answer a question from evidence and build a knowledge graph from the passages you read. ---Answer---Answer the question based on the given evidence. The answer is likely supported by the evidence, so read it carefully and give your best answer rather than declining. If the evidence mentions the relevant people, places, or facts, use them to answer even if the wording differs from the question. The question may refer to the source by a title, book, or section name that the evidence does not repeat; treat the given evidence as that source and answer from its content -- do not refuse just because the evidence does not state its own title. Only say you do not know if you truly have no relevant information. If the extracted knowledge is not enough to answer, please reject to answer. Only give me the answer and do not output any other words. ---Used triples---[subject, relation, object, source] for NEW facts, taken ONLY from the `Passages `, that SUPPORTED your answer. The `Graph facts ` block is ALREADY stored in the graph -- do NOT copy or restate any triple from it. `source ` is the Doc number the fact came from (e.g. "Doc 2"). ---Other triples---[subject, relation, object, source] for EVERY OTHER relation STATED in the `Passages ` that is not already in "used" -- be exhaustive, do not miss any useful fact, even if it does not help answer this question. Nothing from `Graph facts ` and nothing from your own background knowledge. Rules for both lists: - Relations are specific verb phrases ("arises from", "increases risk of"), never a vague connector like "related_to"; a vague relation is useless to retrieve later. - Use entity names, not pronouns. Each triple is FOUR items: subject, relation, object, and the Doc number you read it from -- CITE which passage each fact came from. - A list with no usable fact is []. ---Evidence---{context} ---Question---{question} Return ONLY this JSON, no fences and no prose around it: {"answer": "Basal cells in the lower epidermis", "used": [["basal cell carcinoma", "arises from", "basal cells", "Doc 1"]], "other": [["basal cells", "are located in", "lower epidermis", "Doc 1"], ["basal cell carcinoma", "is treated with", "Mohs surgery", "Doc 2"]]} Output: 
+
+At call time, {question} is 𝑞 𝑡 , and {context} contains Graph facts: (one 𝑠 𝑟 𝑜 per line) and Passages: 
+
+(Doc 𝑖 : <chunk text> ). When every retrieved passage has already been retrieved 𝜌 times, the Used triples 
+
+and Other triples sections are omitted and the LLM only answers. Standard RAG and the offline baselines use the answer-only Prompt 2, where {context} contains only the retrieved passages (for the offline baselines, the context each method retrieves). 
+
+Prompt 2: LLM prompt for standard RAG and the offline baselines (answer only). 
+
+You answer a question from evidence. Answer the question based on the given evidence. The answer is likely supported by the evidence, so read it carefully and give your best answer rather than declining. If the evidence mentions the 
+
+26 relevant people, places, or facts, use them to answer even if the wording differs from the question. The question may refer to the source by a title, book, or section name that the evidence does not repeat; treat the given evidence as that source and answer from its content -- do not refuse just because the evidence does not state its own title. Only say you do not know if you truly have no relevant information. If the extracted knowledge is not enough to answer, please reject to answer. Only give me the answer and do not output any other words. ---Evidence---{context} ---Question---{question} Return ONLY this JSON, no fences and no prose around it: {"answer": "Basal cells in the lower epidermis"} Output: 
+
+Prompt 3: LLM judge for answer quality. 
+
+You are a fair factual correctness judge. Given a QUESTION, a GOLDEN ANSWER, and a PREDICTED ANSWER, decide whether the predicted answer correctly answers the QUESTION with the golden answer's fact. The golden answer is often a full sentence, but a correct prediction may be just the key entity/phrase that answers the question (e.g. Q "At which location...?", golden "The Lady treated Pepys kindly at the Wardrobe.", prediction "The Wardrobe" -> CORRECT). Return 1 ONLY IF the prediction gives the golden answer's SPECIFIC key fact for this question (phrasing may differ; a terse but on-target answer is fine; extra correct detail is fine). The exact fact the golden answer names must be present -- not merely a related, adjacent, or approximately-correct one. Return 0 if ANY of the following hold: - The prediction is wrong or contradicts the golden answer. - The prediction OMITS the key fact / does not actually answer the question. - The prediction names a DIFFERENT or only LOOSELY-RELATED entity/fact than the golden answer, or is close but not the specific fact asked for (a near-miss is NOT correct). - The prediction is a REFUSAL or NON-ANSWER -- e.g. "I cannot answer", "I don't know", "the documents do not mention/specify/establish", "without more context I cannot" -- these are NOT correct even if politely worded. - The prediction is vague or hedged and never commits to the specific golden fact. Judge by meaning, not exact wording, but be strict: the golden answer's specific fact must be genuinely present as the answer. When in doubt whether that specific fact is actually stated, return 0. QUESTION: {question} GOLDEN ANSWER: {golden_answer} PREDICTED ANSWER: {predicted_answer} Return ONLY 0 or 1. 
+
+At call time, {golden_answer} is one ground-truth unit and {predicted_answer} is one generated unit; each pair is evaluated in a separate call (Appendix D). 
+
+Prompt 4: LLM judge for graph retrieval quality. 
+
+System: You judge whether two knowledge-graph edges state the same fact. 
+
+27 Edge A (gold): "{gold}" Edge B (extracted): "{s}" -- {r} --> "{o}" Do A and B state the same fact: the same relation between the same two entities? - Count as SAME: different wording, tense or voice ("X managed Y" / "Y was managed by X"); aliases, titles, spelling or name variants ("Rome" / "ancient Rome", "Mrs. Smith" / "Madame Smith"); an entity named through a phrase that still refers to it ("name of France" for France); B stating A's fact with extra detail; the same relation phrased from the other entity's side ("A employs B" / "B works for A"). - Count as DIFFERENT: they share an entity but state a different fact, involve a different second entity , negate each other, or B is only on the same topic. Answer with exactly one word: YES or NO. 
+
+At call time, {gold} is a gold edge 𝑔 , and {s} , {r} , and {o} define a candidate edge 𝑒 = (𝑠, 𝑟, 𝑜 ) with cos (𝜙 (𝑒 ), 𝜙 (𝑔 )) > 0.6 (Appendix D). 28

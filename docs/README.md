@@ -48,7 +48,7 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-25</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-26</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
     <strong class="dpr-home-dashboard-count">共 23 篇</strong>
@@ -58,7 +58,7 @@
     <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>9</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>14</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-25 23:24:40 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-26 22:35:36 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,9 +69,9 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日精选23篇论文，精读9篇，重点聚焦LLM智能体长期记忆与自主科学发现。</p>
-<p>最值得关注的是《T-MEM》提出的版本感知证据检索（9.0/10），它解决长期记忆因信息过时导致的检索失效问题；以及《LiveGeneBench》对AI智能体能否自主完成前瞻性人类遗传发现与机制转化的评测（9.0/10）。</p>
-<p>普通读者可以先从“AI记忆如何避免记住过期信息”这条线索读起，再沿“智能体能否真的做出科学发现”延伸到速读中的具身实验与冲突检测研究。</p>
+<p>今日筛完23篇（精读9、速读14），聚焦LLM Agent的记忆与评测。</p>
+<p>最值得看：SOLM用自组织晶格记忆增强Agent，CloudDBOpsBench把云数据库操作Agent的评测细化到流程级，两篇均8.0分。</p>
+<p>普通读者可先读这两篇精读，再速览同为8.0分的WebsiteBench和RSIBench，留意Agent自改进与浏览器重建方向。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -83,9 +83,9 @@
     <strong class="dpr-home-dashboard-count">9 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="T-MEM: Version-Aware Evidence Retrieval for Long-Term LLM Agent Memory">T-MEM: Version-Aware Evidence Retrieval for Long-Term LLM Agent Memory</span></li><li><span class="dpr-home-dashboard-paper-title" title="LiveGeneBench: Evaluating Autonomous AI Agents on Prospective Human Genetic Discovery and Mechanistic Translation">LiveGeneBench: Evaluating Autonomous AI Agents on Prospective Human Genetic Discovery and Mechanistic Translation</span></li><li><span class="dpr-home-dashboard-paper-title" title="Discovering Recurring Tasks in Language Model Agent Logs by Clustering Execution Traces">Discovering Recurring Tasks in Language Model Agent Logs by Clustering Execution Traces</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="SOLM: Self-Organizing Lattice Memory for LLM Agents">SOLM: Self-Organizing Lattice Memory for LLM Agents</span></li><li><span class="dpr-home-dashboard-paper-title" title="CloudDBOpsBench: Fine-Grained Process Evaluation of Agents for Cloud Database Operations">CloudDBOpsBench: Fine-Grained Process Evaluation of Agents for Cloud Database Operations</span></li><li><span class="dpr-home-dashboard-paper-title" title="SMASH: Structured Memory from Agent Session Hypergraphs">SMASH: Structured Memory from Agent Session Hypergraphs</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-bench <strong>4</strong></span><span class="dpr-home-dashboard-tag">agent <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>1</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent <strong>4</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>2</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -96,9 +96,9 @@
     <strong class="dpr-home-dashboard-count">14 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Measuring progress in embodied AI for autonomous scientific experimentation">Measuring progress in embodied AI for autonomous scientific experimentation</span></li><li><span class="dpr-home-dashboard-paper-title" title="BeliefGraph: Query-Independent Conflict Detection and Resolution for Long-Term Agent Memory">BeliefGraph: Query-Independent Conflict Detection and Resolution for Long-Term Agent Memory</span></li><li><span class="dpr-home-dashboard-paper-title" title="A Lesson Is a Hypothesis: Gated Counterfactual Memory for Co-Evolving LLM Game Agents">A Lesson Is a Hypothesis: Gated Counterfactual Memory for Co-Evolving LLM Game Agents</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="WebsiteBench: Can AI Agents Rebuild Websites Through Browser Exploration?">WebsiteBench: Can AI Agents Rebuild Websites Through Browser Exploration?</span></li><li><span class="dpr-home-dashboard-paper-title" title="RSIBench: Can AI Agents Improve Their Own Harnesses?">RSIBench: Can AI Agents Improve Their Own Harnesses?</span></li><li><span class="dpr-home-dashboard-paper-title" title="PocketGraph: Just-in-Time Knowledge Graphs for Efficient RAG">PocketGraph: Just-in-Time Knowledge Graphs for Efficient RAG</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent <strong>7</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>4</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>2</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent <strong>7</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>3</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>1</strong></span></div>
 </section>
 </div>
 
