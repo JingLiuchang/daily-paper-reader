@@ -48,17 +48,17 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-26</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-27</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">共 23 篇</strong>
+    <strong class="dpr-home-dashboard-count">共 18 篇</strong>
   </div>
   <dl class="dpr-home-dashboard-stats">
     <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>1 次</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>9</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>4</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>14</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-26 22:35:36 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-27 22:50:27 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,9 +69,7 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日筛完23篇（精读9、速读14），聚焦LLM Agent的记忆与评测。</p>
-<p>最值得看：SOLM用自组织晶格记忆增强Agent，CloudDBOpsBench把云数据库操作Agent的评测细化到流程级，两篇均8.0分。</p>
-<p>普通读者可先读这两篇精读，再速览同为8.0分的WebsiteBench和RSIBench，留意Agent自改进与浏览器重建方向。</p>
+<p>今日精选18篇，精读4篇，重点聚焦机器人智能体的递归自改进评测与全身物理推理编程基准。最值得看的是《RUA-Arena》和《Body-of-Thought》两项评测框架，它们为机器人智能体的能力评估提供了可量化标尺。建议普通读者优先了解这两篇评测框架的核心结论，其余速读篇目可按需挑选。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -80,12 +78,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">精读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">9 篇</strong>
+    <strong class="dpr-home-dashboard-count">4 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="SOLM: Self-Organizing Lattice Memory for LLM Agents">SOLM: Self-Organizing Lattice Memory for LLM Agents</span></li><li><span class="dpr-home-dashboard-paper-title" title="CloudDBOpsBench: Fine-Grained Process Evaluation of Agents for Cloud Database Operations">CloudDBOpsBench: Fine-Grained Process Evaluation of Agents for Cloud Database Operations</span></li><li><span class="dpr-home-dashboard-paper-title" title="SMASH: Structured Memory from Agent Session Hypergraphs">SMASH: Structured Memory from Agent Session Hypergraphs</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="RUA-Arena: Benchmarking Recursive Self-Improvement for Robot-Use Agents">RUA-Arena: Benchmarking Recursive Self-Improvement for Robot-Use Agents</span></li><li><span class="dpr-home-dashboard-paper-title" title="Body-of-Thought: Benchmarking Agentic Programming with Whole-body Physical Reasoning">Body-of-Thought: Benchmarking Agentic Programming with Whole-body Physical Reasoning</span></li><li><span class="dpr-home-dashboard-paper-title" title="Judge Before You Reuse: Experience Management with Decision Models for LLM Agents">Judge Before You Reuse: Experience Management with Decision Models for LLM Agents</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent <strong>4</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>2</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-bench <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent <strong>1</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -96,9 +94,9 @@
     <strong class="dpr-home-dashboard-count">14 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="WebsiteBench: Can AI Agents Rebuild Websites Through Browser Exploration?">WebsiteBench: Can AI Agents Rebuild Websites Through Browser Exploration?</span></li><li><span class="dpr-home-dashboard-paper-title" title="RSIBench: Can AI Agents Improve Their Own Harnesses?">RSIBench: Can AI Agents Improve Their Own Harnesses?</span></li><li><span class="dpr-home-dashboard-paper-title" title="PocketGraph: Just-in-Time Knowledge Graphs for Efficient RAG">PocketGraph: Just-in-Time Knowledge Graphs for Efficient RAG</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Measuring Trust in Persistent AI Memory: Access, Currency, Recall, and Private Memory for Teams of People and Agents">Measuring Trust in Persistent AI Memory: Access, Currency, Recall, and Private Memory for Teams of People and Agents</span></li><li><span class="dpr-home-dashboard-paper-title" title="ExecDroid: A State-Aware Compilation and Execution Framework for Efficient Mobile Automation">ExecDroid: A State-Aware Compilation and Execution Framework for Efficient Mobile Automation</span></li><li><span class="dpr-home-dashboard-paper-title" title="Where Does the Error Live? A Three-Level Framework for Evaluating Multi-Agent Workflows in Production">Where Does the Error Live? A Three-Level Framework for Evaluating Multi-Agent Workflows in Production</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent <strong>7</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>3</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent <strong>8</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>2</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>1</strong></span></div>
 </section>
 </div>
 
