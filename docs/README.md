@@ -48,17 +48,17 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-27</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-29</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">共 18 篇</strong>
+    <strong class="dpr-home-dashboard-count">共 7 篇</strong>
   </div>
   <dl class="dpr-home-dashboard-stats">
     <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>1 次</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>4</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>14</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>0</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>7</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-27 22:50:27 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-29 02:15:35 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,9 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日精选18篇，精读4篇，重点聚焦机器人智能体的递归自改进评测与全身物理推理编程基准。最值得看的是《RUA-Arena》和《Body-of-Thought》两项评测框架，它们为机器人智能体的能力评估提供了可量化标尺。建议普通读者优先了解这两篇评测框架的核心结论，其余速读篇目可按需挑选。</p>
+<p>今天速读 7 篇、精读 0 篇，重点聚焦 LLM 智能体的记忆管理与隐私。</p>
+<p>最值得看的是“哪些记忆值得巩固”的选择性记忆巩固，以及“Auth2State”智能体记忆个性化隐私基准。</p>
+<p>普通读者可先读这两篇的摘要与实验结论，抓住记忆取舍和隐私边界，再决定是否深读。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -78,12 +80,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">精读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">4 篇</strong>
+    <strong class="dpr-home-dashboard-count">0 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="RUA-Arena: Benchmarking Recursive Self-Improvement for Robot-Use Agents">RUA-Arena: Benchmarking Recursive Self-Improvement for Robot-Use Agents</span></li><li><span class="dpr-home-dashboard-paper-title" title="Body-of-Thought: Benchmarking Agentic Programming with Whole-body Physical Reasoning">Body-of-Thought: Benchmarking Agentic Programming with Whole-body Physical Reasoning</span></li><li><span class="dpr-home-dashboard-paper-title" title="Judge Before You Reuse: Experience Management with Decision Models for LLM Agents">Judge Before You Reuse: Experience Management with Decision Models for LLM Agents</span></li></ul>
+<p class="dpr-home-dashboard-empty">今日暂无推荐。</p>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-bench <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent <strong>1</strong></span></div>
+
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -91,12 +93,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">速读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">14 篇</strong>
+    <strong class="dpr-home-dashboard-count">7 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Measuring Trust in Persistent AI Memory: Access, Currency, Recall, and Private Memory for Teams of People and Agents">Measuring Trust in Persistent AI Memory: Access, Currency, Recall, and Private Memory for Teams of People and Agents</span></li><li><span class="dpr-home-dashboard-paper-title" title="ExecDroid: A State-Aware Compilation and Execution Framework for Efficient Mobile Automation">ExecDroid: A State-Aware Compilation and Execution Framework for Efficient Mobile Automation</span></li><li><span class="dpr-home-dashboard-paper-title" title="Where Does the Error Live? A Three-Level Framework for Evaluating Multi-Agent Workflows in Production">Where Does the Error Live? A Three-Level Framework for Evaluating Multi-Agent Workflows in Production</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Which Memories Are Worth Consolidating? Selective Memory Consolidation for Language Model Agents">Which Memories Are Worth Consolidating? Selective Memory Consolidation for Language Model Agents</span></li><li><span class="dpr-home-dashboard-paper-title" title="Auth2State: Benchmarking Personalized Privacy in LLM Agent Memory">Auth2State: Benchmarking Personalized Privacy in LLM Agent Memory</span></li><li><span class="dpr-home-dashboard-paper-title" title="Lambda Meta Genesis: A Self-Programming Agent Framework with Scoped Procedural Memory">Lambda Meta Genesis: A Self-Programming Agent Framework with Scoped Procedural Memory</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent <strong>8</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>2</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent <strong>5</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>1</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>1</strong></span></div>
 </section>
 </div>
 
