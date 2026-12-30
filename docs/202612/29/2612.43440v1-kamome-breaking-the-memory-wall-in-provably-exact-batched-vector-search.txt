@@ -1,0 +1,688 @@
+Title: Kamome: Breaking the Memory Wall in Provably Exact Batched Vector Search
+
+URL Source: https://arxiv.org/pdf/2612.43440v1
+
+Published Time: Tue, 29 Dec 2026 04:46:38 GMT
+
+Number of Pages: 15
+
+Markdown Content:
+# Kamome: Breaking the Memory Wall in Provably Exact Batched Vector Search 
+
+# Yinuo Deng 
+
+University of New South Wales Sydney, Australia yinuo.deng1@unsw.edu.au 
+
+# Ying Zhang 
+
+University of Technology Sydney Sydney, Australia ying.zhang@uts.edu.au 
+
+# Hanchen Wang 
+
+University of Technology Sydney Sydney, Australia hanchen.wang@uts.edu.au 
+
+# Zhouyang Xie 
+
+University of New South Wales Sydney, Australia zhouyang.xie@unsw.edu.au 
+
+# Kaiyu Deng 
+
+University of Technology Sydney Sydney, Australia kaiyu.deng@student.uts.edu.au 
+
+# Wenjie Zhang 
+
+University of New South Wales Sydney, Australia wenjie.zhang@unsw.edu.au 
+
+## ABSTRACT 
+
+Approximate nearest neighbor (ANN) search enables fast vector retrieval at scale, with costly exact top-𝑘 searches supplying ground truth for recall evaluation and parameter tuning. We observe that the memory wall remains a major performance bottleneck in batched exact search, with DRAM bandwidth pressure and access stalls persisting despite efficient computation and pruning. Moreover, float-based exact-search methods can still return mathematically incorrect top-𝑘 results due to rounding. We present Kamome, an add-on exact-search engine that adds batched exact retrieval to existing ANN systems while sharing their original vector storage. To overcome the memory wall, Kamome organizes compact quan-tized blocks and parallel block execution around cross-query CPU cache reuse, reading original vectors only for surviving candidates. It jointly selects screening conditions and computation paths to bal-ance pruning effectiveness against DRAM access and computation costs. To guard against quantization and rounding errors, it enforces end-to-end numerical safeguards across screening, candidate selec-tion, and result merging. We prove that the complete execution path returns mathematically exact top-𝑘 results. We demonstrate the de-ployment model through integrations with hnswlib and DiskANN3. Our evaluation shows up to 38 .51 × speedup over the fastest base-line under the same configuration. In an ANN quality-evaluation task on MS-Turing10M, Kamome reduces total time by 30.0%. 
+
+## 1 INTRODUCTION 
+
+Vector similarity search supports modern artificial intelligence (AI) applications, including retrieval-augmented generation (RAG), rec-ommendation systems, and multimodal retrieval by locating learned embeddings [35, 39, 41, 77, 81]. To meet latency requirements, approximate nearest neighbor (ANN) search is widely adopted, trading exactness guarantees for faster retrieval over large col-lections [12, 17, 24, 26, 44, 73]. Evaluating this trade-off involves comparing ANN results with exact top-𝑘 answers, which serve as ground truth for recall measurement and parameter tuning [7, 59]. Such reference answers support index comparisons [7, 54, 56], workload characterization [9], and configuration selection [59, 72], including in production (e.g., Vespa [61] and AlloyDB [5]). Ground truth also supervises learned policies for effort prediction, early termination, and partition routing [10, 22, 63, 75]. Because recall varies across queries and shifts over time [9, 53, 69], evaluating sampled or new queries in batches creates recurring exact-search workloads on a shared collection. Qdrant [2], pgvector [1], GTI [42], and SingleStore-V [11] already support exact search alongside ANN. Although GPUs can handle batched ground-truth generation [79, 80], real-world ANN systems remain largely CPU-based due to limited GPU memory capacity and irregular online queries [27, 40, 43, 70]. Working directly on their resident vectors avoids extra architectural complexity and host–device vector collection transfers. We therefore aim to accelerate these workloads within existing ANN ecosystems while sharing their original storage. Previous works accelerate exact search through batched matrix kernels (e.g., Faiss [16]), dimension-pruned layouts and progressive distance bounds (e.g., PDX-BOND [32] and Panorama [51]), or quantized screening [79]. Yet evaluating bounds still reads data, even for excluded candidates. Our profiling identifies the memory wall [66] as a major challenge in batched exact search, as DRAM bandwidth pressure and cache-miss CPU stalls continue to limit performance despite computation and pruning (Section 2). At first glance, the remedy seems straightforward: avoid original-vector reads through tight screening and reuse screening data across the batch. In practice, however, these levers pull against one another. Using per-vector bound parameters instead of a shared threshold excludes more candidates, but adds reads and arithmetic to every screened candidate. Likewise, larger batches amortize screening reads across more queries, but expand per-query buffers and can overflow CPU caches. High performance therefore requires co-designing layout, screening, and execution around end-to-end cost. Beyond performance, existing float-based exact-search methods can still return mathematically incorrect results. Near the top-𝑘 
+
+boundary, rounding can collapse or invert distinct distances [29, 52], evicting a true neighbor that post-hoc recomputation cannot recover. As shown in Section 2, such errors can distort ANN recall evaluation. Higher float precision reduces rounding error, but still cannot guarantee the mathematical ordering of nearly tied distances. Exactness therefore requires tracking uncertainty across screening, candidate retention, and parallel merging. We present Kamome, an add-on exact-search engine that adds batched exact retrieval to existing ANN systems while sharing their original vector storage. Rather than duplicating vectors or altering existing ANN query paths, Kamome uses the existing ANN index to establish preliminary top-𝑘 distance bounds and maintains only compact quantized screening data alongside the resident float vec-tors. To address the memory wall, its cache-centric co-design arXiv:2612.43440v1 [cs.DB] 27 Dec 2026 PDX Panorama GTI TriBase Seq. read 050 100 Percent (%)                  
+
+> 100%
+> 67.1 GB/s 79.0 80.8 89.5 91.1 258.4 GB/s 75.9 72.4 83.6 86.3 96.1 90.2 98.4 99.0 25.0 24.8 29.5 40.4 GIST1M, batch=64, k= 100
+> Workstation Server BW / seq. read L3-miss stalls
+
+Figure 1: DRAM characteristics in batched vector search. 
+
+processes a query batch block by block so quantized screening data are reused in the CPU cache across queries, reading original vectors only for surviving candidates. Because stronger pruning, larger batches, and different kernel paths trade off reduced verification against extra screening reads and cache pressure, Kamome jointly calibrates screening conditions and computation paths around end-to-end query cost. To ensure correctness, its end-to-end numeri-cal safeguards fold quantization and rounding error bounds into screening and represent full-distance scores as intervals that retain every candidate whose top-𝑘 membership remains uncertain. On-demand exact comparisons then run only where intervals overlap across the top-𝑘 boundary during local selection and final merging, guaranteeing mathematically exact results with low overhead. We integrate Kamome with hnswlib [44] and DiskANN3 [55]. In batched exact search on 4 datasets, Kamome achieves up to 38 .51 ×
+
+speedup over the fastest of 6 representative baselines (Section 5). For ANN quality evaluation on MS-Turing10M, replacing Faiss-based ground-truth generation reduces total time by 30.0%, including preparation. Our main contributions are: (1) We characterize the memory-wall bottleneck in batched exact vector search through hardware profiling, showing that reorganiz-ing data access for cross-query reuse yields substantial speedups even with unchanged pruning and full-distance counts. (2) We propose a cache-centric batch execution and storage design coupled with cost-guided configuration selection across screening conditions, computation paths, and batch working sets. (3) We develop an interval-based retention and on-demand exact selection framework across parallel execution, and prove that the complete pipeline returns mathematically exact top-𝑘 results. (4) We implement Kamome as an add-on extension operating di-rectly on existing vector storage, demonstrating its effectiveness through integrations with hnswlib and DiskANN3 and evaluations across diverse workloads and CPU platforms. The source code and documentation of Kamome are publicly available at https://github.com/dynos01/kamome. 
+
+## 2 MOTIVATION 
+
+Consider a collection 𝑋 = {𝑥 1, . . . , 𝑥 𝑛 } of 𝑛 𝑑 -dimensional vectors and a batch 𝑄 = (𝑞 1, . . . , 𝑞 𝑏 ) of 𝑏 query vectors in the same space, all with finite IEEE 754 [3] 32-bit float coordinates. For each query 
+
+𝑞 ∈ 𝑄 , exact top-𝑘 search returns the 𝑘 nearest vectors in 𝑋 , denoted by 𝑅 𝑘 (𝑞 ), where 1 ≤ 𝑘 ≤ 𝑛 . We use the mathematical squared Euclidean distance over the original coordinates, 
+
+𝐷 (𝑞, 𝑥 ) =
+
+> 𝑑
+
+∑︁ 
+
+> 𝑗 =1
+
+(𝑞 𝑗 − 𝑥 𝑗 )2.
+
+Ties are resolved in ascending order of unique vector identifiers. Ex-haustive evaluation takes 𝑂 (𝑏𝑛𝑑 ) time, which Faiss [16] accelerates via batched matrix multiplication, while quantized screening [79] avoids full distances by safely excluding candidates. Yet evaluating bounds still requires DRAM reads, even for excluded candidates. The memory wall manifests as DRAM bandwidth pressure and CPU stalls waiting for data, with remote accesses on non-uniform memory access (NUMA) systems further increasing latency [34, 65]. With data and indexes preloaded into DRAM to exclude I/O, we profile 4 representative methods (PDX-BOND [32], Panorama [51], GTI [42], and TriBase [68]) on GIST1M [28] (batch size 64, 𝑘 = 100) across an Intel Xeon w5-2565X workstation and a Xeon Gold 6548Y+ server. Figure 1 shows that they reach 90–99% of the workstation’s 67.1 GB/s sequential-read bandwidth, leaving little headroom. On the server (258.4 GB/s sequential-read bandwidth), they reach only 25–40% of bandwidth, yet L3-miss-related stalls still account for 72–86% of CPU cycles. These results motivate reducing DRAM accesses to alleviate both bottlenecks. Per-query pruning does not necessarily reduce the distinct blocks accessed by a batch, since skipping a block’s quantized data requires every query in the batch to exclude it. We profile block-level screen-ing on SIFT [28], grouping similar vectors into blocks of up to 256 vectors. At batch size 64 and 𝑘 = 100, each query excludes 30.9% of blocks on average, reducing integer dot-product multiply-add oper-ations by 30.9%. Yet the batch still accesses all 3,897 blocks, with each block participating in dot products for 44.2 queries on average. Pruning therefore reduces computation while leaving substantial opportunities to reuse remaining data across queries. To reduce repeated DRAM reads, we can organize quantized data into blocks that fit in the CPU cache and process each block for all queries before moving to the next. To isolate this execution order, we compare it against query-by-query processing in our prototype on GIST1M (batch size 64, 𝑘 = 100, excluding ANN candidate retrieval), keeping other settings fixed. Without saving a single screening check or full-distance calculation, processing by block cuts DRAM reads from 1138.4 to 64.8 MB per query and amortized query time from 69.74 to 14.39 ms (4 .85 × speedup). Query-by-query execution lags not from extra arithmetic, but from fetching the same screening data from DRAM for query after query, motivating a storage and execution design centered on cross-query reuse. 
+
+Table 1: A numerical error in PDX-BOND on Deep.           
+
+> Candidate Exact squared distance PDX-BOND score
+> 𝑥 𝑎 0.712975 0227 . . . 0.712975 0251 . . . 𝑥 𝑏 0.712975 2164 . . . 0.712975 0251 . . .
+
+Beyond performance, ground-truth generation must guaran-tee numerical correctness, as errors in reference answers can dis-tort ANN recall measurements. In our experiments on AGNews-MXBAI [78], all 6 baselines produce incorrect top-𝑘 sets in certain 
+
+> 2
+
+Kamome Add-on exact-search engine Execution and block flow Original-vector read Exact selection (§3.5)     
+
+> Query batch Q, k q1q2··· qb
+
+Query Coordinator             
+
+> 1Query preparation (§3.3)
+> Initial Uq+ quantized queries
+> 2Block assignment (§3.3)
+> Disjoint blocks per Worker
+> 4Final merging (§3.5)
+> Exact selection
+> Exact top-k
+> Per query q
+> Shared batch QLocal top-kfrom each Worker
+
+Storage (§3.2) DRAM 8-bit vectors + metadata     
+
+> P1P2
+> P3P4
+> P5P6
+> 3
+
+Workers (§3.3) Example assignment             
+
+> Worker 1 q1q2··· qb
+> Worker 2 q1q2··· qb
+> Worker 3 q1q2··· qb
+
+Worker 1 One block at a time            
+
+> CPU cache P2
+> Reuse across Q
+> Safe screening
+> AVX-512 VNNI / AMX
+> L(q, x) >Uq⇒ exclude
+> Full distance
+> Update candidates
+> Survivors only Tighten UqAfter both blocks
+> Exact selection
+> §3.5, Fig. 5
+> ANN search Original float vectors Shared, read-only, zero-copy DRAM
+
+ANN Backend  
+
+> e.g., hnswlib, DiskANN3
+> Initial candidates
+> Quantize once On-demand read
+
+Figure 2: System architecture of Kamome. 
+
+cases. Table 1 illustrates one cause: PDX-BOND evaluates both can-didates over all dimensions, but float rounding produces identical scores and the farther candidate is returned. On MS-Turing10M [54], we observe cases where ID-based recall@10 measured against a Faiss-generated reference is 90% even though ANN retrieves all 10 true nearest neighbors. These queries are incorrectly judged to miss a 95% target across all 4 tested search-effort settings. Since recomputing distances on returned candidates cannot recover an omitted neighbor, numerical protection must act during selection, retaining uncertain candidates until their order is resolved. 
+
+## 3 THE KAMOME SYSTEM 3.1 Overview 
+
+To meet these performance and correctness requirements, Kamome attaches to an existing ANN system to support batched exact search over its original vector storage. As shown in Figure 2, the Backend 
+
+is an existing ANN engine (e.g., DiskANN3 [55]) that stores original float vectors and provides ANN search. Storage holds quantized vectors and metadata in compact, cache-line-aligned blocks for safe screening. The Query Coordinator prepares each batch, assigns blocks to Workers , and merges their results, while Workers screen candidates and verify survivors from the Backend. Built on Storage blocks prepared once from the Backend’s zero-copy vectors (Sections 3.2 and 3.6), each batch executes through the 4 numbered stages in Figure 2. In ➀ query preparation , the Coordinator leverages the Backend’s ANN search to establish pre-liminary upper bounds before scanning (Section 3.3). In ➁ block assignment , it distributes disjoint blocks across Workers along-side the shared query batch for low-coordination parallel execution (Section 3.3). In ➂ Worker execution , each Worker reuses cache-resident blocks across the batch to screen out most candidates, reading original vectors only for survivors to cut DRAM traffic while preserving numerical safety (Sections 3.3 and 3.5). In ➃ fi-nal merging , the Coordinator combines Worker candidates with exact selection to guarantee mathematically exact top-𝑘 results (Section 3.5). Upfront configuration tuning jointly selects screening conditions, computation paths, and initialization settings so prun-ing savings outweigh metadata and cache overhead (Section 3.4). 
+
+## 3.2 Storage 
+
+The Storage layer holds compact data for screening candidates before reading their full vectors from the Backend. To identify which data can be precomputed and reused, we expand the squared Euclidean distance between a query 𝑞 and a candidate 𝑥 as 
+
+𝐷 (𝑞, 𝑥 ) =
+
+> 𝑑
+
+∑︁ 
+
+> 𝑗 =1
+
+(𝑞 𝑗 − 𝑥 𝑗 )2 = ∥𝑞 ∥2 + ∥ 𝑥 ∥2 − 2𝑞 ⊤𝑥 . (1) The candidate’s squared norm can be precomputed, while the query’s squared norm is computed once per query. We estimate the dot product using quantized coordinates and bound the quantiza-tion error. Combining the resulting dot-product upper bound with squared-norm lower bounds yields a safe distance lower bound. We therefore store quantized vectors together with scaling fac-tors, squared-norm lower bounds, and sums of absolute quantized coordinates for bounding quantization error. 
+
+Quantized vectors. To reduce the coordinate data read during screening, we quantize the ANN Backend’s float vectors in blocks of up to 256 members. For each block 𝑃 , we round its largest absolute coordinate upward to a coarser range bound 𝑀 𝑃 , allowing blocks with similar coordinate ranges to share a scaling factor. We compute the factor 𝛼 𝑃 from 127 /𝑀 𝑃 with conservative downward rounding, so that |𝛼 𝑃 𝑥 𝑗 | ≤ 127 for every coordinate of every vector 𝑥 ∈ 𝑃 .For an all-zero block, we set 𝛼 𝑃 = 0. With fl denoting a 64-bit float operation, we quantize each vector as 
+
+𝑐 𝑥,𝑗 = round (fl (𝛼 𝑃 𝑥 𝑗 )) , 𝑗 = 1, . . . , 𝑑, 
+
+> 3
+
+(a) Auxiliary storage  DRAM 
+
+(b) Cross-query reuse                                         
+
+> DRAM
+> Pi
+> Read once CPU cache
+> Block Pi
+> Reuse Batch screening
+> q1q2…qb
+> P1P2…Pi…Pm
+> Block Pi(≤ 256 vectors) Scaling factor αP
+> Quantized vectors (8-bit) Vectors 1–16 Vectors 17–32
+> coords 1–4 coords 5–8 …coords ( d−3)– dcoords 1–4 …
+> c1,1 c1,2 c1,3 c1,4 c2,1 c2,2 c2,3 c2,4 …c16,1 c16,2 c16,3 c16,4
+> Per-vector metadata (p= | Pi|)
+> Norm bounds
+> ℓ1, …, ℓp
+> Absolute sums
+> s1, …, sp
+> Norm coe ff icients
+> a1, …, ap
+> Error coe ff icients
+> h1, …, hp
+> 1 B
+> 64 B
+
+Figure 3: Storage layout and cross-query reuse. 
+
+where round rounds to the nearest integer. These signed 8-bit vec-tors form the first part of the auxiliary data. Coordinate outliers can raise 𝑀 𝑃 , coarsening quantization and loosening screening bounds. 
+
+Metadata. For each block 𝑃 , we store 𝛼 𝑃 to rescale integer dot products. For each vector 𝑥 , we precompute a squared-norm lower bound ℓ𝑥 ≤ ∥ 𝑥 ∥2 by subtracting a rounding-error bound from the norm computed from its original coordinates (Section 3.5). We also compute the sum of absolute quantized coordinates, 
+
+𝑠 𝑥 =
+
+> 𝑑
+
+∑︁ 
+
+> 𝑗 =1
+
+|𝑐 𝑥,𝑗 |.
+
+Together with the corresponding query sum and a per-coordinate error bound, 𝑠 𝑥 bounds quantization error in the dot product [36] without involving per-coordinate quantization residuals. We ad-ditionally store sums of quantized coordinates without absolute values for integer-kernel correction, and precomputed coefficients for screening (Section 3.3). The block scale and these per-vector values form the metadata stored alongside the quantized vectors. 
+
+Cross-query reuse. Scanning the collection per query can evict screening data before another query reuses them. Processing each block for the entire batch instead reuses its quantized coordinates and metadata in the CPU cache (Figure 3(b)), similar to LEMP [60]. The 256-vector block is the unit of reuse and parallel execution. It holds approximately 256 (𝑑 + 32 ) bytes of screening data, or 248 KiB at 𝑑 = 960, excluding padding and block-level metadata. Origi-nal vectors remain in the Backend for full-distance computation. Section 4.1 examines similarity-based grouping. 
+
+Storage layout. To compute integer dot products for multiple candidates in parallel, we pack each block in groups of 16 vectors, as shown in Figure 3(a). Within each group, 1 data line stores coordinates 1–4 of every vector. Subsequent lines store coordinates 5–8 and so on, covering all 𝑑 dimensions before the next group of 16 vectors. Each line therefore contains 16 × 4 bytes. Its size matches a typical server CPU cache line [6, 25], and 64-byte alignment avoids cache-line splits. Incomplete coordinate and vector groups are padded with zeros. Each type of per-vector metadata occupies a separate contiguous array in the same vector order, allowing sequential reads for a group of candidates. 
+
+Overhead. Auxiliary storage uses 𝑑 bytes per vector for quantized coordinates and 32 bytes for metadata. Excluding padding and block-level metadata, the collection occupies approximately 𝑛 (𝑑 + 32 )
+
+bytes. Relative to the original 32-bit float vectors, the overhead is 
+
+𝑛 (𝑑 + 32 )
+
+4𝑛𝑑 = 14 + 8
+
+𝑑 .
+
+This is 31.3% at 𝑑 = 128 and 25.8% at 𝑑 = 960, approaching 25% as dimensionality increases. Construction requires 𝑂 (𝑛𝑑 ) work, after which the auxiliary data are reused across query batches. Section 5.5 reports measured storage and construction costs. 
+
+## 3.3 Batch Execution 
+
+To reuse each block across the entire query batch, the Query Coor-dinator distributes blocks approximately evenly among Workers, assigning each block to 1 Worker. Each Worker processes all queries against its current block before advancing, reusing its auxiliary data in the CPU cache. Workers share read-only screening data but main-tain separate per-query candidate states. Section 4.2 compares this assignment with query parallelism. 
+
+Query preparation. For each query 𝑞 , the Query Coordinator retrieves 𝑘 distinct initial candidates through the ANN Backend or uses the first 𝑘 stored vectors, as specified by the execution plan (Section 3.4). It computes their full distances from the original float coordinates. The largest distance upper bound, including float rounding error, establishes 𝑈 𝑞 (Section 3.5). It also prepares an 8-bit query vector 𝑏 𝑞 with a query-specific scale 𝛽 𝑞 :
+
+𝛽 𝑞 = fl (︃ 127 max 1≤ 𝑗 ≤𝑑 |𝑞 𝑗 |)︃ , 𝑞 ≠ 0,𝑏 𝑞,𝑗 = round (fl (𝛽 𝑞 𝑞 𝑗 )) , 𝑗 = 1, . . . , 𝑑. 
+
+For an all-zero query, we set 𝛽 𝑞 = 0. Following Section 3.2, the Co-ordinator computes the squared-norm lower bound ℓ𝑞 and absolute coordinate sum 𝑠 𝑞 =∑︁ 𝑗 |𝑏 𝑞,𝑗 |. All Workers share 𝑏 𝑞 , 𝛽 𝑞 , ℓ𝑞 , and 𝑠 𝑞 
+
+as read-only inputs and initialize their local candidate states from the same initial candidates and upper bounds. 
+
+Distance lower bounds. To screen a candidate without reading its original float coordinates, a Worker bounds the dot product using the quantized vectors and metadata. For a candidate 𝑥 in block 𝑃 ,define quantization residuals 𝑟 𝑥 and 𝑟 𝑞 by 
+
+𝛼 𝑃 𝑥 = 𝑐 𝑥 + 𝑟 𝑥 , 𝛽 𝑞 𝑞 = 𝑏 𝑞 + 𝑟 𝑞 .
+
+Let 𝛿 bound every residual coordinate: |𝑟 𝑥,𝑗 |, |𝑟 𝑞,𝑗 | ≤ 𝛿 . Nearest-integer rounding gives 𝛿 = 1/2 in exact arithmetic. For 𝛼 𝑃 𝛽 𝑞 > 0, expanding the dot product and bounding the residual terms gives 
+
+𝑞 ⊤𝑥 = (𝑏 𝑞 + 𝑟 𝑞 )⊤ (𝑐 𝑥 + 𝑟 𝑥 )
+
+𝛼 𝑃 𝛽 𝑞 
+
+≤ 𝑏 ⊤ 
+
+> 𝑞
+
+𝑐 𝑥 + 𝛿 (𝑠 𝑞 + 𝑠 𝑥 ) + 𝑑𝛿 2
+
+𝛼 𝑃 𝛽 𝑞 
+
+≡ 𝐼 (𝑞, 𝑥 ).
+
+Thus, 𝑠 𝑥 and 𝑠 𝑞 bound quantization error without storing or reading the residuals. Substituting the dot-product upper bound 𝐼 (𝑞, 𝑥 ) and      
+
+> 4(a) AVX-512 VNNI
+> Query
+> q11201
+
+## ×       
+
+> Candidates
+> x1x2…x16
+> 21
+> 10
+> 02
+> 31
+> 0
+> 2
+> 1
+> 2
+
+## =                   
+
+> Dot products
+> x1x2…x16
+> q1726……
+> (b) AMX
+> Queries
+> q11201
+> q20121
+> q32011
+
+## ×       
+
+> Candidates
+> x1x2…x16
+> 21
+> 10
+> 02
+> 31
+> 0
+> 2
+> 1
+> 2
+
+## =            
+
+> Dot products
+> x1x2…x16
+> q1726
+> q2456
+> q3753
+> …
+> …
+> …
+> …
+
+Figure 4: AVX-512 VNNI and AMX dot products. 
+
+norm lower bounds into Equation (1) yields 
+
+𝐿 (𝑞, 𝑥 ) = max {︁ 0, ℓ 𝑞 + ℓ𝑥 − 2𝐼 (𝑞, 𝑥 )}︁ ≤ 𝐷 (𝑞, 𝑥 ).
+
+If either scale is zero, the original dot product is zero, so we use 
+
+𝐼 (𝑞, 𝑥 ) = 0. The Worker excludes 𝑥 when 𝐿 (𝑞, 𝑥 ) > 𝑈 𝑞 . Section 3.5 enlarges 𝛿 and evaluates bounds conservatively to handle rounding. 
+
+Screening thresholds. Evaluating the full bound for every candi-date repeats arithmetic shared across candidates. For 𝛼 𝑃 𝛽 𝑞 > 0, we rearrange 𝐿 (𝑞, 𝑥 ) > 𝑈 𝑞 into an integer dot-product comparison: 
+
+𝑏 ⊤ 
+
+> 𝑞
+
+𝑐 𝑥 < 𝑇 (𝑞, 𝑥 ),𝑇 (𝑞, 𝑥 ) = 𝛽 𝑞 
+
+𝛼 𝑃 ℓ𝑥 
+
+2 − 𝛿𝑠 𝑥 
+
++ 𝛼 𝑃 𝛽 𝑞 
+
+2 (ℓ𝑞 − 𝑈 𝑞 ) − 𝛿𝑠 𝑞 − 𝑑𝛿 2.
+
+Storage precomputes conservative coefficients 𝑎 𝑥 ≤ 𝛼 𝑃 ℓ𝑥 /2 and 
+
+ℎ𝑥 ≥ 𝛿𝑠 𝑥 . The remaining terms depend only on the query, the block’s scale, and 𝑈 𝑞 , so the Worker caches them where possible. To reduce metadata reads further, a shared-threshold path uses the minimum ℓ𝑥 and maximum 𝑠 𝑥 over all vectors in blocks with the same scale. Substituting these extrema gives a common threshold and avoids reading the 2 per-vector coefficients. The resulting looser bound can leave more candidates for full-distance computation. Section 4.3 evaluates this trade-off. 
+
+Integer dot products. The storage layout in Figure 3 allows Work-ers to use either AVX-512 VNNI or Intel Advanced Matrix Exten-sions (AMX) SIMD instructions without repacking candidate vec-tors. As shown in Figure 4, VNNI computes dot products for 16 candidates in parallel, while AMX further reuses candidate coordi-nates across multiple queries. To match their unsigned-by-signed byte multiplication, we offset query codes by 128 and subtract 128 ∑︁ 𝑗 𝑐 𝑥,𝑗 using the stored coordinate sums. Since AMX setup costs may outweigh its reuse benefits for small batches, we jointly tune the kernel and screening condition (Section 3.4). 
+
+Candidate processing. The dot-product buffers hold outputs only for the current block, limiting the intermediate working set. Each Worker reuses these buffers across blocks. For each query, it applies the selected screening condition and records survivors in a bitmap. Before reading a marked candidate’s float vector, it skips initial candidates whose distances are already available and rechecks the screening condition using the current 𝑈 𝑞 and existing dot product. 
+
+Table 2: Initial ANN search effort. Times and distance counts cover 256 queries in batches of 64 on 8 CPU cores.                                       
+
+> Dataset Initial candidates Initial (ms) Distances (10 6)Total (ms) AGNews First 100 <0.13.363 394.2 ANN, 𝑒 𝑓 =100 59.7 0.107 292.2 ANN, 𝑒 𝑓 =256 130.2 0.104 363.1 GIST First 100 <0.120.909 828.7 ANN, 𝑒 𝑓 =100 76.4 8.587 614.9 ANN, 𝑒 𝑓 =1024 483.0 7.980 1006.3
+
+It then reads the remaining candidates from the Backend, computes their full distances, and updates its candidate state. Workers share tighter upper bounds as they find closer candidates, allowing later checks to exclude more vectors. After scanning all assigned blocks, each Worker returns its 𝑘 selected candidates for every query. The Query Coordinator merges these results by query, removes dupli-cate identifiers, and applies the same exact selection procedure to produce the final top-𝑘 . Candidate retention, local selection, and final merging use the numerical safeguards proved in Section 3.5. 
+
+## 3.4 Configuration Tuning 
+
+Before serving queries, Kamome tunes the screening condition, dot-product kernel, initial-candidate strategy, ANN search effort, and execution batch size for the target platform and dataset. We profile representative queries to jointly select screening, kernel, and initial-candidate configurations for each batch-size range, timing candidate retrieval through final merging. Table 2 illustrates the initial-ANN trade-off on AGNews [78] and GIST [28] at batch size 64 and 𝑘 = 100, with screening and kernel configurations fixed. A moderate ANN pass pays for itself by tightening starting bounds, whereas pushing ANN harder spends more time upfront than it saves in verification. Execution batch size balances cross-query reuse against each Worker’s query state and intermediate buffers. The Coordinator splits large requests using this size and reuses the saved plan for each batch size without reprofiling. Section 5.4 evaluates the kernel, screening, and batch-size choices. 
+
+## 3.5 Numerical Correctness 1 Safe screening 2 Retain candidates 3 Exact selection       
+
+> x1x2
+> x3x4
+> L>U
+> no yes
+> x4
+> score ± error
+> x1
+> x2
+> x3
+> 3 candidates, k= 2
+> x2
+> x3
+> x3
+> x2
+> x1
+> x3
+> top-2
+
+Figure 5: Numerical safeguards in Kamome. 
+
+In Kamome, exactness is guaranteed throughout the arithmetic pipeline, as illustrated in Figure 5. Screening bounds account for quantization and rounding errors to avoid incorrectly excluding true neighbors. Workers then compute full distances from the orig-inal float coordinates for surviving candidates. Since rounding can still misorder these scores, we associate each score with a distance 
+
+> 5
+
+interval using an error bound computed once per query. An error-adjusted cutoff retains all possible top-𝑘 candidates, allowing the candidate pool to exceed 𝑘 .For selection, each Worker sorts retained candidates by float score and groups overlapping distance intervals. Exact comparisons resolve each multi-candidate group intersecting the first 𝑘 positions. In the example, 𝑥 1 bypasses exact comparisons, while 𝑥 2 and 𝑥 3
+
+are reordered, yielding 𝑥 1, 𝑥 3 as the top-2. The Query Coordinator repeats this selection after deduplicating Worker results. The query-level error bound is reused across candidates, while exact arithmetic is restricted to the groups requiring these comparisons. Theorem 3.1. Let 𝑋 be a fixed collection of 𝑛 vectors with unique identifiers and 𝑄 a fixed batch of queries. Each vector and query has 𝑑 
+
+finite 32-bit float coordinates, where 1 ≤ 𝑑 ≤ 32768 . Assume IEEE 754 64-bit floating-point arithmetic with round-to-nearest (ties to even) and gradual underflow. For every 𝑞 ∈ 𝑄 and 1 ≤ 𝑘 ≤ 𝑛 , Kamome returns the first 𝑘 vectors in 𝑋 in increasing order of exact squared Euclidean distance to 𝑞 , breaking ties by increasing identifier. 
+
+Let 𝑢 = 2−53 denote the unit roundoff, and let up , down denote the next larger and smaller representable values. 
+
+Safe screening. The quantization residual bound must include rounding during coordinate scaling. We therefore use 𝛿 = up (1/2 +
+
+516 𝑢 ) in Section 3.3. We check that scaled coordinates have mag-nitude at most 128. Multiplication then contributes less than 129 𝑢 
+
+error before nearest-integer rounding. Rounded codes are checked against the signed 8-bit range [− 128 , 127 ] before byte conversion. For a vector 𝑣 , its computed squared norm ˆ︁ 𝑁 𝑣 gives 
+
+𝜌 𝑣 = up (︂ fl (8𝑑𝑢 ˆ︁ 𝑁 𝑣 ))︂ , ℓ𝑣 = max {0, down (︂ fl (ˆ︁ 𝑁 𝑣 − 𝜌 𝑣 ))︂ }.
+
+With the standard error bound 𝛾 𝑚 = 𝑚𝑢 /( 1 − 𝑚𝑢 ), the inequality 
+
+𝛾 𝑑 /( 1 − 𝛾 𝑑 ) < 8𝑑𝑢 establishes ℓ𝑣 ≤ ∥ 𝑣 ∥2 [23, 46]. Adding 𝜌 𝑣 instead, rounding upward, and taking an upward-rounded square root gives a norm upper bound. Storage precomputes database norm bounds. The Query Coordinator computes each query’s norm lower bound once. Integer dot products are exact in this dimension range. The screening thresholds must remain conservative after round-ing. Expressions shared across candidates use outward interval arithmetic. For the per-candidate threshold, let 𝐵 be a lower bound on the cached term 𝛼 𝑃 𝛽 𝑞  
+
+> 2
+
+(ℓ𝑞 −𝑈 𝑞 ) − 𝛿𝑠 𝑞 −𝑑𝛿 2. The stored coefficients 
+
+𝑎 𝑥 ≤ 𝛼 𝑃 ℓ𝑥 /2 and ℎ𝑥 ≥ 𝛿𝑠 𝑥 give 𝑇 0 = 𝛽 𝑞 𝑎 𝑥 − ℎ𝑥 + 𝐵 ≤ 𝑇 (𝑞, 𝑥 ). The Worker evaluates 𝑇 0 in 3 operations and subtracts an allowance 
+
+𝜆 = up (fl (fl (64 𝑢𝑀 ) + 32 𝜈 )) ≥ 32 𝑢𝑀 + 16 𝜈, 
+
+where 𝑀 ≥ | 𝛽 𝑞 𝑎 𝑥 | + | ℎ𝑥 | + | 𝐵 | is computed with outward rounding, and 𝜈 = 2−1022 is the smallest positive normal value. For the cutoff ˆ︁ 
+
+𝑇 final , propagating error through 4 operations gives ˆ︁ 
+
+𝑇 final ≤ 𝑇 0 − 𝜆 + 𝛾 4 (𝑀 + 𝜆 ) + 8𝜂 ≤ 𝑇 0,
+
+where 𝜂 = 2−1074 is the smallest positive subnormal value and 
+
+𝛾 4 < 5𝑢 . Thus neither threshold path excludes a candidate with 
+
+𝐷 (𝑞, 𝑥 ) ≤ 𝑈 𝑞 . Unusable thresholds fall back to an outward-rounded distance lower bound, or zero if it cannot be certified. 
+
+Distance uncertainty. Full-distance computation can still leave candidate order uncertain under rounding. We compute scores ˆ︁ 
+
+𝐷 (𝑞, 𝑥 ) by summing squared coordinate differences. The query norm is ˆ︁ 𝑟 𝑞 = fl (√︃ˆ︁ 𝑁 𝑞 ). Taking the maximum of the precomputed norm upper bounds gives 𝑀 𝑋 ≥ max 𝑥 ∥𝑥 ∥. The Query Coordinator computes the following reusable error bound once per query: 
+
+𝑒 𝑞 = fl (︁ 64 (𝑑 + 32 )𝑢 fl (︁ fl (ˆ︁ 𝑟 𝑞 + 𝑀 𝑋 )2)︁)︁ ,𝜀 𝑞 = up (𝑒 𝑞 ) if 𝑒 𝑞 > 0, and 0 otherwise .
+
+Unless all coordinates are zero, the 32-bit float range keeps nonzero score and budget intermediates normal and finite. Scalar and SIMD kernels incur at most 𝑑 + 16 rounding factors per term. For the exact sum 𝑆 =ˆ︁ 𝑟 𝑞 + 𝑀 𝑋 , the norm bound ˆ︁ 𝑟 𝑞 ≥ ∥ 𝑞 ∥/ 2 gives 
+
+|ˆ︁ 𝐷 − 𝐷 | ≤ 𝛾 𝑑 +16 𝐷 ≤ 8(𝑑 + 16 )𝑢𝑆 2 ≤ 𝜀 𝑞 .
+
+The last inequality includes budget-computation rounding: 𝑒 𝑞 ≥
+
+64 (𝑑 + 32 )𝑢 (1 − 𝑢 )4𝑆 2. All-zero inputs have zero distance and score. Each score therefore defines an interval 𝐼 𝑞 (𝑥 ) by outward rounding of [ˆ︁ 𝐷 (𝑞, 𝑥 ) − 𝜀 𝑞 ,ˆ︁ 𝐷 (𝑞, 𝑥 ) + 𝜀 𝑞 ].
+
+Candidate retention. Keeping only the 𝑘 smallest computed scores can discard true neighbors whose order is uncertain under rounding. Starting with 𝑘 distinct initial candidates, each Worker maintains the 𝑘 smallest computed scores among distinct evaluated candidates. Let 𝑡 𝑞 be the largest retained score. For 𝜀 𝑞 > 0, it computes 
+
+𝑈 local  
+
+> 𝑞
+
+= up (fl (𝑡 𝑞 + 𝜀 𝑞 )) , 𝐶 𝑞 = up (fl (𝑈 local  
+
+> 𝑞
+
++ 𝜀 𝑞 )) .𝑈 local  
+
+> 𝑞
+
+bounds the true distances of the 𝑘 candidates with the small-est computed scores and therefore the global 𝑘 th -neighbor distance. A separate pool, initialized with the initial candidates, retains evalu-ated candidates whose scores are at most 𝐶 𝑞 . This pool can exceed 𝑘 ,preserving candidates whose order is uncertain under float round-ing. Every true global top-𝑘 candidate satisfies ˆ︁ 
+
+𝐷 (𝑞, 𝑥 ) ≤ 𝐷 (𝑞, 𝑥 ) + 𝜀 𝑞 ≤ 𝑈 local  
+
+> 𝑞
+
++ 𝜀 𝑞 ≤ 𝐶 𝑞 .
+
+This holds at insertion and every later pool compaction. The screen-ing threshold 𝑈 𝑞 is the minimum of the local bound and available bounds shared by other Workers. Each is valid, so their minimum remains valid, as does an older bound. If 𝜀 𝑞 = 0, scores are exact and the heap uses identifier tie-breaking, with 𝑈 local  
+
+> 𝑞
+
+= 𝑡 𝑞 .
+
+Exact selection. The Worker sorts candidates by score and groups maximal runs connected by overlapping intervals. Since endpoints are nondecreasing in the score, gaps determine group order. Exact comparisons are restricted to groups that contain multiple can-didates and intersect the first 𝑘 positions. These groups are fully resolved before truncation. Within these groups, floating expan-sions represent distances as exact sums of float components with nonoverlapping bit ranges [52]. TwoSum gives exact coordinate differences ℎ + 𝑙 . Fused multiply-add (FMA) residuals and grow-expansion summation accumulate ℎ2 + 2ℎ𝑙 + 𝑙 2 exactly in their prescribed order [46, 52]. The input and dimension bounds keep nonzero expansion intermediates within the normal range, at mag-nitudes [2−298 , 2300 ]. The sign of the component of greatest magni-tude in the difference expansion determines distance order. Identi-fiers break exact ties. The Query Coordinator repeats this selection after deduplicating local results. 
+
+> 6
+
+Proof of Theorem 3.1. Any global top-𝑘 vector passes safe screening and is evaluated by its assigned Worker or already present as an initial candidate. The retention inequality preserves it. At most 𝑘 − 1 collection members precede it, so exact local selection in-cludes it. All global top-𝑘 vectors therefore reach the merge, where deduplication and the same exact selection yield the result. □
+
+## 3.6 System Implementation 
+
+We implement Kamome in Rust as a library similarly to hnswlib, DiskANN3, and Faiss. It provides batched exact search as an add-on extension, allowing applications to generate exact reference answers within their existing ANN deployments without modi-fying the Backend’s ANN query path. The integration reuses the Backend’s ANN search for initial candidates and its original vector storage, adding the compact screening data described in Section 3.2. We decouple the computation engine from Backend-specific code through a common adapter interface for original-vector access and ANN candidate retrieval, allowing future extension. Adapters handle complexity in Backend storage layouts and expose the orig-inal float vectors through a unified zero-copy execution path. We currently provide Backend adapters for hnswlib and DiskANN3. At startup, a Worker pool is spawned and persists throughout the lifetime. The Query Coordinator admits one exact-query batch at a time. Workers share read-only quantized vectors, quantized queries, and their metadata, while keeping candidate states and computation buffers private. For result merging, the Coordinator first times a few queries serially to estimate the time saved by parallelizing the remaining queries. It dispatches them to the same Worker pool only when the estimated saving outweighs scheduling overhead measured at startup, otherwise completing the merge serially. To support practical workloads, we support vector insertions and lazy deletion through validity bitmaps. New vectors are incrementally organized into Storage blocks. Optional compaction repacks them together with existing vectors to consolidate partially filled blocks. For different CPU instruction sets, we provide AMX, AVX-512 VNNI, and scalar kernels. If AMX is unavailable, execution falls back to AVX-512 VNNI when supported and scalar otherwise. Worker initialization also checks the rounding and gradual-underflow re-quirements in Section 3.5 and reports an error when not met. 
+
+## 4 DESIGN TRADE-OFFS 4.1 Sequential vs. Similarity-Based Grouping 
+
+Grouping nearby vectors can tighten bounds for block-level screen-ing [58, 82]. A query sufficiently far from a block can exclude all its candidates with 1 check, without reading quantized coordinates or computing dot products. In batches, high per-query pruning rates need not reduce distinct blocks accessed (Section 2). We compare grouping in the ANN Backend’s original storage or-der with similarity-based grouping, with and without block screen-ing, using the same queries. On SIFT [28], similarity-based grouping with block screening reduces verification time by 15.3% at batch size 1 but increases it by 10.1% at 64, relative to sequential grouping without block screening. On GloVe [48], no blocks are excluded, and verification time increases by 3.7% at batch size 64. On DBpedia [33], similarity-based grouping without block screening increases verifi-cation time by 41.8% and 30.3% at batch sizes 1 and 64, respectively. Similarity-based grouping can also concentrate full-distance com-putations in a few Workers. On DBpedia, shuffling intact blocks reduces completion time by 14.5%–20.6% across 2 query sets. More balanced Worker completion times and nearly unchanged total CPU time indicate load imbalance. Tightly grouped vectors far from queries favor block pruning, while widely spread vectors or nearby queries limit its benefit. Clustering requires substantial preprocessing, and adaptive layout selection adds profiling across datasets and batch sizes. These costs and inconsistent batch benefits favor sequential grouping as a de-fault for batched ground-truth generation: it supports cross-query reuse without requiring similar vectors within a block. 
+
+## 4.2 Data vs. Query Parallelism 
+
+Query parallelism assigns disjoint subsets of the batch to Workers, each scanning the collection for its queries, while data parallelism (block-based assignment, Section 3.3) partitions Storage blocks across Workers so each processes the full batch over its partition. Query parallelism keeps each query on 1 Worker, avoiding upper-bound sharing, replicated query states, and final merging. However, splitting the batch fragments cross-query reuse (with 64 queries and 8 Workers, each Worker reuses a block across only 8 queries), dupli-cates DRAM block reads across Workers, and leaves Workers idle when the batch is smaller than the Worker count. Data parallelism preserves full-batch cache and kernel reuse and utilizes all Workers even for single queries [45], at the modest cost of per-Worker query states and merging 𝑘 local candidates per Worker. We profile both strategies on AGNews [78] with 8 Workers, fixing initial candidates, screening conditions, and kernels while excluding ANN retrieval. Data parallelism cuts request time from 50.9 to 13.9 ms for single queries and from 99.4 to 59.4 ms for batches of 64. 
+
+## 4.3 Per-Vector vs. Shared Screening Conditions 
+
+Per-vector conditions (Section 3.3) add metadata reads and thresh-old computation, saving subsequent work only for candidates that shared conditions retain. This cost may exceed the benefit when shared conditions already exclude most candidates. Conversely, large differences in squared-norm lower bounds or sums of abso-lute quantized coordinates among vectors sharing a scale can loosen shared conditions and increase original-vector reads. We profile this trade-off on 32,768 AGNews vectors [78] at batch size 64 and 
+
+𝑘 = 100, with identical initial ANN candidates and the same AMX kernel. Per-vector conditions reduce full-distance computations from 401,567 to 17,752 (95.6%) and verification time from 48.18 to 37.88 ms (21.4%), excluding ANN retrieval. Because both paths still scan quantized data and compute integer dot products, full-distance counts alone miss total cost. We retain both conditions, selecting jointly with the kernel using complete query time (Section 3.4), and evaluate them in Section 5.4. 
+
+## 5 EVALUATION 
+
+We evaluate Kamome against representative baselines, profile DRAM traffic and computation, assess tuning, verify numerical correctness, and measure end-to-end benefits in ANN quality evaluation. 
+
+> 7
+
+Table 3: Average time per query (ms, lower is better). Bold marks the fastest. Speedup is fastest/Kamome.                                                                                                                                                                                                
+
+> Dataset GIST1M AGNews-MXBAI MS-Turing10M DEEP100M
+> Batch size 164 256 164 256 164 256 164 256
+> 𝑘 100 10 50 100 100 100 10 50 100 100 100 10 50 100 100 100 10 50 100 100 Faiss 117.50 3.57 3.58 3.52 3.55 96.34 2.99 2.98 3.02 2.97 130.83 15.90 15.91 15.89 10.25 1213.96 160.00 161.04 160.13 104.58 PDX-BOND 154.86 25.01 27.42 28.59 28.80 128.89 18.02 23.30 25.64 24.70 191.46 24.48 28.98 31.13 31.09 1050.32 120.01 131.01 137.49 130.45 Panorama 6.24 2.56 2.91 3.12 3.00 9.44 2.90 3.94 4.43 4.25 46.60 31.66 35.41 37.12 37.00 231.33 224.47 220.49 223.22 223.25 GTI 478.26 80.52 80.93 81.14 81.15 408.60 65.27 65.77 65.67 65.74 1503.64 124.19 124.92 124.73 124.67 14428.60 1309.93 1395.91 1437.73 1394.28 TriBase 224.78 48.83 49.56 49.85 49.88 198.35 43.01 44.50 44.83 44.84 258.80 58.54 58.67 58.71 58.72 2930.35 572.09 644.41 683.38 663.57 TRIM 352.53 53.89 56.80 57.93 56.26 365.77 54.73 56.90 56.92 56.94 1585.21 103.12 111.89 119.51 118.57 8159.86 543.43 657.47 704.42 619.70
+> Kamome 20.19 1.49 1.73 1.91 1.34 14.19 0.90 0.97 1.07 0.84 17.80 0.51 0.56 0.62 0.56 162.09 3.42 3.47 3.57 3.47
+> Speedup 0.31 ×1.72 ×1.68 ×1.63 ×2.24 ×0.67 ×3.22 ×3.07 ×2.82 ×3.54 ×2.62 ×31 .18 ×28 .41 ×25 .63 ×18 .30 ×1.43 ×35 .09 ×37 .76 ×38 .51 ×30 .14 ×
+
+Table 4: Key details of the datasets.                   
+
+> Dataset Vectors Dim. Queries Dataset Vectors Dim. Queries GIST1M 10 6960 10 3DEEP100M 10 896 10 4
+> AGNews-MXBAI 769,382 1,024 10 3Errpedia 22,501 128 1,616 MS-Turing10M 10 7100 10 5
+
+## 5.1 Experimental Setup 
+
+Environment. We conduct experiments on a workstation running Debian 13 with an Intel Xeon w5-2565X processor (18 CPU cores, AVX-512 VNNI/AMX support) and 128 GB of DDR5 memory (2 × 64 GB, 4800 MT/s). Unless otherwise stated, each method uses up to 17 CPU cores. The remaining core handles control and measurement. 
+
+Baselines. For performance, we evaluate Kamome with hnswlib [44] ANN backend against Faiss 1 [16], a leading vector library by Meta, and 5 recent academic works. Faiss provides exhaustive search via IndexFlatL2. PDX-BOND 2 [32] and Panorama 3 [51] progressively evaluate coordinates to avoid full-distance computation. GTI 4 [42] combines graph search with tree-based pruning, while TriBase 5 [68] and TRIM 6 [57] use triangle-inequality bounds. We use their pub-lic implementations configured for exact search. We additionally evaluate CertEx [79] only for numerical correctness (Section 5.6), as it similarly targets exactness but runs exclusively on GPUs. 
+
+Datasets. We evaluate performance on GIST1M [28], AGNews-MXBAI [78], MS-Turing10M [54], and DEEP100M [8]. Table 4 sum-marizes their key details. For numerical correctness, we additionally use Errpedia [15], a dataset we constructed in a separate study. It contains 1,616 queries covering 21 numerical-error categories, with ground truth independently verified using exact rational arithmetic. 
+
+Methodology. The main comparisons use 𝑘 = 100 and batch sizes 1, 64, and 256, with additional experiments on 𝑘 = 10 , 50 and larger batch sizes. Unless otherwise stated, query timing covers the complete search path, including ANN initialization, screening, full-distance computation, and merging in our system. Preparation costs are reported separately. We select configurations using a tun-ing subset and evaluate all methods on the same held-out query subset. We warm up each configuration and report 3-run medians,            
+
+> 1AVX-512 build with Intel MKL, tuned direct/BLAS paths and threads.
+> 2Exact BOND mode with all index groups searched.
+> 3All index lists, 𝜖 =1, tuned parallel mode and BLAS threads.
+> 4Exact tree search with distance-unit and duplicate-seed fixes.
+> 5All index lists searched with triangle-inequality pruning.
+> 6All index lists searched with 𝛾 =0for exact search. 1 2 4816 17
+> CPU cores
+> 159
+> Relative to 1 core
+> 5.92×
+> 9.28×
+> +3.1% +3.2%
+> Throughput DRAM/query
+> GIST1M MS-Turing10M
+
+Figure 6: Scaling with CPU cores ( 𝑘 = 100 , batch=64). GIST 1M AGNews-MXBAI MS-Turing 10M DEEP 100M 050 100        
+
+> Remaining cost (%)
+> 4.85× 7.12× 8.15× 8.29×
+> 1 core, SIMD, batch=64, k= 100 query-wise=100%
+> DRAM Time Instructions
+
+Figure 7: Cross-query reuse. 
+
+collecting hardware counters in separate runs to avoid affecting query timing. We use perf_event_open [38] on Linux to count instructions and cache lines fetched from DRAM during query exe-cution, excluding index loading and warm-up. We estimate DRAM read volume as 64 bytes per fetched cache line. 
+
+## 5.2 Overall Performance 
+
+Table 3 compares Kamome with the baselines at the same batch size and 𝑘 . Kamome outperforms all 6 baselines in every tested configuration with batch sizes 64 or 256, achieving up to 38 .51 ×
+
+speedup over the fastest baseline. At batch size 64 and 𝑘 = 100, the fastest baseline on DEEP100M is PDX-BOND at 137.49 ms per query, while Kamome takes 3.57 ms, achieving a 38 .51 × speedup. The improvement is smaller on GIST1M under the same configuration, where Kamome takes 1.91 ms per query compared with 3.12 ms for the fastest baseline, Panorama, yielding a 1 .63 × speedup. Section 5.8 evaluates complete offline execution with independently selected batch sizes and preparation costs included. At 𝑘 = 100, Kamome is slower than Panorama for single queries on GIST1M and AGNews-MXBAI, but becomes the fastest method on all 4 datasets as batch size increases. Increasing the batch size from 64 to 256 further reduces our average time per query on all 4 datasets, as data blocks are reused across more queries, amor-tizing data-access costs. Baselines also benefit from batching: on DEEP100M, our time falls from 3.57 to 3.47 ms, while Faiss improves from 160.13 to 104.58 ms. At batch size 64, Kamome remains the fastest for 𝑘 = 10 , 50 , 100, with query time increasing as 𝑘 grows. Faiss is less sensitive to 𝑘 , since its exhaustive distance computa-tion is unchanged. Furthermore, increasing batch size from 64 to 256 reduces our query time by only about 3% on DEEP100M and              
+
+> 8GIST1M AGNews-MXBAI MS-Turing10M DEEP100M 0.1 110 100
+> Relative to Faiss (log)
+> Faiss PDX-BOND Panorama GTI TriBase TRIM Kamome
+> DRAM reads Retired instructions batch=64, k= 100
+
+Figure 8: Per-query DRAM reads (bars) and retired instruc-tions (diamonds), normalized to Faiss. 
+
+30% on GIST1M, showing diminishing and dataset-dependent gains whose underlying causes we analyze in Section 5.4. At batch size 64, increasing 𝑘 10-fold from 10 to 100 raises our query time by only about 4% to 28%, as quantized scanning and integer dot-product computation do not scale with 𝑘 .Figure 6 shows throughput scaling at 𝑘 = 100 and batch size 64. With 17 CPU cores, throughput reaches 5 .92 × and 9 .28 × the single-core throughput on GIST1M and MS-Turing10M, respectively. Gains diminish beyond 8 cores, with GIST1M largely leveling off around 16 cores and MS-Turing10M continuing to improve more slowly. Meanwhile, increasing the core count from 1 to 17 raises DRAM reads per query by only 3.1% and 3.2%, respectively. Workers divide the collection while each block continues to serve the full batch. Higher throughput still raises DRAM traffic despite nearly constant per-query volume. Block-based execution thus scales throughput while preserving the DRAM efficiency of cross-query reuse. 
+
+## 5.3 DRAM Efficiency 
+
+Effectiveness. To evaluate whether Kamome alleviates the DRAM bottleneck from Section 2, we profile full execution at batch size 64 and 𝑘 = 100 (Figure 8). Across all datasets, Kamome reads the least data from DRAM, using 15% to 71% of Faiss’s DRAM read volume and 21% to 49% of Faiss’s retired instructions. On DEEP100M, Faiss reads 1206.31 MB and retires 1635.56 million instructions per query. On GIST1M, Panorama reads 189.2 MB per query at 60.6 GB/s, close to the 67.1 GB/s sequential-read reference in Figure 1. Our system reads 85.5 MB per query at 45.0 GB/s, while reducing query time from 3.12 to 1.91 ms. By requiring less data per query, it achieves higher throughput with lower bandwidth demand. 
+
+Ablation. Cross-query reuse accelerates verification even when pruning remains unchanged. To isolate its contribution, we compare query-wise and block-wise execution using identical quantized data, queries, initial ANN candidates, screening conditions, and SIMD kernels. Both versions run on 1 CPU core at batch size 64 and 
+
+𝑘 = 100, excluding ANN retrieval from timing. Figure 7 shows that block-wise execution reduces DRAM reads by 94.3% to 98.4% and achieves 4 .85 × to 8 .29 × speedups. Both versions perform the same number of screening checks and full-distance computations, with retired instructions remaining at 92.9% to 99.0% of the query-wise level. On MS-Turing10M, DRAM reads fall from 1076.9 to 18.0 MB per query, and verification time falls from 65.37 to 8.02 ms. These results demonstrate substantial gains from changing how screening data are reused across queries. 
+
+Table 5: Dot-product kernel scan time (ms) on 1 CPU core. 
+
+𝑑 = 100 and block size 256. Speedup is VNNI/AMX.                 
+
+> Batch size 1816 64 AVX-512 VNNI 2.72 4.62 6.71 19.47 AMX 3.25 3.26 3.34 7.48
+> Speedup 0.84 ×1.42 ×2.01 ×2.60 ×
+
+Table 6: Effect of batch size on average verification time (ms/query, 𝑘 = 100 ). Timing excludes ANN retrieval. Bold marks the lowest displayed time per dataset.           
+
+> Batch size 64 128 256 512 1024 MS-Turing10M 0.55 0.51 0.48 0.51 0.85
+
+Performance implications. Cross-query reuse reduces data trans-fers, while screening and candidate processing still require compu-tation. In the MS-Turing10M ablation, DRAM reads fall to 1.7% of the query-wise level, while verification time remains at 12.3%. The complete-system comparison also shows why instruction count alone cannot explain performance. On GIST1M, our system ex-ecutes 55% more instructions than Panorama but reads 55% less data from DRAM and reduces query time by 38.7%. Performance therefore depends on both the DRAM and CPU costs, which helps explain the different speedups across datasets. 
+
+## 5.4 Configuration Tuning 
+
+Dot-product kernels. Table 5 shows that the preferred kernel depends on batch size. AMX is 19.5% slower than AVX-512 VNNI at batch size 1 but achieves a 2 .60 × kernel speedup at 64. Larger batches amortize AMX’s input-preparation and matrix-register setup costs while enabling more data reuse. This benefit also ap-pears in end-to-end execution: on MS-Turing10M with batch size 64 and 𝑘 = 100, AMX reduces average query time by 21.4% relative to VNNI. Since AMX is currently only available on certain proces-sors and is not always faster when supported, we retain both paths and select among available configurations by profiling and tuning. Online requests then directly reuse the selected kernel. 
+
+Batch size. Table 3 shows that larger batches generally reduce av-erage time per query. Can this improvement continue as batch size grows? Table 6 shows that verification time reaches its minimum at batch size 256 on MS-Turing10M, but increases at 512 and 1024. Larger batches increase cross-query reuse but also enlarge each Worker’s query state and intermediate buffers. For each query, a Worker allocates a buffer for 256 integer dot-product results from the current block, at 4 bytes per result. These buffers alone occupy 256 KiB per Worker at batch size 256 and 512 KiB at batch size 512, in addition to query representations and candidate states. On MS-Turing10M, increasing the batch size from 256 to 512 reduces DRAM reads from 5.32 to 3.32 MB per query, yet produces 2 .52 ×
+
+as many L2 cache misses per query and increases verification time by 5.9%. These measurements indicate that growing cache pressure can offset further DRAM savings, supporting our use of tuning to select a batch size that balances data reuse against working-set size. 
+
+> 9
+
+Table 7: Auxiliary storage and deployment costs. Storage ra-tios are relative to the original vectors. PSS Overhead and auxiliary-data build time are measured with the ANN Back-end already loaded, excluding tuning.                     
+
+> Dataset Aux. data (MB) Ratio (%) PSS Overhead (MB) Build (s) GIST1M 992.00 25.83 1033.27 3.39 AGNews-MXBAI 812.48 25.78 845.60 2.77 MS-Turing10M 1320.00 33.00 1731.96 5.54 DEEP100M 12800.00 33.33 16372.37 73.62
+
+Table 8: Top-10 correctness on full Errpedia and after remov-ing extreme inputs. Failure counts query execution failures. P denotes preprocessing or index-construction failure.                                                        
+
+> Full Errpedia Filtered Errpedia Method Correct Incorrect Failure Correct Incorrect Failure Faiss 1,112 504 01,092 473 0PDX-BOND ——P1,121 444 0Panorama ——P21 1,544 0GTI 689 404 523 670 405 490 TriBase ——P1,037 528 0TRIM ——P1,012 553 0CertEx 01,616 01,470 95 0
+> Kamome 1,616 001,565 00
+
+Screening conditions. Per-vector conditions provide tighter screen-ing, while shared conditions reduce metadata reads and threshold computation (Section 4.3). We compare their end-to-end perfor-mance at batch size 64 and 𝑘 = 100, using the same AMX kernel and initial ANN search effort. On GIST1M, switching from shared to per-vector conditions reduces average query time from 10.26 to 1.90 ms, achieving a 5 .4× speedup. AGNews-MXBAI also benefits, with query time falling from 1.95 to 1.07 ms. On MS-Turing10M, shared conditions instead reduce query time by 14.6% relative to per-vector conditions. The preferred condition therefore depends on whether stronger pruning saves enough subsequent work to offset its additional screening cost. We select between the two using complete query execution time during tuning. 
+
+## 5.5 Storage Overhead 
+
+Table 7 reports the additional storage required by Kamome. Quan-tized coordinates and metadata occupy 25.78% to 33.33% of the original vector storage, closely matching the 𝑛 (𝑑 + 32 ) estimation in Section 3.2. The ratio is highest on DEEP100M because its 96-dimensional vectors make the fixed per-vector metadata a larger fraction of the original data. Original float vectors remain shared with the ANN Backend. We also measure the process’s proportional set size (PSS) before and after attachment to a loaded ANN Backend. The increase is 845.60-16372.37 MB, including the auxiliary data and additional runtime structures such as vector-ID mappings and block directories. Constructing and attaching the auxiliary data takes 2.77-73.62 seconds, excluding tuning. 
+
+Table 9: Median verification-time overhead of numerical safe-guards (batch size 64, 𝑘 = 100 ).          
+
+> Dataset Overhead Dataset Overhead GIST1M 2.31% AGNews-MXBAI 10.86% MS-Turing10M 2.03% DEEP100M 1.42%
+
+## 5.6 Numerical Correctness 
+
+We evaluate numerical correctness on Errpedia [15], requiring each returned top-10 set to exactly match the ground truth. Besides the 6 performance baselines, we include CertEx [79], which claims provably exact 𝑘 -NN search through certified exclusion. Table 8 distinguishes incorrect results from execution failures. On the full dataset, extreme but finite coordinates prevent several methods from producing valid results. PDX-BOND aborts during clustering with an invalid cluster assignment error, while Panorama’s PCA produces NaNs. TriBase and TRIM terminate with segmentation faults ( SIGSEGV ) during index construction. GTI fails on 523 queries, comprising 129 segmentation faults and 394 errors due to insuf-ficient initial candidates. In CertEx, norm computation overflows during preprocessing, leaving an infinite scaling factor and non-finite coordinates in the shared index. Construction and search return normally, but every query produces 10 invalid identifiers (−1). Kamome correctly answers all 1,616 queries. To examine correctness without these extreme inputs, we ap-ply the same filter to all methods, removing 578 database vectors and excluding 51 queries. The remaining collection contains 21,923 vectors and 1,565 queries, with retained coordinates unchanged. Exhaustive verification using exact rational arithmetic confirms that every retained query preserves its original unique top-10 set. All methods then complete index construction, but every baseline still returns incorrect results or encounters query failures. Even CertEx misses 95 exact sets because distinct mathematical distances become tied under 64-bit float computation. These outputs satisfy its computed-score tie rule but differ from the mathematical ground truth required here. Kamome correctly answers every query in both evaluations, supporting its correctness guarantee and demonstrat-ing robust handling of extreme coordinate values. To quantify the cost of numerical safeguards, we disable rounding-error compensation, interval-based candidate retention, and exact comparisons, while keeping the quantized vectors, initial ANN can-didates, and computation kernels (including 64-bit float distance computation) fixed. At batch size 64 and 𝑘 = 100, the safeguards increase verification time (excluding the ANN phase) by 1.42% on DEEP100M and 2.31% on GIST1M (Table 9). The largest increase is 10.86% on AGNews-MXBAI, corresponding to 0.037 ms per query. Thus, Kamome provides mathematically exact top-𝑘 results with low overhead while retaining the batched-search performance ad-vantage demonstrated in Table 3. 
+
+## 5.7 Backend Integration 
+
+We evaluate the hnswlib and DiskANN3 integrations on a 1-million-vector subset of DEEP (DEEP1M) [8] with 𝑘 = 100. Both return identical neighbor identifiers and distances at batch sizes 1, 8, and 64 across 3 repetitions. Increasing batch size from 1 to 64 yields 
+
+> 10
+
+speedups of 9 .77 × with hnswlib and 9 .52 × with DiskANN3, reach-ing average query times of 0.22 and 0.20 ms, respectively. Both integrations share the Backend’s original float vectors without copying them, adding 128 MB of quantized vectors and metadata. The similar batching gains and identical auxiliary-storage costs support our deployment model: the same compact screening repre-sentation and batch execution can serve different ANN backends while reusing their original vector storage. 
+
+## 5.8 Application Evaluation 
+
+Workflow. We evaluate whether faster ground-truth generation shortens the complete ANN evaluation workflow. We reserve 16,655 MS-Turing10M queries for tuning and calibration. Kamome uses 64 for configuration tuning and 256 of the remaining 16,591 for batch-size calibration. Faiss uses all 16,591 calibration queries to test larger batches. Both methods use 8 CPU cores to generate top-100 answers for the remaining 83,345 official queries. We reuse the answers to evaluate an existing HNSW index at 𝑒 𝑓 = 100, 200, 400, and 800. For offline execution, each method reuses its tuned configuration with the fastest measured batch size (256 for Kamome and 16,384 for Faiss’s AVX-512/MKL IndexFlatL2). We time preparation, loading, ground-truth generation and export, and ANN evaluation, including Kamome’s tuning and calibration but excluding Faiss’s batch-size search and HNSW construction. 
+
+Application benefits. We report medians from 3 runs per method. Including preparation, Kamome reduces ground-truth generation time from 311.58 to 182.75 s (41.3%) and total workflow time from 439.63 to 307.75 s (30.0%). Kamome spends approximately 85.3 s on preparation, including configuration tuning and input checks, 27.2 s on loading and attachment, 5.9 s on batch calibration, and 62.8 s on search. Validation, export, and other operations take less than 2 s. Table 7 reports only auxiliary-data construction with the Backend already loaded. In the MS-Turing10M workflow, Kamome’s cumulative ground-truth generation time, including preparation, falls below Faiss’s between 32,768 and 49,152 queries. Smaller one-off workloads may not amortize preparation costs. Faiss returns incorrect top-100 results for 15 queries. Exact rational arithmetic confirms that, in each case, Faiss includes a farther vector while omitting a closer one returned by Kamome. Using the 2 reference sets, the reported mean recall@100 differs by at most 7 .2 × 10 −7,and both evaluations first reach 95% at 𝑒 𝑓 = 800. 
+
+## 5.9 Cross Platform Performance 
+
+To evaluate performance across platforms, we test Kamome and all baselines on AMD and Intel nodes on UNSW Katana [49] and a Google Cloud Platform (GCP) c3-standard-8 instance. Both Katana nodes offer significantly higher memory bandwidth than the work-station used in our main experiments (Section 5.2). We rebuild each method on its target platform and run GIST1M with batch size 64 and 𝑘 = 100, using 47, 31, and 4 CPU cores, respectively. Our system uses AVX-512 VNNI on AMD, which lacks AMX, and AMX on the Intel node and GCP. Hardware counters are unavailable on GCP. Table 10 shows that Kamome remains the fastest method on all 3 platforms, outperforming Panorama, the fastest baseline, by 1 .20 ×,1.31 ×, and 1 .28 × on AMD, Intel, and GCP, respectively. On Katana, its estimated read bandwidth is 45.52 and 24.17 GB/s, compared with 
+
+Table 10: Cross-platform results (GIST1M, batch=64, 𝑘 = 100 ). Bold marks column minima within each platform.                                                                                                        
+
+> Platform Method Time (ms) Inst (10 6) BW (GB/s) Stalls (10 6)
+> AMD Faiss 5.22 294.58 19.61 155.53 PDX-BOND 38.06 615.31 37.06 1668.87 Panorama 1.59 35.42 103.20 164.72 EPYC 9455 GTI 21.93 468.07 193.83 2026.41 48 Cores TriBase 11.92 246.15 145.34 1406.09 Seq. read TRIM 55.61 924.04 55.05 3861.88 436.39 GB/s Kamome 1.32 132.81 45.52 51.77 Intel Faiss 3.59 115.45 21.05 76.69 PDX-BOND 23.16 613.83 64.58 1115.21 Panorama 1.96 35.42 64.18 113.16 Xeon Gold 6548Y+ GTI 35.72 469.06 76.28 3078.36 32 Cores TriBase 19.93 247.03 104.45 1886.79 Seq. read TRIM 40.25 924.03 81.56 2193.19 258.43 GB/s Kamome 1.50 70.63 24.17 36.89 GCP Faiss 7.50 ———(c3-standard-8) PDX-BOND 48.97 ———Panorama 6.34 ———Xeon Platinum 8481C GTI 160.09 ———8 vCores TriBase 84.86 ———Seq. read TRIM 116.61 ———46.95 GB/s Kamome 4.94 ———
+> Inst : retired instructions per query. BW : DRAM read bandwidth during query execution. Stalls : per-query L3-miss stall cycles (Intel), or cycles with no retirement while the oldest operation waits for load data (AMD).
+
+Panorama’s 103.20 and 64.18 GB/s, despite higher instruction counts. Our system also incurs the fewest memory-related stall cycles per query on both systems. Relative to Panorama, it reduces L3-miss stall cycles by 67.4% on Intel and retirement stall cycles caused by waiting for load data by 68.6% on AMD. These results show that Kamome alleviates the memory wall by reducing CPU waiting even on servers with ample DRAM bandwidth. It also retains its performance advantage without AMX. 
+
+## 6 RELATED WORK 
+
+Exact vector search. Exact-search methods reduce distance eval-uation costs through pruning and data layout. VA-file [64] filters candidates through quantized approximations, while block vec-tors [76] bound distances using norms of coordinate groups. For exact maximum inner product search (MIPS), FEXIPRO [36] uses in-teger approximations and partial inner products. BOND [14] stores vectors by coordinate for progressive distance evaluation, and PDX-BOND [32] combines dimension pruning with a SIMD-oriented layout. Panorama [51] progressively refines bounds over trans-formed vectors. Index-based methods also reduce search work [67]. GTI [42] and App2Exa [37] use approximate candidates to guide exact metric-tree and VP-tree search, respectively. TriBase [68] and TRIM [57] prune candidates through triangle inequalities. Several systems address the cost of accessing vector data [47]. ES4D [30] slices vectors across flash pages so that partial-distance pruning can avoid later reads. IKS [50] uses CXL-attached near-memory accelerators. SymphonyQG [21] reorganizes quantized data and distance evaluation to reduce random accesses in graph-based ANN search [62]. Candidate pruning reduces full-distance work, but computing exclusion bounds still reads data for vectors 
+
+> 11
+
+that are ultimately rejected. Our profiling identifies substantial DRAM costs remaining after computation and pruning optimiza-tions, manifested as bandwidth pressure and cache-miss CPU stalls. We address these costs by organizing screening data and batch execution for reuse in the CPU cache (Section 2). 
+
+Batched search execution. Faiss [16] uses matrix multiplication to evaluate query batches. GSKNN [74] uses cache blocking and fuses distance computation with neighbor selection to avoid materi-alizing the full distance matrix. For exact MIPS, LEMP [60] processes queries over cache-resident buckets, while MAXIMUS [4] combines blocked matrix operations with pruning. OPTIMUS [4] uses online sampling to choose between indexed search and blocked matrix multiplication. For ANN, CABANA [31] groups queries probing the same IVF clusters for AMX. KatoANN [13] assigns clusters to workers and reuses cache-sized code blocks across queries probing each cluster. It ranks candidates by the high bytes of 16-bit codes before full refinement to meet a recall target. These IVF methods organize reuse around the lists selected by ANN search. Our design applies cross-query reuse to safe screening over the full collection. Each Worker reuses its assigned blocks across the entire query batch and reads original vectors only to verify survivors. In batched exact search, tighter screening bounds can add metadata traffic that outweighs fewer distance evaluations, and larger batches can raise cache pressure enough to offset further DRAM savings. We therefore jointly select screening conditions and computation paths around complete execution cost (Section 3.4). 
+
+Numerical correctness. Distance estimation reduces computa-tion and data access in ANN search. ADSampling [19] samples dimensions incrementally, while RaBitQ [20] and its extension [18] estimate distances from quantized vectors with theoretical error bounds. MRQ [71] combines projection and quantization to balance compression and estimation accuracy. Exact search additionally requires conservative exclusion and correct final selection. Cer-tEx [79] uses low-precision projections with rounding-error bounds for batched GPU screening, including half-precision and integer variants. Sampled anchors establish initial thresholds. Zarc [80] adds partition-specific thresholds and ordered verification, storing screening representations on GPUs and reading surviving original vectors from host memory. Verification follows increasing lower bounds and stops when the next bound exceeds the current best. Our screening bounds use quantized original coordinates, resid-ual bounds, and squared-norm lower bounds. The execution design couples this screening with cross-query cache reuse and on-demand access to the original vectors. CertEx and Zarc verify survivors us-ing double-precision distances. Higher precision reduces rounding error, but does not by itself establish the mathematical ordering of nearly tied distances. Our numerical guarantee also accounts for unresolved rounding error in full-distance computation: distance intervals preserve possible top-𝑘 candidates, and on-demand exact comparisons determine ambiguous order within Workers and dur-ing global merging. We prove that Kamome returns mathematically exact squared-𝐿 2 top-𝑘 results for all valid inputs, including extreme magnitudes that trigger overflow or failures in previous works. 
+
+Exact search in ANN systems. Exact neighbors provide recall references for benchmarks [7, 54] and configuration tuning [59]. They also supply supervision: ANNiE [63] labels search effort, DARTH [10] trains a recall predictor for early termination, and LIRA [75] labels partitions containing a query’s nearest neighbors to learn which partitions to probe. Existing systems already expose exact search alongside ANN. Qdrant [2] offers an exact-search op-tion that bypasses its ANN index, and pgvector [1] provides exact search by default with optional approximate indexes. SingleStore-V [11] supports exhaustive scans and indexed ANN search, while GTI integrates exact and approximate search through its graph-and-tree index. We provide batched exact search as an extension that reuses the Backend’s original vector storage and ANN search for initial candidates. The Backend remains responsible for ANN index-ing and search, while the extension owns the compact screening data and exact-query execution. A common interface supports inte-grations with hnswlib [44] and DiskANN3 [55], without replacing their indexes or modifying their ANN query paths (Section 3.6). 
+
+## 7 CONCLUSION 
+
+We presented Kamome, an add-on exact-search engine that reuses the original vector storage of existing ANN systems. To address the memory wall in batched exact search, the system organizes com-pact storage and parallel execution around cross-query data reuse. Safe screening reduces DRAM traffic and full-distance computation, while rounding-error bounds and on-demand exact comparisons ensure mathematically exact top-𝑘 results during candidate selec-tion and result merging. Our evaluation demonstrates up to 38 .51 ×
+
+speedup over the fastest baseline and a 30.0% reduction in complete ANN quality-evaluation time on MS-Turing10M. Our current implementation has the following limitations that we will cover in future iterations: 
+
+• Hardware portability. The current implementation supports only x86_64. AArch64 provides SVE for vector and SME for matrix computation, allowing a future port in principle. 
+
+• Disk Storage. Our prototype uses memory-resident vectors to study DRAM-access efficiency separately from disk I/O. The ar-chitecture can be extended to disk-resident vectors by keeping compact screening data in memory and fetching original vectors on demand through a storage adapter. 
+
+• Distance metric. Our screening bounds and numerical guaran-tees currently cover squared 𝐿 2 distance, one of the most widely used metrics in vector search. 
+
+## REFERENCES                         
+
+> [1] [n.d.]. pgvector .https://github.com/pgvector/pgvector [2] [n.d.]. Qdrant .https://github.com/qdrant/qdrant [3] 2019. IEEE Standard for Floating-Point Arithmetic. IEEE Std 754-2019 (Revision of IEEE 754-2008) (2019), 1–84. https://doi.org/10.1109/IEEESTD.2019.8766229 [4] Firas Abuzaid, Geet Sethi, Peter Bailis, and Matei Zaharia. 2019. To Index or Not to Index: Optimizing Exact Maximum Inner Product Search. In 2019 IEEE 35th International Conference on Data Engineering (ICDE) . 1250–1261. https: //doi.org/10.1109/ICDE.2019.00114 [5] AlloyDB. 2026. AlloyDB for PostgreSQL. https://cloud.google.com/products/ alloydb. [6] Arm Limited. 2024. Arm Neoverse N2 PMU Guide .Arm Limited. https: //support.arm.com/documentation/109710/r0p3/ Issue 3.0, revision r0p3. Docu-ment PJDOC-466751330-590448. [7] Martin Aumüller, Erik Bernhardsson, and Alexander Faithfull. 2020. ANN-Benchmarks: A benchmarking tool for approximate nearest neighbor algorithms.
+> Information Systems 87 (2020), 101374. https://doi.org/10.1016/j.is.2019.02.006 [8] Artem Babenko and Victor Lempitsky. 2016. Efficient Indexing of Billion-Scale Datasets of Deep Descriptors. In Proceedings of the IEEE Conference on Computer
+> 12
+
+Vision and Pattern Recognition (CVPR) .[9] Matteo Ceccarello, Alexandra Levchenko, Ioana Ileana, and Themis Palpanas. 2025. Evaluating and Generating Query Workloads for High Dimensional Vector Similarity Search. In Proceedings of the 31st ACM SIGKDD Conference on Knowledge Discovery and Data Mining V.2 (Toronto ON, Canada) (KDD ’25) . Association for Computing Machinery, New York, NY, USA, 5299–5310. https://doi.org/10.1145/3711896.3737383 [10] Manos Chatzakis, Yannis Papakonstantinou, and Themis Palpanas. 2025. DARTH: Declarative Recall Through Early Termination for Approximate Nearest Neighbor Search. Proc. ACM Manag. Data 3, 4, Article 242 (Sept. 2025), 26 pages. https: //doi.org/10.1145/3749160 [11] Cheng Chen, Chenzhe Jin, Yunan Zhang, Sasha Podolsky, Chun Wu, Szu-Po Wang, Eric Hanson, Zhou Sun, Robert Walzer, and Jianguo Wang. 2024. SingleStore-V: An Integrated Vector Database System in SingleStore. Proc. VLDB Endow. 17, 12 (Aug. 2024), 3772–3785. https://doi.org/10.14778/3685800.3685805 [12] Qi Chen, Bing Zhao, Haidong Wang, Mingqin Li, Chuanjie Liu, Zengzhong Li, Mao Yang, and Jingdong Wang. 2021. SPANN: Highly-efficient Billion-scale Approximate Nearest Neighborhood Search. In Advances in Neural Information Processing Systems , M. Ranzato, A. Beygelzimer, Y. Dauphin, P.S. Liang, and J. Wortman Vaughan (Eds.), Vol. 34. Curran Associates, Inc., 5199–5212. https://proceedings.neurips.cc/paper_files/paper/2021/file/ 299dc35e747eb77177d9cea10a802da2-Paper.pdf [13] Soobin Cho and Gyuyeong Kim. 2026. KatoANN: Enabling Near-Exact Vector Search at the Speed of Lossy Scans with CPU Matrix Engines. arXiv:2610.27508 [cs.DB] https://arxiv.org/abs/2610.27508 [14] Arjen P. de Vries, Nikos Mamoulis, Niels Nes, and Martin Kersten. 2002. Efficient k-NN search on vertically decomposed data. In Proceedings of the 2002 ACM SIGMOD International Conference on Management of Data (Madison, Wiscon-sin) (SIGMOD ’02) . Association for Computing Machinery, New York, NY, USA, 322–333. https://doi.org/10.1145/564691.564729 [15] Yinuo Deng, Ying Zhang, Hanchen Wang, and Wenjie Zhang. 2026. Errpedia: Is Your Exact 𝑘 -NN Vector Search Really Exact? arXiv:2611.22474 [cs.DB] https://arxiv.org/abs/2611.22474 [16] Matthijs Douze, Alexandr Guzhva, Chengqi Deng, Jeff Johnson, Gergely Szilvasy, Pierre-Emmanuel Mazaré, Maria Lomeli, Lucas Hosseini, and Hervé Jégou. 2026. The Faiss Library. IEEE Transactions on Big Data 12, 2 (2026), 346–361. https: //doi.org/10.1109/TBDATA.2025.3618474 [17] Cong Fu, Chao Xiang, Changxu Wang, and Deng Cai. 2019. Fast approximate nearest neighbor search with the navigating spreading-out graph. Proc. VLDB Endow. 12, 5 (Jan. 2019), 461–474. https://doi.org/10.14778/3303753.3303754 [18] Jianyang Gao, Yutong Gou, Yuexuan Xu, Yongyi Yang, Cheng Long, and Raymond Chi-Wing Wong. 2025. Practical and Asymptotically Optimal Quantization of High-Dimensional Vectors in Euclidean Space for Approximate Nearest Neighbor Search. Proc. ACM Manag. Data 3, 3, Article 202 (June 2025), 26 pages. https: //doi.org/10.1145/3725413 [19] Jianyang Gao and Cheng Long. 2023. High-Dimensional Approximate Nearest Neighbor Search: with Reliable and Efficient Distance Comparison Operations. 
+
+Proc. ACM Manag. Data 1, 2, Article 137 (June 2023), 27 pages. https://doi.org/ 10.1145/3589282 [20] Jianyang Gao and Cheng Long. 2024. RaBitQ: Quantizing High-Dimensional Vectors with a Theoretical Error Bound for Approximate Nearest Neighbor Search. Proc. ACM Manag. Data 2, 3, Article 167 (May 2024), 27 pages. https: //doi.org/10.1145/3654970 [21] Yutong Gou, Jianyang Gao, Yuexuan Xu, and Cheng Long. 2025. SymphonyQG: Towards Symphonious Integration of Quantization and Graph for Approximate Nearest Neighbor Search. Proc. ACM Manag. Data 3, 1, Article 80 (Feb. 2025), 26 pages. https://doi.org/10.1145/3709730 [22] Shuang Hao, Xinxin Li, and Wei Zhang. 2026. Recall-Aware Early Termination in Approximate Nearest Neighbor Search. In Proceedings of the 32nd ACM SIGKDD Conference on Knowledge Discovery and Data Mining V.2 (Jeju Island, Republic of Korea) (KDD ’26) . Association for Computing Machinery, New York, NY, USA, 1578–1589. https://doi.org/10.1145/3770855.3817686 [23] Nicholas J Higham. 2002. Accuracy and stability of numerical algorithms . SIAM. [24] Yuchen Huang, Baiteng Ma, Yiping Sun, Yang Shi, Xiao Chen, Xiaocheng Zhong, Zhiyong Wang, Yao Hu, Erci Xu, and Chuliang Weng. 2026. The Clustering Strikes Back: Building Cost-Effective and High-Performance ANNS at Scale with Helmsman (Operational Systems). In 20th USENIX Symposium on Operating Systems Design and Implementation (OSDI 26) . USENIX Association, Seattle, WA, 1623–1639. https://www.usenix.org/conference/osdi26/presentation/huang-yuchen [25] Intel Corporation. 2023. Intel 64 and IA-32 Architectures Opti-mization Reference Manual: Volume 1. Intel Corporation. https: //www.intel.com/content/www/us/en/content-details/671488/intel-64-and-ia-32-architectures-optimization-reference-manual-volume-1.html Order Number 248966-048. [26] Suhas Jayaram Subramanya, Fnu Devvrit, Harsha Vardhan Simhadri, Ravishankar Krishnawamy, and Rohan Kadekodi. 2019. DiskANN: Fast Accurate Billion-point Nearest Neighbor Search on a Single Node. In Advances in Neural Information Pro-cessing Systems , H. Wallach, H. Larochelle, A. Beygelzimer, F. d'Alché-Buc, E. Fox, and R. Garnett (Eds.), Vol. 32. Curran Associates, Inc. https://proceedings.neurips. cc/paper_files/paper/2019/file/09853c7fb1d3f8ee67a61b6bf4a7f8e6-Paper.pdf [27] Wenqi Jiang, Hang Hu, Torsten Hoefler, and Gustavo Alonso. 2025. Fast Graph Vector Search via Hardware Acceleration and Delayed-Synchronization Traversal. 
+
+Proc. VLDB Endow. 18, 11 (July 2025), 3797–3811. https://doi.org/10.14778/ 3749646.3749655 [28] Herve Jégou, Matthijs Douze, and Cordelia Schmid. 2011. Product Quantization for Nearest Neighbor Search. IEEE Transactions on Pattern Analysis and Machine Intelligence 33, 1 (2011), 117–128. https://doi.org/10.1109/TPAMI.2010.57 [29] Lutz Kettner, Kurt Mehlhorn, Sylvain Pion, Stefan Schirra, and Chee Yap. 2008. Classroom examples of robustness problems in geometric computations. Com-putational Geometry 40, 1 (2008), 61–78. [30] Juhwan Kim, Jongseon Seo, Jonghyeok Park, Sang-Won Lee, Hongchan Roh, and Hyungmin Cho. 2022. ES4D: Accelerating Exact Similarity Search for High-Dimensional Vectors via Vector Slicing and In-SSD Computation. In 2022 IEEE 40th International Conference on Computer Design (ICCD) . 298–306. https://doi. org/10.1109/ICCD56317.2022.00051 [31] Minho Kim, Houxiang Ji, Jaeyoung Kang, Hwanjun Lee, Daehoon Kim, and Nam Sung Kim. 2025. CABANA : Cluster-Aware Query Batching for Accelerating Billion-Scale ANNS With Intel AMX. IEEE Computer Architecture Letters 24, 2 (2025), 289–292. https://doi.org/10.1109/LCA.2025.3596970 [32] Leonardo Kuffo, Elena Krippner, and Peter Boncz. 2025. PDX: A Data Layout for Vector Similarity Search. Proc. ACM Manag. Data 3, 3, Article 196 (June 2025), 26 pages. https://doi.org/10.1145/3725333 [33] Jens Lehmann, Robert Isele, Max Jakob, Anja Jentzsch, Dimitris Kontokostas, Pablo N Mendes, Sebastian Hellmann, Mohamed Morsey, Patrick Van Kleef, Sören Auer, et al. 2015. Dbpedia–a large-scale, multilingual knowledge base extracted from wikipedia. Semantic web 6, 2 (2015), 167–195. [34] Viktor Leis, Peter Boncz, Alfons Kemper, and Thomas Neumann. 2014. Morsel-driven parallelism: a NUMA-aware query evaluation framework for the many-core age. In Proceedings of the 2014 ACM SIGMOD International Conference on Management of Data (Snowbird, Utah, USA) (SIGMOD ’14) . Association for Com-puting Machinery, New York, NY, USA, 743–754. https://doi.org/10.1145/2588555. 2610507 [35] Patrick Lewis, Ethan Perez, Aleksandra Piktus, Fabio Petroni, Vladimir Karpukhin, Naman Goyal, Heinrich Küttler, Mike Lewis, Wen-tau Yih, Tim Rocktäschel, Sebastian Riedel, and Douwe Kiela. 2020. Retrieval-Augmented Gen-eration for Knowledge-Intensive NLP Tasks. In Advances in Neural Information Processing Systems , H. Larochelle, M. Ranzato, R. Hadsell, M.F. Balcan, and H. Lin (Eds.), Vol. 33. Curran Associates, Inc., 9459–9474. https://proceedings.neurips. cc/paper_files/paper/2020/file/6b493230205f780e1bc26945df7481e5-Paper.pdf [36] Hui Li, Tsz Nam Chan, Man Lung Yiu, and Nikos Mamoulis. 2017. FEXIPRO: Fast and Exact Inner Product Retrieval in Recommender Systems. In Proceedings of the 2017 ACM International Conference on Management of Data (Chicago, Illinois, USA) (SIGMOD ’17) . Association for Computing Machinery, New York, NY, USA, 835–850. https://doi.org/10.1145/3035918.3064009 [37] Ke Li, Leong Hou U, and Shuo Shang. 2025. App2Exa: accelerating exact kNN search via dynamic cache-guided approximation. In Proceedings of the Thirty-Fourth International Joint Conference on Artificial Intelligence (Montreal, Canada) 
+
+(IJCAI ’25) . Article 339, 9 pages. https://doi.org/10.24963/ijcai.2025/339 [38] Linux man-pages project 2026. perf_event_open(2): Linux manual page (6.19 ed.). Linux man-pages project. https://man7.org/linux/man-pages/man2/perf_event_ open.2.html Accessed: 2026-11-16. [39] Kejing Lu, Zhenpeng Pan, Yoshiharu Ishikawa, Chuan Xiao, and Jianbin Qin. 2026. Approximate Nearest Neighbor Search for Modern AI: A Projection-Augmented Graph Approach. In Proceedings of the 43rd International Conference on Machine Learning (Proceedings of Machine Learning Research) , Tong Zhang, Miroslav Dudik, Martin Jaggi, Alekh Agarwal, Sharon Li, Dale Schuurmans, Jerry Zhu, Felix Berkenkamp, Hanze Dong, and Alberto Bietti (Eds.), Vol. 306. PMLR, 81405–81430. https://proceedings.mlr.press/v306/lu26y.html [40] Lan Lu, Peiqi Yin, Isaac Yang, Tao Luo, Hua Fan, Wenchao Zhou, Feifei Li, and Boon Thau Loo. 2026. ScaleGANN: Accelerate Large-Scale ANN Indexing by Cost-effective Cloud GPUs. arXiv:2605.10135 [cs.DB] https://arxiv.org/abs/2605.10135 [41] Xinxi Lyu, Michael Duan, Rulin Shao, Pang Wei Koh, and Sewon Min. 2026. Frustratingly Simple Retrieval Improves Challenging, Reasoning-Intensive Benchmarks. In International Conference on Learning Representations ,C. Vondrick, B. Hariharan, C. Raffel, L. Pinto, D. Yang, and A. Faust (Eds.), Vol. 2026. 10248–10285. https://proceedings.iclr.cc/paper_files/paper/2026/file/ 114273bb8d7969c60ab2a97adad609e1-Paper-Conference.pdf [42] Ruiyao Ma, Yifan Zhu, Baihua Zheng, Lu Chen, Congcong Ge, and Yunjun Gao. 2024. GTI: Graph-Based Tree Index with Logarithm Updates for Nearest Neighbor Search in High-Dimensional Spaces. Proc. VLDB Endow. 18, 4 (Dec. 2024), 986–999. https://doi.org/10.14778/3717755.3717760 [43] Vasilis Mageirakos, Joel André, Marko Kabić, Bowen Wu, Yannis Chronis, and Gustavo Alonso. 2026. To GPU or Not to GPU: Vector Search in Relational Engines. arXiv:2605.15957 [cs.DB] https://arxiv.org/abs/2605.15957 
+
+> 13
+
+[44] Yu A. Malkov and D. A. Yashunin. 2020. Efficient and Robust Approximate Nearest Neighbor Search Using Hierarchical Navigable Small World Graphs. 
+
+IEEE Transactions on Pattern Analysis and Machine Intelligence 42, 4 (2020), 824– 836. https://doi.org/10.1109/TPAMI.2018.2889473 [45] Jason Mohoney, Devesh Sarda, Mengze Tang, Shihabur Rahman Chowdhury, Anil Pacaci, Ihab F. Ilyas, Theodoros Rekatsinas, and Shivaram Venkataraman. 2025. Quake: Adaptive Indexing for Vector Search. In 19th USENIX Symposium on Operating Systems Design and Implementation (OSDI 25) . USENIX Association, Boston, MA, 153–169. https://www.usenix.org/conference/osdi25/presentation/ mohoney [46] Takeshi Ogita, Siegfried M. Rump, and Shin’ichi Oishi. 2005. Accurate Sum and Dot Product. SIAM Journal on Scientific Computing 26, 6 (2005), 1955–1988. https://doi.org/10.1137/030601818 [47] James Jie Pan, Jianguo Wang, and Guoliang Li. 2024. Survey of vector database management systems: J. Jie et al. The VLDB Journal 33, 5 (2024), 1591–1615. [48] Jeffrey Pennington, Richard Socher, and Christopher Manning. 2014. GloVe: Global Vectors for Word Representation. In Proceedings of the 2014 Conference on Empirical Methods in Natural Language Processing (EMNLP) , Alessandro Mos-chitti, Bo Pang, and Walter Daelemans (Eds.). Association for Computational Linguistics, Doha, Qatar, 1532–1543. https://doi.org/10.3115/v1/D14-1162 [49] PVC (Research Infrastructure), UNSW Sydney. 2010. Katana. https://doi.org/10. 26190/669X-A286 [50] Derrick Quinn, Mohammad Nouri, Neel Patel, John Salihu, Alireza Salemi, Sukhan Lee, Hamed Zamani, and Mohammad Alian. 2025. Accelerating Retrieval-Augmented Generation. In Proceedings of the 30th ACM International Conference on Architectural Support for Programming Languages and Operating Systems, Volume 1 (Rotterdam, Netherlands) (ASPLOS ’25) . Association for Computing Machinery, New York, NY, USA, 15–32. https://doi.org/10.1145/3669940.3707264 [51] Vansh Ramani, Alexis Schlomer, Akash Nayar, Sayan Ranu, Jignesh M. Pa-tel, and Panagiotis Karras. 2026. Panorama: Fast-Track Nearest Neighbors. arXiv:2510.00566 [cs.LG] https://arxiv.org/abs/2510.00566 [52] Jonathan Richard Shewchuk. 1997. Adaptive precision floating-point arithmetic and fast robust geometric predicates. Discrete & Computational Geometry 18, 3 (1997), 305–363. [53] Sara Mahdizadeh Shahri, Martin Prammer, Jignesh M. Patel, and Akshitha Sri-raman. 2026. Analyzing and Reducing Search Quality Differences in Vector Similarity Search. arXiv:2608.25185 [cs.DB] https://arxiv.org/abs/2608.25185 [54] Harsha Vardhan simhadri, Martin Aumüller, Matthijs Douze, Dmitry Baranchuk, Amir Ingber, Edo Liberty, George Williams, Ben Landrum, Magdalen Manohar, Mazin Karjikar, Laxman Dhulipala, Meng Chen, Yue Chen, Rui Ma, Kai Zhang, Yuzheng Cai, Jiayang Shi, Weiguo Zheng, Yizhuo Chen, Jie Yin, and Ben Huang. 2025. Results of the Big ANN: NeurIPS’23 competition. In Advances in Neu-ral Information Processing Systems , D. Belgrave, C. Zhang, H. Lin, R. Pascanu, P. Koniusz, M. Ghassemi, and N. Chen (Eds.), Vol. 38, Main Conference. Curran Associates, Inc. https://doi.org/10.52202/085713-2303 [55] Harsha Vardhan Simhadri, Ravishankar Krishnaswamy, Gopal Srinivasa, Suhas Jayaram Subramanya, Andrija Antonijevic, Dax Pryce, David Kaczynski, Shane Williams, Siddarth Gollapudi, Varun Sivashankar, Neel Karia, Aditi Singh, Shikhar Jaiswal, Neelam Mahapatro, Philip Adams, Bryan Tower, and Yash Patel. 2023. DiskANN: Graph-structured Indices for Scalable, Fast, Fresh and Filtered Approximate Nearest Neighbor Search. https://github.com/Microsoft/DiskANN [56] Harsha Vardhan Simhadri, George Williams, Martin Aumüller, Matthijs Douze, Artem Babenko, Dmitry Baranchuk, Qi Chen, Lucas Hosseini, Ravishankar Krishnaswamny, Gopal Srinivasa, Suhas Jayaram Subramanya, and Jingdong Wang. 2022. Results of the NeurIPS’21 Challenge on Billion-Scale Approxi-mate Nearest Neighbor Search. In Proceedings of the NeurIPS 2021 Competitions and Demonstrations Track (Proceedings of Machine Learning Research) , Douwe Kiela, Marco Ciccone, and Barbara Caputo (Eds.), Vol. 176. PMLR, 177–189. https://proceedings.mlr.press/v176/simhadri22a.html [57] Yitong Song, Pengcheng Zhang, Chao Gao, Bin Yao, Kai Wang, Zongyuan Wu, and Lin Qu. 2025. TRIM: Accelerating High-Dimensional Vector Similarity Search with Enhanced Triangle-Inequality-Based Pruning. Proc. ACM Manag. Data 3, 6, Article 373 (Dec. 2025), 26 pages. https://doi.org/10.1145/3769838 [58] Ji Sun, Guoliang Li, James Pan, Jiang Wang, Yongqing Xie, Ruicheng Liu, and Wen Nie. 2025. GaussDB-Vector: A Large-Scale Persistent Real-Time Vector Database for LLM Applications. Proc. VLDB Endow. 18, 12 (Aug. 2025), 4951–4963. https://doi.org/10.14778/3750601.3750619 [59] Philip Sun, Ruiqi Guo, and Sanjiv Kumar. 2023. Automating Nearest Neighbor Search Configuration with Constrained Optimization. In The Eleventh Interna-tional Conference on Learning Representations . https://openreview.net/forum? id=KfptQCEKVW4 [60] Christina Teflioudi, Rainer Gemulla, and Olga Mykytiuk. 2015. LEMP: Fast Retrieval of Large Entries in a Matrix Product. In Proceedings of the 2015 ACM SIGMOD International Conference on Management of Data (Melbourne, Victoria, Australia) (SIGMOD ’15) . Association for Computing Machinery, New York, NY, USA, 107–122. https://doi.org/10.1145/2723372.2747647 [61] Vespa.ai. 2026. Vespa: The AI Search Platform. https://vespa.ai/. [62] Mengzhao Wang, Xiaoliang Xu, Qiang Yue, and Yuxiang Wang. 2021. A com-prehensive survey and experimental comparison of graph-based approximate nearest neighbor search. Proc. VLDB Endow. 14, 11 (July 2021), 1964–1978. https://doi.org/10.14778/3476249.3476255 [63] Zeyu Wang, Manos Chatzakis, Qitong Wang, Themis Palpanas, Peng Wang, and Wei Wang. 2026. ANNiE: A Learned Query Cost Estimator for Graph-Based Approximate Nearest Neighbor Search. Proc. VLDB Endow. 19, 11 (Sept. 2026), 3820–3833. https://doi.org/10.14778/3836663.3836728 [64] Roger Weber, Hans-Jörg Schek, and Stephen Blott. 1998. A Quantitative Analysis and Performance Study for Similarity-Search Methods in High-Dimensional Spaces. In Proceedings of the 24rd International Conference on Very Large Data Bases (VLDB ’98) . Morgan Kaufmann Publishers Inc., San Francisco, CA, USA, 194–205. [65] David A Wood. 1999. DBMSs on a modern processor: Where does time go?. In 
+
+VLDB’99, Proceedings of 25th International Conference on Very Large Data Bases, September 7-10, 1999, Edinburgh, Scotland, UK . 266–277. [66] Wm. A. Wulf and Sally A. McKee. 1995. Hitting the Memory Wall: Implications of the Obvious. ACM SIGARCH Computer Architecture News 23, 1 (March 1995), 20–24. https://doi.org/10.1145/216585.216588 [67] Jiadong Xie, Jeffrey Xu Yu, and Yingfan Liu. 2025. Graph Based K-Nearest Neighbor Search Revisited. ACM Trans. Database Syst. 50, 4, Article 14 (June 2025), 30 pages. https://doi.org/10.1145/3736716 [68] Qian Xu, Juan Yang, Feng Zhang, Junda Pan, Kang Chen, Youren Shen, Amelie Chi Zhou, and Xiaoyong Du. 2025. Tribase: A Vector Data Query Engine for Reliable and Lossless Pruning Compression using Triangle Inequalities. Proc. ACM Manag. Data 3, 1, Article 82 (Feb. 2025), 28 pages. https://doi.org/10.1145/3709743 [69] Yuming Xu, Hengyu Liang, Jin Li, Shuotao Xu, Qi Chen, Qianxi Zhang, Cheng Li, Ziyue Yang, Fan Yang, Yuqing Yang, Peng Cheng, and Mao Yang. 2023. SPFresh: Incremental In-Place Update for Billion-Scale Vector Search. In Proceedings of the 29th Symposium on Operating Systems Principles (Koblenz, Germany) (SOSP ’23) . Association for Computing Machinery, New York, NY, USA, 545–561. https: //doi.org/10.1145/3600006.3613166 [70] Bi Xue, Hong Wu, Lei Chen, Chao Yang, Yiming Ma, Fei Ding, Zhen Wang, Liang Wang, Xiaoheng Mao, Ke Huang, Xialu Li, Peng Xia, Rui Jian, Yanli Zhao, Yanzun Huang, Yijie Deng, Harry Tran, Ryan Chang, Min Yu, Eric Dong, Jiazhou Wang, Qianqian Zhang, Keke Zhai, Hongzhang Yin, Pawel Garbacki, Zheng Fang, Yiyi Pan, Min Ni, and Yang Liu. 2026. SilverTorch: A Unified Model-based System to Democratize Large-Scale Recommendation on GPUs. In Proceedings of the 49th International ACM SIGIR Conference on Research and Development in Information Retrieval (Melbourne, VIC, Australia) (SIGIR ’26) . Association for Computing Machinery, New York, NY, USA, 2139–2149. https://doi.org/10.1145/3805712. 3809755 [71] Mingyu Yang, Liuchang Jing, Wentao Li, and Wei Wang. 2026. Quantization Meets Projection: A Happy Marriage for Approximate k-Nearest Neighbor Search. Proc. VLDB Endow. 19, 6 (May 2026), 1240–1249. https://doi.org/10.14778/3797919. 3797931 [72] Tiannuo Yang, Wen Hu, Wangqi Peng, Yusen Li, Jianguo Li, Gang Wang, and Xiaoguang Liu. 2024. VDTuner: Automated Performance Tuning for Vector Data Management Systems. In 2024 IEEE 40th International Conference on Data Engineering (ICDE) . 4357–4369. https://doi.org/10.1109/ICDE60146.2024.00332 [73] Peiqi Yin, Xiao Yan, Shiyuan Deng, Hui Li, Yifan Zhu, Xiangyu Zhi, Jingqi Mao, Ran Xu, Wenliang Zhang, and James Cheng. 2026. DistVS: Large-scale Vector Search with Compute-Memory Disaggregation. In 23rd USENIX Symposium on Networked Systems Design and Implementation (NSDI 26) . USENIX Association, Renton, WA, 449–467. https://www.usenix.org/conference/nsdi26/presentation/ yin [74] Chenhan D. Yu, Jianyu Huang, Woody Austin, Bo Xiao, and George Biros. 2015. Performance Optimization for the K Nearest-Neighbor Kernel on x86 Archi-tectures. In Proceedings of the International Conference for High Performance Computing, Networking, Storage and Analysis (SC ’15) . Association for Comput-ing Machinery, 1–12. https://doi.org/10.1145/2807591.2807601 [75] Ximu Zeng, Liwei Deng, Penghao Chen, Xu Chen, Han Su, and Kai Zheng. 2025. LIRA: A Learning-based Query-aware Partition Framework for Large-scale ANN Search. In Proceedings of the ACM on Web Conference 2025 (Sydney NSW, Australia) (WWW ’25) . Association for Computing Machinery, New York, NY, USA, 2729–2741. https://doi.org/10.1145/3696410.3714633 [76] Haowen Zhang, Yabo Dong, and Duanqing Xu. 2022. Accelerating exact nearest neighbor search in high dimensional Euclidean space via block vectors. Interna-tional Journal of Intelligent Systems 37, 2 (2022), 1697–1722. [77] Qianxi Zhang, Shuotao Xu, Qi Chen, Guoxin Sui, Jiadong Xie, Zhizhen Cai, Yaoqi Chen, Yinxuan He, Yuqing Yang, Fan Yang, Mao Yang, and Lidong Zhou. 2023. VBASE: Unifying Online Vector Similarity Search and Relational Queries via Relaxed Monotonicity. In 17th USENIX Symposium on Operating Systems Design and Implementation (OSDI 23) . USENIX Association, Boston, MA, 377–395. https://www.usenix.org/conference/osdi23/presentation/zhang-qianxi [78] Xiang Zhang, Junbo Zhao, and Yann LeCun. 2015. Character-level Convolutional Networks for Text Classification. In Advances in Neural Information Processing Systems , C. Cortes, N. Lawrence, D. Lee, M. Sugiyama, and R. Garnett (Eds.), 
+
+> 14
+
+Vol. 28. Curran Associates, Inc. https://proceedings.neurips.cc/paper_files/paper/ 2015/file/250cf8b51c773f3f8dc8b4be867a9a02-Paper.pdf [79] Dongfang Zhao. 2026. CertEx: Exact Visual Retrieval at Scale by Certified Exclusion. arXiv:2610.21325 [cs.CV] https://arxiv.org/abs/2610.21325 [80] Dongfang Zhao. 2026. Zarc: Exact Nearest Neighbors over a Billion Vectors in Seconds. https://doi.org/10.5281/zenodo.23674584 [81] Xiaoyao Zhong, Haotian Li, Jiabao Jin, Mingyu Yang, Deming Chu, Xiangyu Wang, Zhitao Shen, Wei Jia, George Gu, Yi Xie, Xuemin Lin, Heng Tao Shen, Jingkuan Song, and Peng Cheng. 2025. VSAG: An Optimized Search Framework for Graph-Based Approximate Nearest Neighbor Search. Proc. VLDB Endow. 18, 12 (Aug. 2025), 5017–5030. https://doi.org/10.14778/3750601.3750624 [82] Yijie Zhou, Shengyuan Lin, Shufeng Gong, Song Yu, Shuhao Fan, Yanfeng Zhang, and Ge Yu. 2025. GoVector: An I/O-Efficient Caching Strategy for High-Dimensional Vector Nearest Neighbor Search. arXiv preprint arXiv:2508.15694 
+
+(2025).

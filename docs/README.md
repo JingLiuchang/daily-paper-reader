@@ -51,14 +51,14 @@
       <span class="dpr-home-dashboard-kicker">2026-12-29</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">共 7 篇</strong>
+    <strong class="dpr-home-dashboard-count">共 30 篇</strong>
   </div>
   <dl class="dpr-home-dashboard-stats">
-    <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>1 次</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>0</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>7</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>2 次</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>9</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>21</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-29 02:15:35 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-30 00:07:40 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,9 +69,9 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今天速读 7 篇、精读 0 篇，重点聚焦 LLM 智能体的记忆管理与隐私。</p>
-<p>最值得看的是“哪些记忆值得巩固”的选择性记忆巩固，以及“Auth2State”智能体记忆个性化隐私基准。</p>
-<p>普通读者可先读这两篇的摘要与实验结论，抓住记忆取舍和隐私边界，再决定是否深读。</p>
+<p>今天筛完30篇论文（精读9、速读21），最亮眼的是9.0分的“查询感知副本放置”与8.0分的巴西监管文档多模态RAG。</p>
+<p>值得关注：分区近邻检索如何按查询动态复制以兼顾存储与效率，以及多跳、表格、图像问题下多模态RAG的落地案例；速读还涉及精确批量向量搜索的内存墙、自演化记忆智能体和选择性遗忘评测。</p>
+<p>普通读者可先读两篇精读的案例与结论，再按需追速读中的向量检索和记忆智能体方向。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -80,12 +80,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">精读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">0 篇</strong>
+    <strong class="dpr-home-dashboard-count">9 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p class="dpr-home-dashboard-empty">今日暂无推荐。</p>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Learning Where to Store: Query-Aware Replication for Partition-Based Nearest Neighbor Search">Learning Where to Store: Query-Aware Replication for Partition-Based Nearest Neighbor Search</span></li><li><span class="dpr-home-dashboard-paper-title" title="Multimodal Retrieval-Augmented Generation for Brazilian Regulatory Documents: A Case Study with Multi-Hop, Table and Image Questions">Multimodal Retrieval-Augmented Generation for Brazilian Regulatory Documents: A Case Study with Multi-Hop, Table and Image Questions</span></li><li><span class="dpr-home-dashboard-paper-title" title="Chronicle: A Unified Data, Post-Training, and Evaluation Framework for Real-Time Dual-Brain Voice Agents">Chronicle: A Unified Data, Post-Training, and Evaluation Framework for Real-Time Dual-Brain Voice Agents</span></li></ul>
   </div>
-
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-bench <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent <strong>2</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>1</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -93,12 +93,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">速读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">7 篇</strong>
+    <strong class="dpr-home-dashboard-count">21 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Which Memories Are Worth Consolidating? Selective Memory Consolidation for Language Model Agents">Which Memories Are Worth Consolidating? Selective Memory Consolidation for Language Model Agents</span></li><li><span class="dpr-home-dashboard-paper-title" title="Auth2State: Benchmarking Personalized Privacy in LLM Agent Memory">Auth2State: Benchmarking Personalized Privacy in LLM Agent Memory</span></li><li><span class="dpr-home-dashboard-paper-title" title="Lambda Meta Genesis: A Self-Programming Agent Framework with Scoped Procedural Memory">Lambda Meta Genesis: A Self-Programming Agent Framework with Scoped Procedural Memory</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Kamome: Breaking the Memory Wall in Provably Exact Batched Vector Search">Kamome: Breaking the Memory Wall in Provably Exact Batched Vector Search</span></li><li><span class="dpr-home-dashboard-paper-title" title="Memory Self-Play: Self-Evolving Memory Agents That Learn from Raw Conversations Alone">Memory Self-Play: Self-Evolving Memory Agents That Learn from Raw Conversations Alone</span></li><li><span class="dpr-home-dashboard-paper-title" title="Can Personalized Agents Really Forget? A Multi-Scenario Benchmark for Selective Forgetting">Can Personalized Agents Really Forget? A Multi-Scenario Benchmark for Selective Forgetting</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent <strong>5</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>1</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent <strong>11</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>5</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>4</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>1</strong></span></div>
 </section>
 </div>
 
