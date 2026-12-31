@@ -48,17 +48,17 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-29</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-30</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">共 30 篇</strong>
+    <strong class="dpr-home-dashboard-count">共 10 篇</strong>
   </div>
   <dl class="dpr-home-dashboard-stats">
-    <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>2 次</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>9</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>21</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>1 次</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>1</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>9</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-30 00:07:40 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-31 00:09:04 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,9 +69,9 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今天筛完30篇论文（精读9、速读21），最亮眼的是9.0分的“查询感知副本放置”与8.0分的巴西监管文档多模态RAG。</p>
-<p>值得关注：分区近邻检索如何按查询动态复制以兼顾存储与效率，以及多跳、表格、图像问题下多模态RAG的落地案例；速读还涉及精确批量向量搜索的内存墙、自演化记忆智能体和选择性遗忘评测。</p>
-<p>普通读者可先读两篇精读的案例与结论，再按需追速读中的向量检索和记忆智能体方向。</p>
+<p>今日精读《Engram：面向AI Agent的可验证共享记忆与成本核算复用》（8.0/10），另速读9篇，聚焦RAG可靠性与记忆评估。</p>
+<p>最值得关注两条线：一是HAT-RAG这类分层Agentic检索框架用于工业知识问答，二是对RAG与Agent记忆评测的误差率审计，直击“看似有效”的隐患。</p>
+<p>普通读者可优先看Engram对共享记忆复用成本的核算思路，再对照审计类论文检查自家评测是否把误差当成了效果。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -80,12 +80,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">精读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">9 篇</strong>
+    <strong class="dpr-home-dashboard-count">1 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Learning Where to Store: Query-Aware Replication for Partition-Based Nearest Neighbor Search">Learning Where to Store: Query-Aware Replication for Partition-Based Nearest Neighbor Search</span></li><li><span class="dpr-home-dashboard-paper-title" title="Multimodal Retrieval-Augmented Generation for Brazilian Regulatory Documents: A Case Study with Multi-Hop, Table and Image Questions">Multimodal Retrieval-Augmented Generation for Brazilian Regulatory Documents: A Case Study with Multi-Hop, Table and Image Questions</span></li><li><span class="dpr-home-dashboard-paper-title" title="Chronicle: A Unified Data, Post-Training, and Evaluation Framework for Real-Time Dual-Brain Voice Agents">Chronicle: A Unified Data, Post-Training, and Evaluation Framework for Real-Time Dual-Brain Voice Agents</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Engram: Verified Shared Memory and Cost-Accounted Reuse for AI Agents">Engram: Verified Shared Memory and Cost-Accounted Reuse for AI Agents</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-bench <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent <strong>2</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent-bench <strong>1</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -93,12 +93,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">速读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">21 篇</strong>
+    <strong class="dpr-home-dashboard-count">9 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Kamome: Breaking the Memory Wall in Provably Exact Batched Vector Search">Kamome: Breaking the Memory Wall in Provably Exact Batched Vector Search</span></li><li><span class="dpr-home-dashboard-paper-title" title="Memory Self-Play: Self-Evolving Memory Agents That Learn from Raw Conversations Alone">Memory Self-Play: Self-Evolving Memory Agents That Learn from Raw Conversations Alone</span></li><li><span class="dpr-home-dashboard-paper-title" title="Can Personalized Agents Really Forget? A Multi-Scenario Benchmark for Selective Forgetting">Can Personalized Agents Really Forget? A Multi-Scenario Benchmark for Selective Forgetting</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="HAT-RAG: A Hierarchical Agentic Retrieval-Augmented Generation Framework for Reliable Industrial Knowledge Question Answering">HAT-RAG: A Hierarchical Agentic Retrieval-Augmented Generation Framework for Reliable Industrial Knowledge Question Answering</span></li><li><span class="dpr-home-dashboard-paper-title" title="Auditing RAG and Agent-Memory Evaluations with Measured Error Rates">Auditing RAG and Agent-Memory Evaluations with Measured Error Rates</span></li><li><span class="dpr-home-dashboard-paper-title" title="InfiniSense: Delivering the Visual Evidence a Question Names in Long-Term Multimodal Memory">InfiniSense: Delivering the Visual Evidence a Question Names in Long-Term Multimodal Memory</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent <strong>11</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>5</strong></span><span class="dpr-home-dashboard-tag">vector-ann <strong>4</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">agent <strong>5</strong></span><span class="dpr-home-dashboard-tag">agent-bench <strong>3</strong></span><span class="dpr-home-dashboard-tag">agent-trace <strong>1</strong></span></div>
 </section>
 </div>
 
